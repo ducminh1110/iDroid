@@ -52,6 +52,14 @@ on:
         description: 'Extra image tag to publish (e.g. 0.1); empty for none'
         required: false
         default: ''
+      mac_runner:
+        description: 'Runner label for the macOS bundle job (default xcode-27; e.g. macos-26)'
+        required: false
+        default: 'xcode-27'
+      xcode:
+        description: 'Xcode folder suffix on that runner (default 27.2; e.g. 26.6)'
+        required: false
+        default: '27.2'
 
 concurrency:
   group: docker-${{ github.ref }}
@@ -66,12 +74,12 @@ jobs:
   # The image carries it beside gpu-host, so that macOS finds a Metal device in a container.
   # The image is still made without it (iOS needs none) where this job fails.
   mac-bundle:
-    runs-on: xcode-27
+    runs-on: ${{ inputs.mac_runner || 'xcode-27' }}
     timeout-minutes: 45
     permissions:
       contents: read
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_${{ inputs.xcode || '27.2' }}.app/Contents/Developer
     steps:
       - uses: actions/checkout@v7
       - name: GPU sources
