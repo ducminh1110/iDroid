@@ -44,7 +44,12 @@
     <string name="gpu_body">iOS 尽量用这台设备的 GPU 绘制。没有 GPU 时 iOS 用处理器绘制：能用，但很慢。</string>
     <string name="gpu_checking">正在检测 GPU…</string>
     <string name="gpu_ok">GPU 可以为 iOS 绘制。</string>
+    <string name="gpu_experimental">实验性 GPU 支持（PanVK）：GPU 可以为 iOS 绘制。</string>
+    <string name="gpu_services">iOS 由 CPU 绘制。GPU 可加速内置壁纸，安装相机组件后也可加速相机预览。</string>
+    <string name="diag_service_gpu">CPU（部分功能使用 GPU）</string>
     <string name="gpu_apps">GPU 可以绘制手表的表盘和应用；屏幕由处理器合成。</string>
+    <string name="gpu_camera_unavailable">iPhone 相机需要 GPU 加速，当前无法使用。</string>
+    <string name="gpu_apps_device">GPU 可以绘制应用；屏幕由处理器合成。</string>
     <string name="gpu_no_host">这个版本的 App 不带 GPU 支持：iOS 将用处理器绘制。</string>
     <string name="gpu_old_android">硬件渲染需要 Android 11 或更新版本。iOS 将使用 CPU 绘制。</string>
     <string name="gpu_refused">GPU 无法为 iOS 绘制：iOS 将用处理器绘制（较慢）。</string>
@@ -110,6 +115,14 @@
     <string name="notification_title_install">正在准备 iOS 固件</string>
     <string name="firmware_delete">删除下载</string>
 
+    <string name="notice_title">iPhone 运行可能较慢</string>
+    <string name="notice_banner_title">这台设备未达到 iDroid 的推荐配置</string>
+    <string name="notice_banner_body">iOS 可以启动并使用。受设备性能限制，有些操作会比较慢。</string>
+    <string name="notice_cpu">iOS 使用处理器代替 GPU 绘制画面。动画和滚动会卡顿，部分界面或应用可能显示异常。</string>
+    <string name="notice_memory">这台设备有 %1$s 内存，推荐 8 GB。同时打开多个应用时，部分应用可能会退出。内存不足时，Android 也可能会结束 iOS。</string>
+    <string name="notice_expected">这些情况符合这台设备的性能表现。反馈问题时，请注明设备型号和内存容量，方便我们判断是否另有故障。</string>
+    <string name="notice_continue">我知道了</string>
+
     <string name="first_boot_title">首次启动</string>
     <string name="first_boot_body">iOS 的首次启动会建立应用注册库和主屏幕，<b>大约需要一分钟</b>，以后启动会更快。\n\n• 保持 iDroid 在前台、屏幕常亮。不要从最近任务里划掉它：那会结束 iOS。\n• 最好接上充电器：处理器会满负荷工作。\n• 从左边缘滑动的 Android 返回手势就是 iOS 的返回；音量键就是 iPhone 的音量键。</string>
     <string name="first_boot_body_mac">macOS 首次启动会进入登录窗口并初始化桌面环境，<b>大约需要一分钟</b>，以后启动会更快。\n\n• 在登录窗口使用初始账号 <b>darwin</b> 和密码 <b>darwin</b> 登录。\n• 点击右下角悬浮的 <b>⌨</b> 按钮可打开 Android 键盘与 Mac 修饰键栏。\n• 屏幕作为相对触控板使用：单指移动指针、轻点左键、双指轻点右键或滚动。将指针移到窗口标题栏，单指按住半秒再滑动即可拖动窗口。\n• 保持 iDroid 在前台、屏幕常亮，最好接上充电器。</string>
@@ -124,11 +137,25 @@
     <string name="notification_title">正在下载 iOS 固件</string>
     <!-- 安装分享给 iDroid 或用它打开的 IPA 文件（InstallActivity、Installer）。 -->
     <string name="ipa_pick">安装 IPA</string>
-    <string name="ipa_pick_detail">从安卓本地选择 .ipa 文件并安装到 %1$s</string>
+    <string name="ipa_pick_detail">从安卓本地选择 .ipa 或 .tipa 文件并安装到 %1$s</string>
+    <string name="share_install">iDroid 助手</string>
+    <string name="share_detail">管理 iOS 助手，用于分享安装 IPA、TIPA 和传递剪贴板文字</string>
+    <string name="share_detail_pad">管理 iPad 助手，用于分享安装 IPA、TIPA 文件</string>
+    <string name="helper_install_pad">在 iPad 中安装 iDroid 助手，以便从分享菜单安装 IPA、TIPA 文件？</string>
+    <string name="helper_remove_pad">是否卸载 iDroid 助手及其 iPad 分享扩展？</string>
+    <string name="helper_unavailable">此版本未包含 iDroid 助手。</string>
+    <string name="helper_install_confirm">在 iOS 中安装 iDroid 助手？助手会替代原有的 iDroid Clip。</string>
+    <string name="helper_remove_confirm">是否卸载 iDroid 助手？卸载后将无法从 iOS 分享安装包或传递剪贴板文字。</string>
+    <string name="helper_install">安装</string>
+    <string name="helper_update">更新助手</string>
+    <string name="helper_remove">卸载</string>
+    <string name="helper_offline">请先启动 iOS 再卸载助手</string>
+    <string name="share_pending">正在安装，请等待 iOS 桌面出现 iDroid 图标</string>
+    <string name="share_failed">无法加载 iDroid 助手</string>
     <string name="ipa_no_picker">无法打开系统文件选择器</string>
     <string name="ipa_invalid_selection">无法读取所选文件，请重新选择本地 IPA 文件</string>
     <string name="ipa_target">安装到 iOS</string>
-    <string name="ipa_not_ipa">不是 IPA 文件：%1$s</string>
+    <string name="ipa_not_ipa">请选择 IPA 或 TIPA 文件：%1$s</string>
     <string name="ipa_not_zip">%1$s 不是 IPA 文件（不是 ZIP 压缩包）。</string>
     <string name="ipa_no_payload">%1$s 里没有 App（缺少 Payload 文件夹）。</string>
     <string name="ipa_no_ios">请先在 iDroid 中完成 iOS 的设置。</string>
@@ -150,6 +177,9 @@
     <string name="settings_title">设置</string>
     <string name="settings_version">版本 %1$s</string>
     <string name="settings_update">检查更新</string>
+    <string name="settings_beta">接收测试版</string>
+    <string name="settings_beta_detail">同时提示由最新代码构建的测试版（每次代码更新都会构建）</string>
+    <string name="settings_beta_note">测试版发布前未经测试。关闭后，已安装的测试版会保留到下一个正式版：安卓不能用旧版本覆盖安装新版本。</string>
     <string name="settings_device">设备</string>
     <string name="settings_device_current">当前运行</string>
     <string name="settings_device_switch">切换到 %1$s？</string>
@@ -157,6 +187,8 @@
     <string name="settings_nav_bar">安卓导航栏</string>
     <string name="settings_nav_bar_on">始终显示在屏幕下方，从底部边缘上滑总是交给 iOS</string>
     <string name="settings_nav_bar_off">隐藏；从底部边缘滑动可能会让它重新出现</string>
+    <string name="settings_camera">iPhone 相机</string>
+    <string name="settings_camera_detail">不使用相机时可关闭此功能，减少内存和 GPU 占用。下次启动 iOS 时生效。</string>
     <string name="settings_pip">画中画</string>
     <string name="settings_pip_on">返回安卓桌面时，在小窗中显示 %1$s</string>
     <string name="settings_pip_off">返回安卓桌面时，将 %1$s 放到后台</string>
@@ -164,6 +196,19 @@
     <string name="settings_watch_charger_on">随手机充电，闲置时进入床头钟模式</string>
     <string name="settings_watch_charger_off">戴在手上，使用电池</string>
     <string name="settings_device_busy">正在下载或安装固件，请先暂停或等它完成。</string>
+    <string name="settings_delete_system">删除系统</string>
+    <string name="settings_delete_system_detail">释放已安装系统占用的存储空间</string>
+    <string name="settings_delete_system_choose">删除哪个系统？</string>
+    <string name="settings_delete_system_confirm">删除 %2$s 的 %1$s？</string>
+    <string name="settings_delete_system_confirm_detail">里面的应用和数据会一起删除。要再用 %1$s，需要重新下载并准备固件。</string>
+    <string name="settings_delete_system_running">%1$s 会先关机。</string>
+    <string name="settings_delete_system_delete">删除</string>
+    <string name="settings_delete_system_done">系统已删除，释放了 %1$s</string>
+    <string name="settings_delete_system_failed">系统没能全部删除。</string>
+    <string name="settings_mac_touch">macOS 触控方式</string>
+    <string name="settings_mac_touchscreen">原生触屏</string>
+    <string name="settings_mac_trackpad">触控板</string>
+    <string name="settings_mac_touch_external">macOS 显示在外接屏幕上时，本机会作为触控板。</string>
     <string name="settings_refresh">刷新率</string>
     <string name="settings_refresh_auto">自动</string>
     <string name="settings_refresh_auto_detail">自动：按此屏幕的刷新率绘制</string>
@@ -199,6 +244,7 @@
     <string name="licenses_missing">这个版本没有 %1$s。</string>
 
     <string name="update_title">iDroid %1$s 已发布（当前 %2$s）</string>
+    <string name="update_title_beta">测试版 %1$s 已发布（当前 %2$s）</string>
     <string name="update_no_notes">这个版本没有更新说明。</string>
     <string name="update_download">下载</string>
     <string name="update_later">稍后</string>

@@ -1,0 +1,34 @@
+UDP empty: len=4 value=0
+UDP zero length: len=0 value=1431655765
+TCP info on UDP: errno=22
+UDP short buffer: len=1 value=1431655683
+UDP first packet: len=4 value=3
+UDP second packet: len=4 value=5
+listener: len=116 state=1 rx=0
+listener readable bytes: len=4 value=0
+unsent bytes: len=4 value=0
+linger seconds to ticks: r=0 len=8 on=1 time=200
+linger ticks to seconds: r=0 len=8 on=1 time=1
+linger negative: set errno=33
+linger reset: r=0 len=8 on=1 time=0
+set unsent threshold: r=0
+unsent threshold: len=4 value=16384
+negative threshold: r=-1 errno=22
+connected: n=1 filter=-13 notes=800 data=1 eof=0
+dup connected: n=1 filter=-13 notes=800 data=1 eof=0
+accepted connected: n=1 filter=-13 notes=800 data=1 eof=0
+public: len=112 state=4 rx=6
+private: len=116 state=4 rx=6
+state byte: len=1 state=4
+peer FIN: n=1 filter=-13 notes=2 data=1 eof=0
+disconnect only after FIN: n=0 notes=0
+same watch after FIN: n=0 notes=0
+resubscribe after FIN: n=1 filter=-13 notes=2 data=1 eof=0
+both after FIN: n=1 filter=-13 notes=802 data=1 eof=0
+after FIN: len=4 value=6
+partial read: len=4 value=4
+drained: len=4 value=0
+close wait: len=1 state=5
+write after FIN: r=1
+disconnect when both closed: n=1 filter=-13 notes=1000 data=2 eof=0
+end: reached

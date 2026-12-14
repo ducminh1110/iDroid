@@ -60,4 +60,8 @@ struct ReplySpec {
 uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap,
                uint32_t* out_size, uint64_t* reply_notifier);
 
+// Remaining per-process Jetsam budget in bytes (shared by TASK_VM_INFO.limit_bytes_remaining
+// and BSD syscall 534 memorystatus_available_memory / os_proc_available_memory).
+uint64_t self_limit_bytes_remaining();
+
 }  // namespace idroid::mig

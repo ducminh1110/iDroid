@@ -148,6 +148,41 @@ int main() {
         "the block from basep is the same");
   check(base2 == base, "the block from basep starts at basep");
 
+  // The entries are read back the way the kernel reads them for openbyid_np: the same
+  // records, one at a time, and the folder's own "." and ".." recognized as such. The
+  // block has to be a complete one: a file system may answer the folder's own entries
+  // first, so a later block does not hold them, and what is checked here is the whole
+  // first block, before buf2 is read into again.
+  {
+    size_t at = 0;
+    bsd_fd::Listed e;
+    int seen = 0;
+    bool dot = false, dotdot = false;
+    bool names_ok[3] = {};
+    bool bounded = true;
+    while (bsd_fd::listed_at(buf2, static_cast<size_t>(n2), &at, &e)) {
+      ++seen;
+      // The name is the record's own: its length is the record's, not the block's.
+      if (e.namlen == 0 || e.namlen >= 255) bounded = false;
+      if (bsd_fd::listed_is_dot(e)) {
+        // "." and ".." are the folder's own entries, and the lengths say which is which.
+        if (e.namlen == 1) dot = true;
+        else if (e.namlen == 2) dotdot = true;
+        continue;
+      }
+      for (int k = 0; k < 3; ++k)
+        if (e.namlen == strlen(names[k]) && !memcmp(e.name, names[k], e.namlen)) names_ok[k] = true;
+    }
+    check(seen == 5, "every record of a block is walked");
+    check(dot && dotdot, "the folder's own entries are the ones listed_is_dot names");
+    check(names_ok[0] && names_ok[1] && names_ok[2], "a name is the record's own, whatever its order");
+    check(bounded, "a name is bounded by its record");
+    size_t bad = static_cast<size_t>(n2) - 1;
+    bsd_fd::Listed junk;
+    check(!bsd_fd::listed_at(buf2, static_cast<size_t>(n2), &bad, &junk),
+          "a record past the block's end is not read");
+  }
+
   // A block cut short by the buffer: basep still marks its start, and the next block
   // starts where this one stopped.
   check(lseek(fd, 0, SEEK_SET) == 0, "rewind");

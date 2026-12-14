@@ -10,7 +10,6 @@ import android.os.Bundle;
 import android.widget.Toast;
 
 import java.util.ArrayList;
-import java.util.Locale;
 
 /**
  * An IPA file shared to iDroid (ACTION_SEND, SEND_MULTIPLE) or opened with it (ACTION_VIEW),
@@ -79,7 +78,7 @@ public final class InstallActivity extends Activity {
         for (Uri u : files(getIntent())) {
             String name = Installer.displayName(this, u);
             // A provider that does not say the name: the contents decide (Installer).
-            if (name != null && !name.toLowerCase(Locale.ROOT).endsWith(".ipa")) {
+            if (name != null && !InstallJobs.packageName(name)) {
                 Toast.makeText(this, getString(R.string.ipa_not_ipa, name), Toast.LENGTH_LONG).show();
                 continue;
             }

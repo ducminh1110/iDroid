@@ -158,9 +158,30 @@ func migrateRegistry(dir string) error {
 		}
 		// The children key already exists on the parsed node.
 		platform.set("children", services)
+		singleFramebufferLayer(v)
 		return writeRegistryAndStamp(dir, v, registryVersion)
 	}
 	return fmt.Errorf("registry has no AppleARMPE node")
+}
+
+// singleFramebufferLayer gives every framebuffer service in the registry the one full-frame
+// layer buildRegistry gives it (framebufferLayers).
+func singleFramebufferLayer(v value) {
+	node, children, ok := registryNodes(v)
+	if !ok {
+		return
+	}
+	if class, _ := node.get("class"); class == vStr("IOMobileFramebufferShim") {
+		if props, i := node.get("props"); i >= 0 {
+			if d, ok := props.(vDict); ok {
+				d.set("IOMFBNumLayers", framebufferLayers())
+				node[i].v = d
+			}
+		}
+	}
+	for _, child := range children {
+		singleFramebufferLayer(child)
+	}
 }
 
 func readRegistry(path string) (value, error) {

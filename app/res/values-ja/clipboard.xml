@@ -6,7 +6,5 @@
     <string name="clip_failed">テキストがないか、クリップボードを利用できません</string>
     <string name="clip_long">テキストが 4087 UTF-8 バイトを超えています</string>
     <string name="clip_title">クリップボード</string>
-    <string name="clip_detail">iDroid Clip 経由でプレーンテキストをやり取りします</string>
-    <string name="clip_install">iOS に iDroid Clip をインストール</string>
-    <string name="clip_pending">iOS にインストールしています。Clip アイコンが表示されるまでお待ちください。</string>
+    <string name="clip_detail">iDroid アシスタント経由でプレーンテキストをやり取りします</string>
 </resources>

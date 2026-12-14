@@ -2,7 +2,22 @@
 package dev.idroid.panel;
 
 public final class PhoneDisplayTest {
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
+        java.nio.file.Path root = java.nio.file.Files.createTempDirectory("phone-scale");
+        java.nio.file.Path cache = root.resolve("private/var/containers/Shared/SystemGroup/"
+                + "systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist");
+        try {
+            java.nio.file.Files.createDirectories(cache.getParent());
+            for (int from : new int[]{0, 2, 3}) for (int to : new int[]{2, 3}) {
+                java.nio.file.Files.write(cache, new byte[]{1});
+                if (!PhoneDisplay.refreshScale(root.toFile(), from, to)
+                        || java.nio.file.Files.exists(cache) != (from == to))
+                    throw new AssertionError(from + " -> " + to);
+            }
+        } finally {
+            for (java.nio.file.Path p = cache; p.startsWith(root); p = p.getParent())
+                java.nio.file.Files.deleteIfExists(p);
+        }
         if (!new PhoneDisplay(-1, 0).standard()) throw new AssertionError();
         if (!new PhoneDisplay(390, 3).mode().equals("1170x2532")) throw new AssertionError();
         if (!new PhoneDisplay(390, 2).mode().equals("780x1688")) throw new AssertionError();

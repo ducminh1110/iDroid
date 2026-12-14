@@ -122,9 +122,15 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       if (!th) return 0;
       // XNU's thread_self_trap copies out a new send right on every call; callers balance
       // it with mach_port_deallocate(mach_task_self(), port).
-      if (!th->thread_port || ipc::port_mod_refs(th->thread_port, 0 /*MACH_PORT_RIGHT_SEND*/, 1) != 0)
-        th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
-      return th->thread_port;
+      if (!th->thread_port_key && th->thread_port)
+        th->thread_port_key = ipc::kobject_key(th->thread_port, mig::Kobj::kThread);
+      uint32_t cur = ipc::kobject_copyout_send(th->thread_port_key, mig::Kobj::kThread);
+      if (!cur) {
+        cur = ipc::kobject_port(mig::Kobj::kThread, 0);
+        th->thread_port_key = ipc::kobject_key(cur, mig::Kobj::kThread);
+      }
+      if (th->thread_port != cur) __atomic_store_n(&th->thread_port, cur, __ATOMIC_RELEASE);
+      return cur;
     }
     case M_mach_reply_port: return ipc::port_allocate(1);
     case M_thread_get_special_reply_port: {

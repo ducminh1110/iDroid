@@ -1,0 +1,23 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>dev.idroid.install.share</string>
+  <key>CFBundleExecutable</key><string>Share</string>
+  <key>CFBundleName</key><string>iDroid</string>
+  <key>CFBundleDisplayName</key><string>iDroid</string>
+  <key>CFBundlePackageType</key><string>XPC!</string>
+  <key>CFBundleVersion</key><string>13</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+  <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+  <key>MinimumOSVersion</key><string>15.0</string>
+  <key>NSExtension</key><dict>
+    <key>NSExtensionPointIdentifier</key><string>com.apple.share-services</string>
+    <key>NSExtensionPrincipalClass</key><string>ShareController</string>
+    <key>NSExtensionAttributes</key><dict>
+      <key>NSExtensionActivationRule</key><dict>
+        <key>NSExtensionActivationDictionaryVersion</key><integer>2</integer>
+        <key>NSExtensionActivationSupportsFileWithMaxCount</key><integer>1</integer>
+      </dict>
+    </dict>
+  </dict>
+</dict></plist>

@@ -34,6 +34,7 @@
 extern int __proc_info(int callnum, int pid, uint32_t flavor, uint64_t arg, void* buffer, int buffersize);
 extern int __mac_syscall(const char* policy, int call, void* arg);
 extern int fileport_makeport(int fd, mach_port_t* port);
+extern size_t os_proc_available_memory(void);
 extern kern_return_t mach_voucher_attr_command(mach_voucher_t, mach_voucher_attr_key_t, mach_voucher_attr_command_t,
                                                mach_voucher_attr_content_t, mach_voucher_attr_content_size_t,
                                                mach_voucher_attr_content_t, mach_voucher_attr_content_size_t*);
@@ -746,6 +747,69 @@ int main(void) {
       ok = 0;
     }
     printf("pipe2+dup3: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
+  // 15. task_info arm64 Darwin ABI flavors: TASK_BASIC_INFO (64_2=18), TASK_BASIC_INFO_32 (4),
+  //     TASK_THREAD_TIMES_INFO (3), TASK_EVENTS_INFO (2), MACH_TASK_BASIC_INFO (20), TASK_VM_INFO (22).
+  {
+    int ok = 1;
+    task_basic_info_data_t tb = {};
+    mach_msg_type_number_t cnt = TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_BASIC_INFO, (task_info_t)&tb, &cnt) != KERN_SUCCESS ||
+        cnt != TASK_BASIC_INFO_COUNT || tb.virtual_size == 0 || tb.virtual_size > (32ull << 30) ||
+        tb.resident_size == 0) {
+      ok = 0;
+    }
+    task_basic_info_32_data_t tb32 = {};
+    cnt = TASK_BASIC_INFO_32_COUNT;
+    if (task_info(mach_task_self(), TASK_BASIC_INFO_32, (task_info_t)&tb32, &cnt) != KERN_SUCCESS ||
+        cnt != TASK_BASIC_INFO_32_COUNT || tb32.resident_size == 0) {
+      ok = 0;
+    }
+    task_thread_times_info_data_t tt = {};
+    cnt = TASK_THREAD_TIMES_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_THREAD_TIMES_INFO, (task_info_t)&tt, &cnt) != KERN_SUCCESS ||
+        cnt != TASK_THREAD_TIMES_INFO_COUNT) {
+      ok = 0;
+    }
+    task_events_info_data_t te = {};
+    cnt = TASK_EVENTS_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&te, &cnt) != KERN_SUCCESS ||
+        cnt != TASK_EVENTS_INFO_COUNT) {
+      ok = 0;
+    }
+    mach_task_basic_info_data_t mtb = {};
+    cnt = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&mtb, &cnt) != KERN_SUCCESS ||
+        cnt != MACH_TASK_BASIC_INFO_COUNT || mtb.virtual_size == 0 || mtb.virtual_size > (32ull << 30) ||
+        mtb.resident_size == 0 || mtb.resident_size_max < mtb.resident_size) {
+      ok = 0;
+    }
+    task_vm_info_data_t tvm = {};
+    cnt = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&tvm, &cnt) != KERN_SUCCESS ||
+        cnt != TASK_VM_INFO_COUNT || tvm.virtual_size == 0 || tvm.virtual_size > (32ull << 30) ||
+        tvm.resident_size == 0 || tvm.resident_size_peak < tvm.resident_size ||
+        tvm.min_address != 0x100000000ull || tvm.max_address <= tvm.min_address) {
+      ok = 0;
+    }
+    printf("task_info ABI: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
+  // 16. memorystatus_available_memory (syscall 534 / os_proc_available_memory) agrees with
+  //     TASK_VM_INFO.limit_bytes_remaining within sampling drift.
+  {
+    task_vm_info_data_t tvm = {};
+    mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&tvm, &cnt);
+    size_t avail = os_proc_available_memory();
+    uint64_t rem = tvm.limit_bytes_remaining;
+    uint64_t diff = avail > rem ? (avail - rem) : (rem - avail);
+    int ok = (kr == KERN_SUCCESS && cnt == TASK_VM_INFO_COUNT && avail > 0 && diff <= (64ull << 20));
+    printf("os_proc_available_memory: %zu MiB vs limit_bytes_remaining %llu MiB -> %s\n",
+           avail >> 20, (unsigned long long)(rem >> 20), ok ? "ok" : "FAIL");
     bad += !ok;
   }
 

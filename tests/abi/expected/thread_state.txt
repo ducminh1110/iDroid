@@ -1,0 +1,19 @@
+suspend: kr=0
+flavor 6: kr=0 count=68
+flavor 6 head: 0 0
+flavor 6 pc is set: 1
+flavor 1: kr=0 count=70
+flavor 1 head: 6 68
+flavor 17: kr=0 count=132
+flavor 17 v0: 0x5a0001005a0000
+flavor 17 v1: 0x5a0005005a0004
+flavor 17 v8: 0x5a0021005a0020
+flavor 17 v31: 0x5a007d005a007c
+flavor 17 fpsr: 0x8000000
+flavor 17 fpcr: 0x1000000
+flavor 17 tail: 0 0
+flavor 17 in 131 words: kr=4 count=131 first=0xbebebebebebebebe
+flavor 17 in 130 words: kr=4 count=130 first=0xbebebebebebebebe
+flavor 17 in 200 words: kr=0 count=132 first=0x5a0001005a0000
+flavor 99 in 70 words: kr=4 count=70 first=0xbebebebebebebebe
+end: reached

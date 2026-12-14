@@ -8,6 +8,7 @@
 #include <mach/mach.h>
 #include <sys/fileport.h>
 #include <net/if.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/sysctl.h>
@@ -142,12 +143,16 @@ static int refused(void) {
   socklen_t size = sizeof addr;
   struct pollfd ready = {fd, POLLOUT, 0};
   struct ConnInfo info = {};
-  int error = 0;
-  socklen_t len = sizeof error;
+  // Queue lengths and TCP statistics are observations, not a read of SO_ERROR.
+  int error = 0, queued = 0;
+  uint8_t state;
+  socklen_t len = sizeof error, bytes = sizeof queued, n = sizeof state;
   int bad = server < 0 || fd < 0 || bind(server, (struct sockaddr*)&addr, size) ||
             getsockname(server, (struct sockaddr*)&addr, &size) || fcntl(fd, F_SETFL, O_NONBLOCK) ||
             connect(fd, (struct sockaddr*)&addr, size) != -1 || errno != EINPROGRESS ||
             poll(&ready, 1, 3000) != 1 || ioctl(fd, 0xc0407398ul, &info) != -1 ||
+            getsockopt(fd, SOL_SOCKET, SO_NREAD, &queued, &bytes) ||
+            getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &state, &n) ||
             getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error != ECONNREFUSED ||
             getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error;
   if (server >= 0) close(server);
@@ -190,6 +195,31 @@ static int sockopts_and_close_reuse(void) {
   len = sizeof nosig;
   if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof nosig) != 0 ||
       getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, &len) != 0 || nosig != 1) return 1;
+  // Darwin SO_LINGER uses 1/100 s ticks; SO_LINGER_SEC uses seconds directly.
+  struct linger lg = {.l_onoff = 1, .l_linger = 200};
+  if (setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg) != 0) return 1;
+  struct linger lg_out = {0, 0};
+  len = sizeof lg_out;
+  if (getsockopt(fd, SOL_SOCKET, SO_LINGER, &lg_out, &len) != 0 || len != sizeof lg_out ||
+      !lg_out.l_onoff || lg_out.l_linger != 200) return 1;
+  len = sizeof lg_out;
+  if (getsockopt(fd, SOL_SOCKET, SO_LINGER_SEC, &lg_out, &len) != 0 || len != sizeof lg_out ||
+      !lg_out.l_onoff || lg_out.l_linger != 2) return 1;
+  lg = (struct linger){.l_onoff = 0, .l_linger = 0};
+  if (setsockopt(fd, SOL_SOCKET, SO_LINGER_SEC, &lg, sizeof lg) != 0) return 1;
+  // SO_NREAD / SO_NWRITE query socket queue counts via ioctl.
+  int qbytes = -1;
+  len = sizeof qbytes;
+  if (getsockopt(fd, SOL_SOCKET, SO_NREAD, &qbytes, &len) != 0 || qbytes != 0) return 1;
+  qbytes = -1;
+  len = sizeof qbytes;
+  if (getsockopt(fd, SOL_SOCKET, SO_NWRITE, &qbytes, &len) != 0 || qbytes != 0) return 1;
+  // NECP client UUID returns a 16-byte uuid_t.
+  unsigned char uuid[16];
+  memset(uuid, 0x55, sizeof uuid);
+  len = sizeof uuid;
+  if (getsockopt(fd, SOL_SOCKET, 0x1111, uuid, &len) != 0 || len != sizeof uuid) return 1;
+  for (size_t i = 0; i < sizeof uuid; ++i) if (uuid[i] != 0) return 1;
   // Closing an fd with a registered knote must drop it so a reused fd never fires the old knote.
   int kq = kqueue();
   if (kq < 0) return 1;

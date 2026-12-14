@@ -29,6 +29,7 @@ import android.widget.Toast;
 final class GuestQuickActions {
     static final String ACTION = "dev.idroid.panel.GUEST_QUICK_ACTIONS";
     private final MainActivity activity;
+    private final PanelView panel;
     private final Ui ui;
     private final SharedPreferences prefs;
     private final SharedPreferences.OnSharedPreferenceChangeListener changed = (p, key) -> {
@@ -39,7 +40,8 @@ final class GuestQuickActions {
     private Dialog dialog;
     private boolean restarting;
 
-    GuestQuickActions(MainActivity activity) {
+    GuestQuickActions(MainActivity activity, PanelView panel) {
+        this.panel = panel;
         this.activity = activity;
         ui = new Ui(activity);
         prefs = activity.getSharedPreferences("panel", Context.MODE_PRIVATE);
@@ -58,7 +60,7 @@ final class GuestQuickActions {
     private void updateButton() {
         boolean show = active && !restarting && dialog == null && prefs.getBoolean(QuickButton.ENABLED, false);
         if (show && floating == null) {
-            floating = new QuickButton(activity, prefs, background(24, 0xbc586273, 0xcc19212d), this::show);
+            floating = new QuickButton(activity, prefs, background(24, 0xbc586273, 0xcc19212d), this::show, panel::home);
             floating.attach(activity.findViewById(android.R.id.content));
         }
         if (floating != null) floating.setVisibility(show ? View.VISIBLE : View.GONE);
@@ -149,6 +151,11 @@ final class GuestQuickActions {
             if (d == dialog) dialog = null;
             updateButton();
         });
+        LinearLayout navigation = row(box);
+        button(navigation, R.drawable.ic_tray_back, R.string.nav_back, () -> {
+            if (panel.backStart(0, panel.getHeight() / 2f)) panel.backEnd(true);
+        });
+        button(navigation, R.drawable.ic_tray_switcher, R.string.nav_switcher, panel::appSwitcher);
         LinearLayout top = row(box);
         button(top, R.drawable.nav_assist, R.string.nav_enable_assist, () -> guest('E'));
         ImageButton control = button(top, R.drawable.nav_control, R.string.nav_control, () -> guest('C'));
@@ -161,7 +168,9 @@ final class GuestQuickActions {
         button(bottom, R.drawable.nav_switch, R.string.nav_switch,
                 () -> activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
         bottom.addView(new HoldPower(), cell());
-        dialog.setContentView(box);
+        android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
+        scroll.addView(box);
+        dialog.setContentView(scroll);
         Window w = dialog.getWindow();
         w.setBackgroundDrawable(ui.sheet(dp(24)));
         if (Build.VERSION.SDK_INT >= 31) w.setBackgroundBlurRadius(dp(20));

@@ -1,0 +1,27 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Safari tile repaints</title>
+<style>
+  body { margin: 0; color: #162c44; font: 24px system-ui; }
+  section { padding: 64px 16px; background: #badeff; }
+  section:nth-child(even) { background: #ffea98; }
+  .swap section { background: #ffea98; }
+  .swap section:nth-child(even) { background: #badeff; }
+</style>
+<body>
+<script>
+  const rows = Array.from({length: 24}, () =>
+    document.body.appendChild(document.createElement('section')));
+  let frame = 0;
+  function repaint() {
+    document.body.classList.toggle('swap', frame % 2 === 1);
+    rows.forEach((row, i) => {
+      row.textContent = `Row ${i + 1} · Repaint ${frame}`;
+    });
+    ++frame;
+  }
+  repaint();
+  setInterval(repaint, 1000);
+</script>

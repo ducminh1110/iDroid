@@ -393,7 +393,7 @@ final class FirmwareDownload {
                 if (!next.renameTo(list)) throw new IOException("cannot rename " + next);
             }
             try (RandomAccessFile file = new RandomAccessFile(part, "rw");
-                 FileOutputStream log = new FileOutputStream(list, true)) {
+                 FileOutputStream log = FirmwareChunkLog.append(list)) {
                 if (file.length() != size) file.setLength(size);
                 download(m, file.getChannel(), log, todo, got);
             }
@@ -615,7 +615,7 @@ final class FirmwareDownload {
     private byte[] get(long from, int count) throws IOException {
         HttpURLConnection c = from < 0 ? open(-count, -1) : open(from, from + count - 1);
         try (InputStream in = c.getInputStream()) {
-            return readAll(in);
+            return FirmwareRange.metadata(in, count);
         } finally {
             connections.remove(c);
             c.disconnect();
@@ -636,29 +636,19 @@ final class FirmwareDownload {
         c.setRequestProperty("Accept-Encoding", "identity");
         c.setRequestProperty("Range", from < 0 ? "bytes=" + from : "bytes=" + from + "-" + to);
         if (etag != null) c.setRequestProperty("If-Range", etag);
-        int code;
         try {
-            code = c.getResponseCode();
+            int code = c.getResponseCode();
+            if (code == 200) throw new Failed("the firmware on Apple's server has changed", false);
+            if (code == 404 || code == 410) throw new Failed("the firmware is no longer on Apple's server (" + code + ")", false);
+            if (code != 206) throw new IOException("HTTP " + code);
+            if (!FirmwareRange.sameArchive(c.getHeaderField("Content-Range"), device.ipswSize, from, to))
+                throw new Failed("the firmware on Apple's server is not the expected one", false);
+            if (etag == null) etag = c.getHeaderField("ETag");
+            return c;
         } catch (IOException e) {
             connections.remove(c);
             c.disconnect();
             throw e;
         }
-        if (code != 206) {
-            c.disconnect();
-            connections.remove(c);
-            if (code == 200) throw new Failed("the firmware on Apple's server has changed", false);
-            if (code == 404 || code == 410) throw new Failed("the firmware is no longer on Apple's server (" + code + ")", false);
-            throw new IOException("HTTP " + code);
-        }
-        // Content-Range: bytes A-B/TOTAL: the archive this build knows.
-        String range = c.getHeaderField("Content-Range");
-        if (range != null && range.contains("/")) {
-            String total = range.substring(range.indexOf('/') + 1).trim();
-            if (!total.equals("*") && Long.parseLong(total) != device.ipswSize)
-                throw new Failed("the firmware on Apple's server is not the expected one", false);
-        }
-        if (etag == null) etag = c.getHeaderField("ETag");
-        return c;
     }
 }

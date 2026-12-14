@@ -47,6 +47,9 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
 int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
                      uint64_t data_buf, uint64_t data_size, uint64_t* data_left, bool returning,
                      uint32_t thread);
+// Updates a workloop's tracked servicer/owner port when the serving thread's Mach port
+// name changes (for example after the guest drops its TSD send right and calls thread_self).
+void workloop_rebind_thread(uint64_t id, uint32_t old_thread, uint32_t new_thread);
 
 // Applies changes to the workqueue kqueue only.
 void workq_apply(uint64_t changes, int nchanges);

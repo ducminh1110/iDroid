@@ -4,8 +4,10 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/blacktop/go-plist"
@@ -201,6 +203,63 @@ func TestCameraUltraWideWithoutPresets(t *testing.T) {
 		presets := d["MultiStream"].(map[string]any)["AVCaptureSessionPresets"].(map[string]any)
 		if _, ok := presets["Photo"]; !ok || len(presets) != 3 {
 			t.Fatalf("ultra wide presets = %v", presets)
+		}
+	}
+}
+
+// An iPad's firmware: its profile is J310's, its front camera the ultra wide one, and the
+// provider still reads the D27 path.
+func TestCameraPadProfile(t *testing.T) {
+	root := t.TempDir()
+	pad := filepath.Join(root, padCameraProfile)
+	if err := os.MkdirAll(filepath.Dir(pad), 0755); err != nil {
+		t.Fatal(err)
+	}
+	var devices []any
+	for _, name := range []string{"Back Camera", "Front Ultra Wide Camera", "Front Virtual Camera"} {
+		devices = append(devices, map[string]any{"uniqueName": name, "MultiStream": map[string]any{"AVCaptureSessionPresets": map[string]any{"Common": map[string]any{}, "Photo": map[string]any{}}}})
+	}
+	if err := writePlist(pad, map[string]any{"AVCaptureDevices": devices}); err != nil {
+		t.Fatal(err)
+	}
+	tree := filepath.Join(t.TempDir(), "DeviceTree")
+	if err := os.WriteFile(tree, tinyTree(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := installRegistry(root, tree); err != nil {
+		t.Fatal(err)
+	}
+	module := filepath.Join(t.TempDir(), "provider")
+	caps := filepath.Join(t.TempDir(), "caps.json")
+	if err := os.WriteFile(module, []byte("provider"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caps, []byte(`{"Back Camera":{"width":4096,"height":3072},"Front Camera":{"width":3840,"height":2160}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for boot := 0; boot < 2; boot++ {
+		if err := cameraCmd([]string{root, module, caps}); err != nil {
+			t.Fatal(err)
+		}
+		want, err := os.ReadFile(pad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(root, cameraProfile))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("boot %d: the provider's copy differs from the iPad's profile (%v)", boot, err)
+		}
+		var profile map[string]any
+		if _, err := plist.Unmarshal(got, &profile); err != nil {
+			t.Fatal(err)
+		}
+		var found []string
+		for _, entry := range profile["AVCaptureDevices"].([]any) {
+			d := entry.(map[string]any)
+			found = append(found, fmt.Sprint(d["uniqueName"], "=", d["iDroidStream"]))
+		}
+		if got := strings.Join(found, ","); got != "Back Camera=5,Front Camera=7" {
+			t.Fatalf("boot %d: devices %s", boot, got)
 		}
 	}
 }

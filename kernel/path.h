@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstring>
 
+struct stat;
+
 namespace idroid::path {
 
 inline constexpr size_t kMax = 4096;
@@ -46,6 +48,11 @@ void fork_child();
 // FSOPT_NOFOLLOW_ANY.
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out = nullptr,
             const char* base_guest = nullptr, bool no_link_anywhere = false);
+// Like resolve(), and also gives the final component's lstat metadata, where the walk took
+// one that is not a link, so the caller need not stat the same file again. have_st says
+// whether it did.
+int resolve_stat(const char* guest, bool follow_last, char* host_out, struct stat* st_out,
+                 bool* have_st, const char* base_guest = nullptr);
 
 // Resolved host paths. After link fails, return the Linux errno or zero for
 // a shared WebKit cache body (NetworkCache on iOS, WebKitCache on macOS).

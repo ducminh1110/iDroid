@@ -1,0 +1,16 @@
+{
+  "fill": { "solid": "extended-srgb:1.000,1.000,1.000,1.000" },
+  "fill-specializations": [
+    { "appearance": "dark", "value": { "solid": "extended-srgb:0.000,0.000,0.000,1.000" } }
+  ],
+  "groups": [{
+    "layers": [{ "image-name": "Details.svg", "name": "Eyes and apple" }],
+    "specular": false,
+    "translucency": { "enabled": false, "value": 0 }
+  }, {
+    "layers": [{ "image-name": "Robot.svg", "name": "iDroid" }],
+    "specular": false,
+    "translucency": { "enabled": false, "value": 0 }
+  }],
+  "supported-platforms": { "squares": ["iOS"] }
+}

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- tests/guest/location.c's reader: entitled to net.idroid.location (kernel/sensors.h). -->
+<plist version="1.0">
+<dict>
+  <key>dev.idroid.location.read</key><true/>
+</dict>
+</plist>

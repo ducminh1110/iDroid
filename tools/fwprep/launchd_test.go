@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/blacktop/go-plist"
 )
@@ -384,9 +385,9 @@ func TestDisableDaemonsPreservesExistingOnFailure(t *testing.T) {
 	}
 }
 
-// A watch's root gets its cache's patches of this version once; a phone's root is left alone,
-// and so is a watch's root that has no cache yet.
-func TestWatchCachePatchesAreRefreshedOnce(t *testing.T) {
+// A root gets its cache's patches of this version once, a phone's where its cache is (the OS
+// cryptex) and a watch's too; a root that has no cache yet is left alone.
+func TestCachePatchesAreRefreshedOnce(t *testing.T) {
 	mk := func(product string, cache bool) string {
 		root := t.TempDir()
 		cs := filepath.Join(root, "System/Library/CoreServices")
@@ -402,6 +403,9 @@ func TestWatchCachePatchesAreRefreshedOnce(t *testing.T) {
 		}
 		if cache {
 			dir := filepath.Join(root, "System/Library/Caches/com.apple.dyld")
+			if product == "iPhone OS" {
+				dir = filepath.Join(root, "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld")
+			}
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -421,13 +425,14 @@ func TestWatchCachePatchesAreRefreshedOnce(t *testing.T) {
 		cache   bool
 		want    string
 	}{
-		{"iPhone OS", true, ""},
+		{"iPhone OS", false, ""},
+		{"iPhone OS", true, phoneCachePatchVersion},
 		{"Watch OS", false, ""},
 		{"Watch OS", true, watchCachePatchVersion},
 	} {
 		root := mk(c.product, c.cache)
 		for i := 0; i < 2; i++ {
-			if err := refreshWatchCachePatches(root); err != nil {
+			if err := refreshCachePatches(root); err != nil {
 				t.Fatalf("%s cache=%v: %v", c.product, c.cache, err)
 			}
 		}
@@ -1882,4 +1887,60 @@ func TestRefreshMacDefaultWallpaper(t *testing.T) {
 			t.Errorf("expected no stamp when asset absent (err=%v)", err)
 		}
 	})
+}
+
+func TestLocationJob(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	daemon := filepath.Join(root, "usr/libexec/idroid-location")
+	for _, file := range []string{cache, daemon} {
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(daemon, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	read := func() map[string]any {
+		raw, err := os.ReadFile(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc["LaunchDaemons"].(map[string]any)
+	}
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	if job := read()[locationJobKey]; !reflect.DeepEqual(job, locationJob()) {
+		t.Fatalf("location job = %#v", job)
+	}
+	// Once there, the cache is left as it is.
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(cache, old, old); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.Stat(cache)
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.Stat(cache); !after.ModTime().Equal(before.ModTime()) {
+		t.Error("the cache was written again")
+	}
+	// Without the daemon, no job.
+	if err := os.Remove(daemon); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := read()[locationJobKey]; ok {
+		t.Fatal("the location job stayed without its daemon")
+	}
 }

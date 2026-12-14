@@ -51,9 +51,10 @@ final class DisplayLink {
         setSurface(surface, parent != null && parent.isValid() ? parent : null);
     }
 
-    /** The panel's rectangle on that surface, and whether the panel is on. */
-    static synchronized void panel(PanelView view, int left, int top, int width, int height, boolean on) {
-        if (view == owner) setPanel(left, top, width, height, on);
+    /** The panel's rectangle on that surface, its quarter-turn rotation from portrait, and whether it is on. */
+    static synchronized void panel(PanelView view, int left, int top, int width, int height,
+                                   int quarterTurns, boolean on) {
+        if (view == owner) setPanel(left, top, width, height, quarterTurns, on);
     }
 
     /** How much the layer shows, from 0 (hidden: what is under it shows) to 1. */
@@ -75,6 +76,11 @@ final class DisplayLink {
         return LOADED ? frameSizeNative() : 0;
     }
 
+    /** Whether the layer currently has a committed frame shown on SurfaceFlinger. */
+    static synchronized boolean onScreen(PanelView view) {
+        return LOADED && view == owner && onScreenNative();
+    }
+
     /**
      * Called from the link's thread when the pictures' size is new (its first, or another);
      * the panel lays out again by it. The main thread's, where there is one to post to.
@@ -84,20 +90,35 @@ final class DisplayLink {
         if (view != null) view.post(view::layoutByFrameSize);
     }
 
+    /** Called when the layer's first frame transaction completes on SurfaceFlinger. */
+    private static void onLayerShown() {
+        PanelView view = owner;
+        if (view != null) view.post(view::onLayerShown);
+    }
+
     /** How many pictures a second the layer gets at most: what it asks the screen to refresh at. */
     static synchronized void frameRate(PanelView view, float hz) {
         if (view == owner) setFrameRate(hz);
     }
 
-    /** At most half a display period after a flick; none while a finger is down. */
+    /** Renewed as the finger moves. Only wait for a commit when the two clocks match. */
+    static synchronized void drag(PanelView view, int guestHz) {
+        if (view != owner || Build.VERSION.SDK_INT < 31) return;
+        Display d = view.getDisplay();
+        float hz = d == null ? 0 : d.getRefreshRate();
+        setPacing(ScrollPacing.dragWaitNanos(guestHz, hz), ScrollPacing.STOPPED_MS * 1_000_000L, true);
+    }
+
+    /** No end-of-scroll event on the link. Cover the fast part after a flick. */
     static synchronized void fling(PanelView view, boolean start) {
         if (view != owner || Build.VERSION.SDK_INT < 31) return;
         Display d = start ? view.getDisplay() : null;
         // Use the screen's rate at lift, not the guest's (which can be higher).
-        setFling(d == null ? 0 : Math.round(1e9 / Math.max(60, d.getRefreshRate())) / 2);
+        long period = d == null ? 0 : Math.round(1e9 / Math.max(60, d.getRefreshRate()));
+        setPacing(period, 1_250_000_000L, false);
     }
 
-    private static native void setFling(long waitNanos);
+    private static native void setPacing(long periodNanos, long durationNanos, boolean drag);
 
     private static native void setSurface(Surface surface, SurfaceControl parent);
 
@@ -109,7 +130,9 @@ final class DisplayLink {
 
     private static native long frameSizeNative();
 
-    private static native void setPanel(int left, int top, int width, int height, boolean on);
+    private static native boolean onScreenNative();
+
+    private static native void setPanel(int left, int top, int width, int height, int quarterTurns, boolean on);
 
     private DisplayLink() {}
 }

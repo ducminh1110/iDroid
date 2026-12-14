@@ -67,7 +67,7 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    preparation would delete. The standalone `fwprep extract` keeps them.
 3. **Shared cache (`fwprep cache`).** During installation, each worker rebases a subcache
    at slide 0 and rewrites thread-pointer accesses and ISA compatibility instructions
-   (`-ldar`, `-nopauth`) as soon as it finishes writing that file. This avoids reading
+   (`-ldar`, `-nopauth`, `-nolse2`) as soon as it finishes writing that file. This avoids reading
    several GB back from storage. The cache step then uses the main file's UUID to select
    and apply the patches defined in `tools/fwprep/cache.go`. The standalone `fwprep cache`
    still does all of this on an extracted directory.
@@ -190,6 +190,10 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   edge is the one the panel saw the touch come down at before Android took it. The whole
   right edge is Android's for this, so an iOS app's own swipe from that edge (Safari's
   forward) does not reach it.
+  macOS uses native touchscreen input by default, including app-supported multi-finger
+  gestures. **Settings → macOS touch input** can switch to **Trackpad** without rebooting.
+  When macOS is shown on an external display, the device running the app acts as a trackpad
+  regardless of this setting.
 - **Motion sensors (`MotionSensors.java`).** Android's accelerometer, gyroscope and
   magnetometer, each turned on while iOS wants it (CMMotionManager's updates, through the
   sensors' HID services in `backboardd`) at the rate it asks for; samples go over the panel
@@ -200,6 +204,13 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   held (from gravity, sent when it changes), from which `locationd` tells `backboardd` how
   to turn the screen. `locationd` is enabled again for this (on a phone only: a watch's
   registry has no motion services).
+- **Location (`LocationLink.java`).** While iDroid is in front on an iPhone or iPad, Android's
+  fused (or GPS and network) provider's fixes go over the battery link, each with the time
+  Android made it. `ikernel` keeps the latest in the shared arena and serves it as
+  `net.idroid.location` only to a program signed with `dev.idroid.location.read`:
+  `idroid-location` (`guest/location`), which hands it to `locationd` as its simulated
+  location (CoreLocation's `CLSimulationManager`) and switches Location Services on once per
+  root. Apps then ask `locationd`, which answers as the user allowed each of them.
 - **Audio (`AudioLink.java`).** Plays speaker audio from the audio link through an Android
   `AudioTrack` while the app is on screen. iOS controls its own volume with the volume keys,
   and Android's media volume scales on top.
@@ -237,6 +248,11 @@ If the active source is absent (for example on a stacked 464XLAT link), the kern
 queries Linux for that address and its route. A directly connected default route
 identifies the link itself and has no IPv4 gateway.
 
+In a shared log archive, `device.txt` reports the saved IPv4 default route as
+`direct`, `via gateway` or `none` without including addresses. An empty snapshot
+has no IPv4 records. Check the timestamp of `network-v4` in the file listing.
+The snapshot can outlive the panel and does not establish Internet reachability.
+
 Guest networking (`kernel/bsd_net.cpp`, `guest/dns/idroid-dns.c`) uses Android sockets and
 the app's network access:
 
@@ -246,8 +262,8 @@ the app's network access:
   The process's epoll thread watches the panel's atomic replacement of `network-v4`
   through inotify and checks the effective IPv4 route again, even while clients are
   waiting. Its timer thread also checks every three seconds while clients exist,
-  as the file can outlive the panel. A change of route availability makes all
-  their results unread again. Duplicates surviving a fork share the client and
+  as the file can outlive the panel. A change of the route (its availability or
+  the source address it selects) makes all their results unread again. Duplicates surviving a fork share the client and
   flow tables with the parent, along with the descriptor's readiness.
 - The optional `idroid-dns` daemon uses Android's resolver for IPv4 lookups. It answers
   `Network.framework` on `com.apple.dnssd.service`. For libc's `getaddrinfo`, it answers
@@ -326,6 +342,9 @@ and malformed names. A standalone guest does not run the system daemons.
 | `guest/audio/` | speaker and actuator driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
 | `guest/dns/` | IPv4 DNS bridge (`idroid-dns`) for libc and `Network.framework` (`scripts/build-dns.sh`) |
 | `guest/installer/` | IPA installer daemon inside iOS (`scripts/build-installer.sh`) |
+| `guest/camera/` | Camera2 capture provider for the D27 guest (`scripts/build-camera.sh`) |
+| `guest/clipboard/` | on-demand plain-text clipboard helper between Android and iOS |
+| `guest/location/` | location daemon: the host's fixes to `locationd` as a simulated location (`scripts/build-location.sh`) |
 | `gpu/` | hardware rendering: `gpu-host`, patches to `reims-vgpu` and `metal2vulkan`, Metal bundle compat stubs, device records, tests & perf scripts ([gpu/README.md](../gpu/README.md)) |
 | `app/` | the Android app (`dev.idroid.panel`, plain Java + JNI) |
 | `scripts/` | build, run, boot, demo, test, and symbolication scripts; `device.sh` defines `IDROID_TARGET` (`shell`, `app` or `local`) |

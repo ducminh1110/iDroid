@@ -51,10 +51,13 @@ const char* mach_name(int n) {
   return "?";
 }
 
-void dispatch(ucontext_t* uc) {
+static void call(ucontext_t* uc) {
   // Probes go in once the program is past its start (dyld maps over the cache's pages).
   probe_tick();
   Ctx c{uc, current_thread()};
+  // Looking at the clock costs a third of the shortest traps: each thread does it at its first
+  // one and then at every 16th.
+  if (c.th && (c.th->traps++ & 15) == 0) commpage::quiescent_tick();
   uint64_t* x = c.x();
   uint64_t num = x[16];
   // The ARM time traps use a 32-bit call number in w16. The guest never sleeps.
@@ -167,6 +170,14 @@ void dispatch(ucontext_t* uc) {
     x[1] = r.v1;
     uc->uc_mcontext.pstate &= ~kCarry;
   }
+}
+
+// Every system call of the guest. A thread of a process that ends, by another one's doing, neither
+// begins one nor gets back from it.
+void dispatch(ucontext_t* uc) {
+  proc::stay_if_ending();
+  call(uc);
+  proc::stay_if_ending();
 }
 
 void guest_crashed(int sig) {

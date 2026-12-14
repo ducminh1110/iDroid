@@ -15,12 +15,14 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "gpu.h"
 #include "ipc.h"
 #include "log.h"
+#include "memobj.h"
 #include "path.h"
 #include "shm.h"
 #include "vm.h"
@@ -41,7 +43,9 @@ constexpr uint64_t kState2 = 0x2000;        // the second shared block (timestam
 
 // State every client reads through the pointer at reply + 8 (offsets from
 // IOSurface.framework's accessors).
-constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18, kStDisplayable = 0x2d;
+constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18,
+                   kStAttachSeed = 0x20, kStAttachSize = 0x28, kStDisplayable = 0x2d,
+                   kStBulk = 0x34;  // the bulk attachments: kBulkAttachments bytes
 // ikernel's own word at the state page's end, which no client reads: nonzero once the GPU was
 // asked to work on the surface in place, so its CPU locks go to the GPU's host.
 constexpr uint64_t kStOnGpu = kStatePage - 8;
@@ -82,6 +86,320 @@ std::vector<Local> g_local;
 
 void file_of(uint32_t id, char* out, size_t cap) {
   snprintf(out, cap, "%s/ios-%u", path::shm_dir(), id);
+}
+
+void kv_file_of(uint32_t id, char* out, size_t cap) {
+  snprintf(out, cap, "%s/ios-%u-kv", path::shm_dir(), id);
+}
+
+// Full OSSerializeBinary value tree so object references (type 12) can be resolved
+// against the original stream before serializing standalone per-key attachment blobs.
+struct OssVal {
+  uint32_t type = 0;   // 1=dict, 2=array, 3=set, 4=number, 8=symbol, 9=string, 10=data, 11=bool
+  uint32_t meta = 0;   // number bit-width or bool value
+  uint64_t num = 0;
+  std::vector<uint8_t> bytes;
+  std::vector<OssVal> items;  // for dict: alternating key, val
+};
+
+bool oss_decode_one(const uint8_t* buf, size_t len, size_t& off, int depth,
+                    std::vector<OssVal>& objs, OssVal& out, bool* end_out) {
+  if (depth > 16 || off > len || len - off < 4) return false;
+  uint32_t hdr = 0;
+  memcpy(&hdr, buf + off, 4);
+  off += 4;
+  *end_out = (hdr & 0x80000000u) != 0;
+  uint32_t type = (hdr >> 24) & 0x7fu;
+  uint32_t count = hdr & 0x00ffffffu;
+  if (type == 12) {  // kOSSerializeObject: reference to earlier object
+    if (count >= objs.size()) return false;
+    out = objs[count];
+    return true;
+  }
+  const size_t my_idx = objs.size();
+  objs.emplace_back();
+  out = OssVal{};
+  out.type = type;
+  switch (type) {
+    case 1: {  // Dictionary: key-value pairs terminated by kOSSerializeEndCollection
+      bool done = (count == 0);
+      while (!done) {
+        if (out.items.size() >= 4096) return false;
+        OssVal k, v;
+        bool ke = false;
+        if (!oss_decode_one(buf, len, off, depth + 1, objs, k, &ke)) return false;
+        if (!oss_decode_one(buf, len, off, depth + 1, objs, v, &done)) return false;
+        out.items.push_back(std::move(k));
+        out.items.push_back(std::move(v));
+      }
+      break;
+    }
+    case 2: case 3: {  // Array / Set: items terminated by kOSSerializeEndCollection
+      bool done = (count == 0);
+      while (!done) {
+        if (out.items.size() >= 4096) return false;
+        OssVal elem;
+        if (!oss_decode_one(buf, len, off, depth + 1, objs, elem, &done)) return false;
+        out.items.push_back(std::move(elem));
+      }
+      break;
+    }
+    case 4:  // Number: 64-bit value (8 bytes)
+      if (len - off < 8) return false;
+      out.meta = count;
+      memcpy(&out.num, buf + off, 8);
+      off += 8;
+      break;
+    case 8: case 9: case 10: {  // Symbol / String / Data: count bytes padded to 4
+      size_t padded = (static_cast<size_t>(count) + 3u) & ~3ull;
+      if (padded > len - off) return false;
+      out.bytes.assign(buf + off, buf + off + count);
+      off += padded;
+      break;
+    }
+    case 11:  // Boolean
+      out.meta = count;
+      break;
+    default:
+      return false;
+  }
+  objs[my_idx] = out;
+  return true;
+}
+
+void oss_emit_one(const OssVal& v, bool last, std::vector<uint8_t>& out) {
+  auto push_u32 = [&](uint32_t w) {
+    uint8_t b[4];
+    memcpy(b, &w, 4);
+    out.insert(out.end(), b, b + 4);
+  };
+  uint32_t end_bit = last ? 0x80000000u : 0u;
+  switch (v.type) {
+    case 1: {
+      uint32_t pairs = static_cast<uint32_t>(v.items.size() / 2);
+      push_u32(end_bit | (1u << 24) | pairs);
+      for (size_t i = 0; i + 1 < v.items.size(); i += 2) {
+        oss_emit_one(v.items[i], false, out);
+        oss_emit_one(v.items[i + 1], i + 2 >= v.items.size(), out);
+      }
+      break;
+    }
+    case 2: case 3: {
+      push_u32(end_bit | (v.type << 24) | static_cast<uint32_t>(v.items.size()));
+      for (size_t i = 0; i < v.items.size(); ++i) {
+        oss_emit_one(v.items[i], i + 1 == v.items.size(), out);
+      }
+      break;
+    }
+    case 4: {
+      push_u32(end_bit | (4u << 24) | (v.meta & 0x00ffffffu));
+      uint8_t b[8];
+      memcpy(b, &v.num, 8);
+      out.insert(out.end(), b, b + 8);
+      break;
+    }
+    case 8: case 9: case 10: {
+      push_u32(end_bit | (v.type << 24) | static_cast<uint32_t>(v.bytes.size() & 0x00ffffffu));
+      out.insert(out.end(), v.bytes.begin(), v.bytes.end());
+      while (out.size() & 3u) out.push_back(0);
+      break;
+    }
+    case 11:
+      push_u32(end_bit | (11u << 24) | (v.meta & 0x00ffffffu));
+      break;
+    default:
+      break;
+  }
+}
+
+std::vector<uint8_t> oss_serialize_standalone(const OssVal& v) {
+  std::vector<uint8_t> blob;
+  uint32_t magic = 0x000000d3u;
+  blob.resize(4);
+  memcpy(blob.data(), &magic, 4);
+  oss_emit_one(v, true, blob);
+  return blob;
+}
+
+bool oss_as_key(const OssVal& v, std::string& out) {
+  if (v.type != 8 && v.type != 9) return false;
+  size_t actual = v.bytes.size();
+  while (actual > 0 && v.bytes[actual - 1] == 0) --actual;
+  out.assign(reinterpret_cast<const char*>(v.bytes.data()), actual);
+  return !out.empty();
+}
+
+struct KvEntry {
+  std::string key;
+  std::vector<uint8_t> val;
+};
+
+// Parse IOSurface set_value payload starting after the 12-byte IOSurfaceValueArgs header.
+// Handles both single-key OSArray [value, key] (IOSurfaceSetValue) and bulk OSDictionary
+// {key: value, ...} (IOSurfaceSetValues) in OSSerializeBinary format, resolving any
+// internal object references so each stored value blob is self-contained.
+bool oss_parse_set_value(const uint8_t* buf, size_t len, std::vector<KvEntry>& updates) {
+  updates.clear();
+  if (len < 12) return false;
+  uint32_t magic = 0;
+  memcpy(&magic, buf, 4);
+  if (magic != 0x000000d3u && magic != 0x000000d4u) return false;
+  size_t off = 4;
+  std::vector<OssVal> objs;
+  OssVal root;
+  bool root_end = false;
+  if (!oss_decode_one(buf, len, off, 0, objs, root, &root_end)) return false;
+  if (root.type == 2 && root.items.size() == 2) {  // [value, key]
+    std::string key;
+    if (!oss_as_key(root.items[1], key)) return false;
+    updates.push_back({std::move(key), oss_serialize_standalone(root.items[0])});
+    return true;
+  }
+  const OssVal* dict = nullptr;
+  if (root.type == 1) {
+    dict = &root;
+  } else if (root.type == 2 && root.items.size() == 1 && root.items[0].type == 1) {
+    dict = &root.items[0];
+  }
+  if (dict && !dict->items.empty() && dict->items.size() <= 4096) {  // {key: value, ...}
+    for (size_t i = 0; i + 1 < dict->items.size(); i += 2) {
+      std::string key;
+      if (!oss_as_key(dict->items[i], key)) return false;
+      updates.push_back({std::move(key), oss_serialize_standalone(dict->items[i + 1])});
+    }
+    return !updates.empty();
+  }
+  return false;
+}
+
+// Serialize all surface attachments as an OSSerializeBinary OSDictionary.
+void oss_build_dict(const std::vector<KvEntry>& entries, std::vector<uint8_t>& out) {
+  out.clear();
+  auto push_u32 = [&](uint32_t w) {
+    uint8_t b[4];
+    memcpy(b, &w, 4);
+    out.insert(out.end(), b, b + 4);
+  };
+  push_u32(0x000000d3u);  // kOSSerializeBinarySignature
+  push_u32(0x80000000u | (1u << 24) | static_cast<uint32_t>(entries.size()));
+  for (size_t i = 0; i < entries.size(); ++i) {
+    const auto& e = entries[i];
+    if (e.val.size() < 8) continue;
+    const uint32_t klen1 = static_cast<uint32_t>(e.key.size() + 1);
+    push_u32((8u << 24) | klen1);  // kOSSerializeSymbol (NUL-terminated)
+    out.insert(out.end(), e.key.begin(), e.key.end());
+    out.push_back(0);
+    while (out.size() & 3u) out.push_back(0);
+    uint32_t vroot = 0;
+    memcpy(&vroot, e.val.data() + 4, 4);
+    if (i + 1 == entries.size()) vroot |= 0x80000000u;
+    else vroot &= ~0x80000000u;
+    push_u32(vroot);
+    out.insert(out.end(), e.val.begin() + 8, e.val.end());
+  }
+}
+
+constexpr size_t kMaxKvStoreBytes = 4u << 20;
+
+bool write_all_fd(int fd, const uint8_t* data, size_t len) {
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = write(fd, data + off, len - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
+    off += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+bool write_file_atomic(const char* dst, const uint8_t* data, size_t len) {
+  char tmp[path::kMax + 96];
+  snprintf(tmp, sizeof tmp, "%s.tmp.%d", dst, static_cast<int>(getpid()));
+  int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) return false;
+  bool ok = write_all_fd(fd, data, len);
+  if (close(fd) != 0) ok = false;
+  if (!ok || rename(tmp, dst) != 0) {
+    unlink(tmp);
+    return false;
+  }
+  return true;
+}
+
+enum class KvLoadStatus { kOk, kMissing, kError };
+
+KvLoadStatus kv_load(uint32_t id, std::vector<KvEntry>& entries) {
+  entries.clear();
+  char f[path::kMax + 64];
+  kv_file_of(id, f, sizeof f);
+  int fd = open(f, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return errno == ENOENT ? KvLoadStatus::kMissing : KvLoadStatus::kError;
+  struct stat st{};
+  if (fstat(fd, &st) != 0 || st.st_size < 0 || static_cast<size_t>(st.st_size) > kMaxKvStoreBytes) {
+    close(fd);
+    return KvLoadStatus::kError;
+  }
+  const size_t total = static_cast<size_t>(st.st_size);
+  std::vector<uint8_t> raw(total);
+  size_t got = 0;
+  while (got < total) {
+    ssize_t n = read(fd, raw.data() + got, total - got);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      close(fd);
+      return KvLoadStatus::kError;
+    }
+    if (n == 0) break;
+    got += static_cast<size_t>(n);
+  }
+  close(fd);
+  if (got != total) return KvLoadStatus::kError;
+  size_t pos = 0;
+  while (pos < total) {
+    if (total - pos < 8) { entries.clear(); return KvLoadStatus::kError; }
+    uint32_t klen = 0, vlen = 0;
+    memcpy(&klen, raw.data() + pos, 4);
+    memcpy(&vlen, raw.data() + pos + 4, 4);
+    pos += 8;
+    size_t rem = total - pos;
+    if (klen > rem || vlen > rem - klen) { entries.clear(); return KvLoadStatus::kError; }
+    KvEntry e;
+    e.key.assign(reinterpret_cast<const char*>(raw.data() + pos), klen);
+    pos += klen;
+    e.val.assign(raw.data() + pos, raw.data() + pos + vlen);
+    pos += vlen;
+    entries.push_back(std::move(e));
+  }
+  return KvLoadStatus::kOk;
+}
+
+bool kv_save(uint32_t id, const std::vector<KvEntry>& entries) {
+  mkdir(path::shm_dir(), 0777);
+  char f[path::kMax + 64];
+  kv_file_of(id, f, sizeof f);
+  if (entries.empty()) {
+    return unlink(f) == 0 || errno == ENOENT;
+  }
+  size_t total = 0;
+  for (const auto& e : entries) {
+    if (e.key.size() > kMaxKvStoreBytes || e.val.size() > kMaxKvStoreBytes) return false;
+    const size_t entry_sz = 8 + e.key.size() + e.val.size();
+    if (entry_sz > kMaxKvStoreBytes || entry_sz > kMaxKvStoreBytes - total) return false;
+    total += entry_sz;
+  }
+  std::vector<uint8_t> buf;
+  buf.reserve(total);
+  for (const auto& e : entries) {
+    uint32_t hdr[2] = {static_cast<uint32_t>(e.key.size()), static_cast<uint32_t>(e.val.size())};
+    const auto* hp = reinterpret_cast<const uint8_t*>(hdr);
+    buf.insert(buf.end(), hp, hp + 8);
+    buf.insert(buf.end(), e.key.begin(), e.key.end());
+    buf.insert(buf.end(), e.val.begin(), e.val.end());
+  }
+  return write_file_atomic(f, buf.data(), buf.size());
 }
 
 Surface* find(uint32_t id) {
@@ -189,6 +507,7 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     if (addr) vm::release(addr, len);
     return false;
   }
+  memobj::bump_maps_gen();
   g_local.push_back({id, addr, len, 1, in_ram, ram_at});
   *out = g_local.back();
   return true;
@@ -219,6 +538,11 @@ void drop_global(uint32_t id) {
     }
   }
   if (!gone) return;
+  {
+    char aux[path::kMax + 64];
+    kv_file_of(id, aux, sizeof aux);
+    unlink(aux);
+  }
   if (!in_ram) {
     char f[path::kMax + 64];
     file_of(id, f, sizeof f);
@@ -523,6 +847,32 @@ void create_failed(const char* why, const Props& p, int32_t ret, bool fallback =
        n == limit ? " (no more of these from this process)" : "");
 }
 
+// Which bytes each bit of a change stands for, as IOSurface.framework compares them to make the
+// mask it sends (the fields have no public names; 0x4000, the byte at 100, is whether the colour
+// is not multiplied by its alpha).
+void set_bulk_attachments(uint8_t* at, const uint8_t* from, uint64_t have, uint64_t changed) {
+  static constexpr struct { uint8_t offset, size; } kFields[] = {
+      {0, 32},  {32, 16}, {48, 8},  {56, 1},  {57, 1},  {58, 1},  {59, 1},   {60, 1},
+      {61, 1},  {62, 1},  {63, 1},  {64, 24}, {88, 4},  {92, 8},  {100, 1},  {104, 8},
+      {112, 4}, {101, 1}, {102, 1}, {116, 12}, {128, 2}, {130, 2}};
+  for (size_t bit = 0; bit < sizeof kFields / sizeof kFields[0]; ++bit) {
+    const auto& f = kFields[bit];
+    if (!(changed >> bit & 1) || f.offset + uint64_t{f.size} > have) continue;
+    if (from) memcpy(at + f.offset, from + f.offset, f.size);
+    else memset(at + f.offset, 0, f.size);
+  }
+}
+
+// The same in the state page of surface id, where every client reads them.
+static int32_t change_bulk_attachments(uint32_t id, const uint8_t* from, uint64_t have, uint64_t changed) {
+  if (have > kBulkAttachments) return kIOReturnBadArgument;
+  Local l;
+  if (!local(id, &l)) return kIOReturnNotFound;
+  shm::Hold h(g->lock);  // two processes changing different ones
+  set_bulk_attachments(reinterpret_cast<uint8_t*>(l.addr + kStBulk), from, have, changed);
+  return 0;
+}
+
 int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
                const Props* props, std::vector<uint64_t>& out, std::vector<uint8_t>& struct_out) {
   switch (selector) {
@@ -616,12 +966,137 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       out[0] = ipc::kobject_port(mig::Kobj::kIoSurface, in[0]);
       return 0;
     }
-    // Properties and bookkeeping the kernel only stores: values, attachments, purgeable
-    // state, ownership, timestamps, accelerator binding, notifications.
-    case 5: case 9: case 11: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
-    case 27: case 31: case 33: case 43: case 44: case 50: case 52: case 54:
+    case 9: {  // set_value(IOSurfaceValueArgs: u32 id, u32 pad, u32 flags, OSSerializeBinary) -> u32 seed
+      if (struct_in.size() < 16) return kIOReturnBadArgument;
+      uint32_t id = 0;
+      memcpy(&id, struct_in.data(), 4);
+      std::vector<KvEntry> updates;
+      if (!oss_parse_set_value(reinterpret_cast<const uint8_t*>(struct_in.data() + 12), struct_in.size() - 12,
+                               updates)) {
+        return kIOReturnBadArgument;
+      }
+      Local l;
+      const bool have_local = local(id, &l);
+      uint32_t seed = 3;
+      {
+        shm::Hold h(g->lock);
+        if (!find(id)) return kIOReturnNotFound;
+        std::vector<KvEntry> entries;
+        if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
+        for (auto& u : updates) {
+          bool replaced = false;
+          for (auto& e : entries) {
+            if (e.key == u.key) { e.val = std::move(u.val); replaced = true; break; }
+          }
+          if (!replaced) entries.push_back(std::move(u));
+        }
+        std::vector<uint8_t> dict_blob;
+        oss_build_dict(entries, dict_blob);
+        if (!kv_save(id, entries)) return kIOReturnNoMemory;
+        if (have_local) {
+          uint32_t cur = word(l, kStAttachSeed)->load();
+          seed = (cur | 1u) + 2u;
+          word(l, kStAttachSize)->store(static_cast<uint32_t>(dict_blob.size()));
+          word(l, kStAttachSeed)->store(seed);
+        }
+      }
+      struct_out.resize(4);
+      memcpy(struct_out.data(), &seed, 4);
+      return 0;
+    }
+    case 10: {  // get_value(IOSurfaceValueArgs: u32 id, u32 pad, u32 flags, cstr key) -> 12B hdr + OSSerialize
+      if (struct_in.size() < 13) return kIOReturnBadArgument;
+      uint32_t id = 0;
+      memcpy(&id, struct_in.data(), 4);
+      size_t max_k = struct_in.size() - 12;
+      size_t klen = strnlen(reinterpret_cast<const char*>(struct_in.data() + 12), max_k);
+      std::string key(reinterpret_cast<const char*>(struct_in.data() + 12), klen);
+      Local l;
+      const bool have_local = local(id, &l);
+      uint32_t seed = 3;
+      std::vector<uint8_t> payload;
+      {
+        shm::Hold h(g->lock);
+        if (!find(id)) return kIOReturnNotFound;
+        if (have_local) {
+          uint32_t s = word(l, kStAttachSeed)->load();
+          if (s) seed = s;
+        }
+        std::vector<KvEntry> entries;
+        if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
+        if (key.empty()) {
+          oss_build_dict(entries, payload);
+        } else {
+          for (auto& e : entries) {
+            if (e.key == key) { payload = std::move(e.val); break; }
+          }
+        }
+      }
+      if (payload.empty()) {
+        struct_out.clear();
+        return 0;
+      }
+      struct_out.resize(12 + payload.size());
+      uint32_t hdr[3] = {seed, seed, 0};
+      memcpy(struct_out.data(), hdr, 12);
+      memcpy(struct_out.data() + 12, payload.data(), payload.size());
+      return 0;
+    }
+    case 11: {  // remove_value(IOSurfaceValueArgs: u32 id, u32 pad, u32 flags, cstr key) -> u32 seed
+      if (struct_in.size() < 13) return kIOReturnBadArgument;
+      uint32_t id = 0;
+      memcpy(&id, struct_in.data(), 4);
+      size_t max_k = struct_in.size() - 12;
+      size_t klen = strnlen(reinterpret_cast<const char*>(struct_in.data() + 12), max_k);
+      std::string key(reinterpret_cast<const char*>(struct_in.data() + 12), klen);
+      Local l;
+      const bool have_local = local(id, &l);
+      uint32_t seed = 3;
+      {
+        shm::Hold h(g->lock);
+        if (!find(id)) return kIOReturnNotFound;
+        std::vector<KvEntry> entries;
+        if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
+        if (key.empty()) {
+          entries.clear();
+        } else {
+          entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                       [&](const KvEntry& e) { return e.key == key; }),
+                        entries.end());
+        }
+        std::vector<uint8_t> dict_blob;
+        oss_build_dict(entries, dict_blob);
+        if (!kv_save(id, entries)) return kIOReturnNoMemory;
+        if (have_local) {
+          uint32_t cur = word(l, kStAttachSeed)->load();
+          seed = (cur | 1u) + 2u;
+          word(l, kStAttachSize)->store(entries.empty() ? 0u : static_cast<uint32_t>(dict_blob.size()));
+          word(l, kStAttachSeed)->store(seed);
+        }
+      }
+      struct_out.resize(4);
+      memcpy(struct_out.data(), &seed, 4);
+      return 0;
+    }
+    case 27: {  // set bulk attachments
+      // IOSurface.framework's argument (IOSurfaceClientSetBulkAttachments): the attachments, how
+      // many of their bytes the caller has at 0x88, which of them changed at 0x90, the surface at
+      // 0x98. There is no call to read them: every client does so in the state page.
+      if (struct_in.size() < 0xa0) return kIOReturnBadArgument;
+      uint64_t have, changed;
+      uint32_t id;
+      memcpy(&have, struct_in.data() + 0x88, 8);
+      memcpy(&changed, struct_in.data() + 0x90, 8);
+      memcpy(&id, struct_in.data() + 0x98, 4);
+      return change_bulk_attachments(id, reinterpret_cast<const uint8_t*>(struct_in.data()), have, changed);
+    }
+    // Properties and bookkeeping the kernel only stores: purgeable state, ownership,
+    // timestamps, accelerator binding, notifications.
+    case 5: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
+    case 31: case 33: case 43: case 44: case 50: case 52: case 54:
       return 0;
     default:
+      ILOG(kMissing, "IOSurface: unsupported selector %u (in=%zu struct_in=%zu)", selector, in.size(), struct_in.size());
       return kIOReturnUnsupported;
   }
 }
@@ -665,8 +1140,10 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       drop_global(id);
       return 0;
     }
-    case 8: case 9:  // remove bridged values / bulk attachments
+    case 8:  // remove bridged values
       return 0;
+    case 9:  // remove bulk attachments (id, which: the mask of method 27)
+      return static_cast<uint32_t>(change_bulk_attachments(id, nullptr, kBulkAttachments, p[1]));
     default:
       ILOG(kMissing, "IOSurface trap %u", index);
       return static_cast<uint32_t>(kIOReturnUnsupported);

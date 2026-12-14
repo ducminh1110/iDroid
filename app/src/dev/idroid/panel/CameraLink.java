@@ -40,6 +40,7 @@ import org.json.JSONException;
 
 /** Foreground Android endpoint for the guest capture service's camera streams. */
 final class CameraLink implements Closeable {
+    static final String ENABLED = "iphone_camera_enabled";
     static final int REQUEST = 71;
     private final Activity activity;
     private final HandlerThread thread = new HandlerThread("camera-frames");
@@ -51,6 +52,8 @@ final class CameraLink implements Closeable {
         final boolean front;
         /** The back camera at its widest zoom ratio, the guest's "Back Ultra Wide Camera". */
         final boolean wide;
+        // Camera handler only. Each shutter byte needs its own frame on a preview-only stream.
+        int pendingPreviewShots;
         Client(LocalSocket socket, boolean front, boolean wide) {
             this.socket = socket;
             this.front = front;
@@ -73,7 +76,6 @@ final class CameraLink implements Closeable {
     private Float zoomRatio;
     /** The name the guest's ultrawide lens has in the capabilities and the D27 profile. */
     static final String ULTRA_WIDE = "Back Ultra Wide Camera";
-    private boolean previewShot;
     private int copyRotation;
 
     CameraLink(Activity activity) throws IOException {
@@ -417,7 +419,6 @@ final class CameraLink implements Closeable {
             Size still = stillSize(activity, info, sizes);
             Size preview = previewSize(activity, sizes);
             if (preview == null) preview = still;
-            previewShot = false;
             reader = makeReader(client, out, preview, 0);
             if (!still.equals(preview))
                 stillReader = makeReader(client, out, still, 1);
@@ -493,8 +494,11 @@ final class CameraLink implements Closeable {
                             u.getBuffer(), u.getRowStride(), u.getPixelStride(),
                             v.getBuffer(), v.getRowStride(), v.getPixelStride());
                     if (tag == 0) {
-                        frame[0] = (byte) (previewShot ? 1 : 0);
-                        previewShot = false;
+                        frame[0] = 0;
+                        if (client.pendingPreviewShots > 0) {
+                            frame[0] = 1;
+                            client.pendingPreviewShots--;
+                        }
                     }
                 }
                 sending = true;
@@ -512,8 +516,8 @@ final class CameraLink implements Closeable {
     }
 
     private void captureStill(Client client) {
-        if (current != client || session == null) return;
-        if (stillReader == null) { previewShot = true; return; }
+        if (current != client || activeClient != client || session == null) return;
+        if (stillReader == null) { client.pendingPreviewShots++; return; }
         try {
             CaptureRequest shot = request(CameraDevice.TEMPLATE_STILL_CAPTURE, stillReader.getSurface());
             session.capture(shot, new CameraCaptureSession.CaptureCallback() {

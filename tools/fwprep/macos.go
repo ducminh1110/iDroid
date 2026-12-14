@@ -38,6 +38,7 @@ func macVolumeUUID(bsd string) string {
 // Display TimingElements and IOFBTransform are written with default geometry and synced at
 // boot by ikernel (kernel/iokit.cpp:sync_display_timing) to match --panel and --refresh.
 func buildMacRegistry(dt *dtNode) *regNode {
+	const displayUUID = "00000000-0000-0000-0000-000000000001"
 	id := &ids{0x100000100}
 
 	modelStr := macDevice
@@ -293,6 +294,8 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		hidService(id, "keyboard", "Apple Internal Keyboard", 0x01, 0x06, nil),
 		hidService(id, "pointer", "Apple Internal Trackpad", 0x01, 0x02, nil),
 		hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil),
+		hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04,
+			vDict{{"DisplayIntegrated", vBool(true)}, {"displayUUID", vStr(displayUUID)}}),
 	)
 
 	var find func(n *regNode, name string) *regNode
@@ -343,8 +346,8 @@ func buildMacRegistry(dt *dtNode) *regNode {
 					{"FullFrameRequired", vBool(true)},
 				}},
 				{"IOFBTransform", vU32(0)},
-				{"IOMFBUUID", vStr("00000000-0000-0000-0000-000000000001")},
-				{"DisplayContainerID", vStr("00000000-0000-0000-0000-000000000001")},
+				{"IOMFBUUID", vStr(displayUUID)},
+				{"DisplayContainerID", vStr(displayUUID)},
 				{"IOMFBDisplayRefresh", vU32(60)},
 				{"Transport", vDict{
 					{"Downstream", vStr("DisplayPort")},

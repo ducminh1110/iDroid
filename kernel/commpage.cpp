@@ -4,16 +4,19 @@
 // (layout version 1). Offsets from xnu osfmk/arm/cpu_capabilities.h.
 #include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstring>
-#include <initializer_list>
 #include <ctime>
+#include <initializer_list>
 
 #include "commpage.h"
 #include "log.h"
 #include "signals.h"
+#include "quiescent.h"
 #include "vm.h"
 
 extern "C" __attribute__((visibility("hidden"))) uint64_t g_fast_time_boot_cnt = 0;
@@ -27,20 +30,39 @@ void put(uint8_t* page, uint32_t off, T v) {
   memcpy(page + off, &v, sizeof v);
 }
 
-uint64_t cntfrq() {
-  uint64_t f;
-  asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
-  return f;
-}
-
 uint64_t cntvct() {
   uint64_t v;
   asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
   return v;
 }
 
-const uint64_t host_frequency = cntfrq();
+const uint64_t host_rate = host_frequency();
 const uint64_t boot_counter = cntvct();
+
+// _COMM_PAGE_CPU_QUIESCENT_COUNTER: how many times every CPU has been through the kernel.
+// dispatch_once and os_once keep its value in a token whose work is done, and a later call
+// turns the token into ~0, "done for everybody", once the counter has moved by four: no CPU
+// can then still hold something it read before the work. Code that reads tokens itself takes
+// any other value for "not done yet", so the counter has to move.
+//
+// Here it moves on guest traps, by one, each step at least 4 ms after the one before (quiescent.h).
+// Four steps take at least 12 ms: longer than the slowest scheduler tick (10 ms, HZ=100). That each
+// CPU that ran the process has been in the host's kernel by then is a rule of thumb, not a proof:
+// a kernel with full dynticks may leave a CPU alone that has one thread to run.
+constexpr uint32_t kQuiescentCounter = 0x180;
+
+// The read-write commpage as ikernel sees it: the guest's own mapping is read-only. The pace lies
+// behind the page, so that a fork's two sides, which share the page until one of them runs a
+// program, share it too.
+struct Shared {
+  uint8_t page[vm::kPage];
+  quiescent::Pace pace;
+};
+constexpr size_t kSharedSize = 2 * vm::kPage;
+static_assert(sizeof(Shared) <= kSharedSize);
+// Where it is mapped, for good: a new program's page comes in the old one's place, as a thread of
+// the old program may be in the middle of a step.
+Shared* g_shared = nullptr;
 
 // Host HWCAPs -> Darwin cpu_capabilities64.
 uint64_t capabilities(int ncpu) {
@@ -82,30 +104,50 @@ uint64_t frequency() { return kFrequency; }
 
 uint64_t absolute_time() {
   const uint64_t elapsed = cntvct() - boot_counter;
-  if (host_frequency == kFrequency) return kFrequency + elapsed;
-  if (host_frequency == 19200000) return kFrequency + elapsed + (elapsed >> 2);
-  return kFrequency + elapsed / host_frequency * kFrequency +
-         elapsed % host_frequency * kFrequency / host_frequency;
+  if (host_rate == kFrequency) return kFrequency + elapsed;
+  if (host_rate == 19200000) return kFrequency + elapsed + (elapsed >> 2);
+  return kFrequency + elapsed / host_rate * kFrequency +
+         elapsed % host_rate * kFrequency / host_rate;
 }
 
 void update_fast_time(bool allow) {
   g_fast_time_boot_cnt = boot_counter;
   uint32_t mode = 0;
   if (allow) {
-    if (host_frequency == kFrequency) mode = 1;
-    else if (host_frequency == 19200000) mode = 2;
+    if (host_rate == kFrequency) mode = 1;
+    else if (host_rate == 19200000) mode = 2;
   }
   __atomic_store_n(&g_fast_time_mode, mode, __ATOMIC_RELEASE);
 }
 
+void quiescent_tick() {
+  const auto now = [] {
+    uint64_t v;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+  };
+  auto& counter = *reinterpret_cast<std::atomic<uint64_t>*>(g_shared->page + kQuiescentCounter);
+  quiescent::Claim step;
+  if (quiescent::claim(counter, g_shared->pace, now(), host_rate, &step))
+    quiescent::publish(counter, g_shared->pace, step, cntvct);
+}
+
 void install() {
-  for (uint64_t addr : {vm::kCommpage, vm::kCommpageRo}) {
-    if (mmap(reinterpret_cast<void*>(addr), vm::kPage, PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
-      fatal("commpage map failed");
-    vm::mark(addr, vm::kPage, true);
-  }
-  auto* rw = reinterpret_cast<uint8_t*>(vm::kCommpage);
+  const int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-commpage", 1 /*MFD_CLOEXEC*/));
+  void* shared = fd >= 0 && ftruncate(fd, kSharedSize) == 0
+                     ? mmap(g_shared, kSharedSize, PROT_READ | PROT_WRITE, MAP_SHARED | (g_shared ? MAP_FIXED : 0), fd, 0)
+                     : MAP_FAILED;
+  if (shared == MAP_FAILED ||
+      mmap(reinterpret_cast<void*>(vm::kCommpage), vm::kPage, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0) ==
+          MAP_FAILED ||
+      mmap(reinterpret_cast<void*>(vm::kCommpageRo), vm::kPage, PROT_READ | PROT_WRITE,
+           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+    fatal("commpage map failed");
+  close(fd);
+  for (uint64_t addr : {vm::kCommpage, vm::kCommpageRo}) vm::mark(addr, vm::kPage, true);
+  g_shared = static_cast<Shared*>(shared);
+  g_shared->pace.store(cntvct() & ~1ull, std::memory_order_relaxed);
+  auto* rw = g_shared->page;
   auto* ro = reinterpret_cast<uint8_t*>(vm::kCommpageRo);
   int ncpu = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
   uint64_t caps = capabilities(ncpu);
@@ -133,7 +175,7 @@ void install() {
   }
   // The A15 timebase is also used by Swift when it converts task deadlines to ticks.
   // Only let the guest read the hardware counter directly when its frequency matches.
-  const bool direct = host_frequency == kFrequency;
+  const bool direct = host_rate == kFrequency;
   put<uint64_t>(rw, 0x088, direct ? kFrequency - boot_counter : 0);
   put<uint8_t>(rw, 0x090, direct ? 1 : 0);  // USER_TIMEBASE_SPEC or USER_TIMEBASE_NONE
   put<uint8_t>(rw, 0x091, 0);                          // no continuous hw clock
@@ -144,12 +186,12 @@ void install() {
   put<uint64_t>(rw, 0x0A0, wall_us - absolute_time() / (kFrequency / 1000000));
   put<uint8_t>(rw, 0x0C8, 0);                          // no approximate time
   mprotect(ro, vm::kPage, PROT_READ);
-  mprotect(rw, vm::kPage, PROT_READ);  // the guest only reads it; the kernel remaps to write
   update_fast_time(!(log_on(Log::kTrap) || log_on(Log::kEnter) || log_on(Log::kCaller)) &&
                    !probes_configured());
-  ILOG(kLoad, "commpage caps %#llx ncpu %d mem %llu timebase %llu/%llu",
+  ILOG(kLoad, "commpage caps %#llx ncpu %d mem %llu timebase %llu/%llu, host counter %llu Hz (CNTFRQ_EL0 %llu)",
        (unsigned long long)caps, ncpu, (unsigned long long)mem,
-       (unsigned long long)kTimebaseNumer, (unsigned long long)kTimebaseDenom);
+       (unsigned long long)kTimebaseNumer, (unsigned long long)kTimebaseDenom,
+       (unsigned long long)host_rate, (unsigned long long)reported_frequency());
 }
 
 }  // namespace idroid::commpage

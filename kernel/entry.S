@@ -30,6 +30,7 @@
 #define MC_SP       256
 #define MC_PC       264
 #define MC_PSTATE   272
+#define TH_FAST_FPSR 5264  // fast_fpsr, beside fast_q in ThreadHost (signals.h)
 
 // void idroid_enter_guest_regs(const uint64_t regs[11])  x0..x7, sp, pc, x18
     .globl idroid_enter_guest_regs
@@ -176,6 +177,10 @@ idroid_fast_svc_entry:
     stp q26, q27, [x1, #13*32]
     stp q28, q29, [x1, #14*32]
     stp q30, q31, [x1, #15*32]
+    mrs x0,  fpsr
+    str w0,  [x17, #TH_FAST_FPSR]
+    mrs x0,  fpcr
+    str w0,  [x17, #(TH_FAST_FPSR + 4)]
 
     // Switch to host stack (strictly inside [th + 8KiB, th + 256KiB) so current_thread()
     // and sigaltstack both recognize it), host shadow call stack (x18), and bionic TLS.

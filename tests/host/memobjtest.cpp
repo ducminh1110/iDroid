@@ -111,7 +111,9 @@ int map_anon(uint64_t* addr, uint64_t len, uint64_t, uint32_t flags, int prot) {
   if (!addr || !*addr || (flags & 1)) return 3;
   void* r = mmap(reinterpret_cast<void*>(*addr), round_up(len), prot,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-  return r == MAP_FAILED ? 3 : 0;
+  if (r == MAP_FAILED) return 3;
+  memobj::bump_maps_gen();
+  return 0;
 }
 void mark(uint64_t, uint64_t, bool) {}
 void note_ro_cache_write(uint64_t, uint64_t) {}
@@ -120,6 +122,7 @@ void release(uint64_t addr, uint64_t len) {
   memobj::on_unmap(addr, len);
   mmap(reinterpret_cast<void*>(addr), len, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+  memobj::bump_maps_gen();
 }
 bool share_at(uint64_t, uint64_t, uint64_t) { return false; }
 bool write_held(uint64_t) { return false; }
@@ -400,11 +403,12 @@ int main() {
     uint32_t port = make_4page_entry(0x50, &eid);
     uint64_t va = map_remote_4page(1, eid, PROT_READ);
     check(memobj::on_remote_fault(va), "first thread realizes PROT_READ mapping");
+    memobj::on_protect(va, 4 * vm::kPage, PROT_READ);
     PeerRetryArgs pa{va, false, true};
     pthread_t th;
     pthread_create(&th, nullptr, peer_retry_thread, &pa);
     pthread_join(th, nullptr);
-    check(pa.first_retry, "late peer thread gets single retry after slot cleared");
+    check(pa.first_retry, "late remote reader gets one retry across PROT_READ");
     check(!pa.second_retry, "second fault on same page+generation rejected (genuine fault)");
 
     // Real SIGSEGV write to PROT_READ realized mapping must deliver a fault (not loop).
@@ -523,6 +527,24 @@ int main() {
           "handle_write_fault accepts SEGV_ACCERR on tracked CoW src");
     check(!memobj::handle_write_fault(SIGSEGV, SEGV_MAPERR, 0x100000000ull, unmapped_va),
           "handle_write_fault rejects unmapped address");
+
+    // Both writers faulted before the first one restored the entire range.
+    // The second one may be on a different page, after the last guard is gone.
+    auto delayed = [](void* ptr) -> void* {
+      uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+      bool once = memobj::handle_write_fault(SIGSEGV, SEGV_ACCERR, 0x100000000ull, addr);
+      bool twice = memobj::handle_write_fault(SIGSEGV, SEGV_ACCERR, 0x100000000ull, addr);
+      return once && !twice ? ptr : nullptr;
+    };
+    pthread_t writer;
+    void* page = reinterpret_cast<void*>(src_va + vm::kPage);
+    if (pthread_create(&writer, nullptr, delayed, page)) fatal("cannot start delayed writer");
+    void* result = nullptr;
+    pthread_join(writer, &result);
+    check(result == page, "late CoW writer retries exactly once");
+    memobj::on_protect(src_va, cow_len, PROT_READ);
+    check(!memobj::handle_write_fault(SIGSEGV, SEGV_ACCERR, 0x100000000ull, src_va),
+          "a new read-only protection cancels the CoW retry");
 
     // 9b. Real multi-threaded SIGSEGV write fault through shared handle_write_fault().
     memset(src, 0x5A, cow_len);
@@ -694,6 +716,371 @@ int main() {
     ipc::port_deallocate(child_port);
     ipc::port_deallocate(sub_port);
     ipc::port_deallocate(full_port);
+  }
+
+  // 11. Mutable (copy=false) and snapshot (copy=true) PROT_EXEC memory entries:
+  //     - make_entry preserves PROT_EXEC on the live source code page while connecting it to
+  //       the shared backing when permitted by the host;
+  //     - writes through a writable alias after local and remote copy=false PROT_EXEC aliases
+  //       are already realized propagate to both executable aliases and the source mapping;
+  //     - copy=true PROT_EXEC mappings remain isolated from subsequent writes.
+  {
+    const uint64_t code_src = 0x400500000ull;
+    const uint64_t code_rx  = 0x400510000ull;
+    const uint64_t code_rw  = 0x400520000ull;
+    const uint64_t code_cp  = 0x400530000ull;
+    uint64_t va = code_src;
+    check(vm::map_anon(&va, vm::kPage, 0, 0, PROT_READ | PROT_WRITE) == 0,
+          "exec entry: allocate source code page");
+    // ARM64: mov w0, #21 (0x528002a0); ret (0xd65f03c0)
+    auto* src_insn = reinterpret_cast<uint32_t*>(code_src);
+    src_insn[0] = 0x528002a0u;
+    src_insn[1] = 0xd65f03c0u;
+    __builtin___clear_cache(reinterpret_cast<char*>(code_src), reinterpret_cast<char*>(code_src + 8));
+    check(mprotect(reinterpret_cast<void*>(code_src), vm::kPage, PROT_READ | PROT_EXEC) == 0,
+          "exec entry: mark source page RX");
+
+    using Fn = int (*)();
+    uint64_t esz = vm::kPage;
+    uint32_t eport = 0;
+    int mkr = memobj::make_entry(&esz, code_src, PROT_READ | PROT_WRITE | PROT_EXEC, 0, &eport);
+    check((mkr == 0 && eport != 0) || mkr == 2,
+          "exec entry: make_entry from RX code page succeeds or reports protection refusal");
+    check(reinterpret_cast<Fn>(code_src)() == 21,
+          "exec entry: source code page remains executable after make_entry");
+
+    if (mkr == 0) {
+      uint64_t eid = 0;
+      ipc::kobject_of(eport, &eid);
+
+      uint64_t rx_va = code_rx, rw_va = code_rw, cp_va = code_cp;
+      int kr_rx = memobj::map_entry(eid, &rx_va, vm::kPage, 0, 0, 0, /*copy=*/false, PROT_READ | PROT_EXEC);
+      int kr_rw = memobj::map_entry(eid, &rw_va, vm::kPage, 0, 0, 0, /*copy=*/false, PROT_READ | PROT_WRITE);
+      int kr_cp = memobj::map_entry(eid, &cp_va, vm::kPage, 0, 0, 0, /*copy=*/true, PROT_READ | PROT_EXEC);
+      check(kr_rw == 0 && kr_cp == 0 && reinterpret_cast<Fn>(code_cp)() == 21,
+            "exec entry: writable shared alias and copy=true PROT_EXEC snapshot map and execute");
+
+      uint64_t rva = 0;
+      int kr_rem = memobj::map_entry_remote(1, eid, &rva, vm::kPage, 0, 0, 0, /*copy=*/false, PROT_READ | PROT_EXEC);
+      bool rem_realized = (kr_rem == 0 && rva != 0) && memobj::on_remote_fault(rva);
+
+      uint64_t rcp_va = 0;
+      int kr_rcp = memobj::map_entry_remote(1, eid, &rcp_va, vm::kPage, 0, 0, 0, /*copy=*/true, PROT_READ | PROT_EXEC);
+      bool rcp_realized = (kr_rcp == 0 && rcp_va != 0) && memobj::on_remote_fault(rcp_va);
+      check(rcp_realized && reinterpret_cast<Fn>(rcp_va)() == 21,
+            "exec entry: remote copy=true PROT_EXEC snapshot realizes and executes initial code");
+
+      if (kr_rx == 0 && rem_realized) {
+        check(reinterpret_cast<Fn>(code_rx)() == 21 && reinterpret_cast<Fn>(rva)() == 21,
+              "exec entry: local and remote copy=false PROT_EXEC aliases execute initial code");
+
+        // Mutate through writable alias AFTER local/remote copy=false and copy=true aliases are realized:
+        // mov w0, #79 (0x528009e0)
+        auto* rw_insn = reinterpret_cast<uint32_t*>(code_rw);
+        rw_insn[0] = 0x528009e0u;
+        __builtin___clear_cache(reinterpret_cast<char*>(code_src), reinterpret_cast<char*>(code_src + 8));
+        __builtin___clear_cache(reinterpret_cast<char*>(code_rx), reinterpret_cast<char*>(code_rx + 8));
+        __builtin___clear_cache(reinterpret_cast<char*>(rva), reinterpret_cast<char*>(rva + 8));
+        __builtin___clear_cache(reinterpret_cast<char*>(rcp_va), reinterpret_cast<char*>(rcp_va + 8));
+
+        check(reinterpret_cast<Fn>(code_src)() == 79 && reinterpret_cast<Fn>(code_rx)() == 79,
+              "exec entry: local copy=false PROT_EXEC alias and source observe post-map write");
+        check(reinterpret_cast<Fn>(rva)() == 79,
+              "exec entry: remote copy=false PROT_EXEC alias observes post-realization write");
+        check(reinterpret_cast<Fn>(code_cp)() == 21,
+              "exec entry: local copy=true PROT_EXEC snapshot stays isolated from mutable alias write");
+        check(reinterpret_cast<Fn>(rcp_va)() == 21,
+              "exec entry: remote copy=true PROT_EXEC snapshot stays isolated from mutable alias write");
+      } else {
+        check(kr_rx == 2 && kr_rem == 2,
+              "exec entry: host refusing shared PROT_EXEC reports KERN_PROTECTION_FAILURE locally and remotely");
+      }
+
+      if (rcp_va) unmap_backing(rcp_va, vm::kPage);
+      if (rva) unmap_backing(rva, vm::kPage);
+      if (kr_cp == 0) vm::release(code_cp, vm::kPage);
+      if (kr_rw == 0) vm::release(code_rw, vm::kPage);
+      if (kr_rx == 0) vm::release(code_rx, vm::kPage);
+      ipc::port_deallocate(eport);
+    }
+    vm::release(code_src, vm::kPage);
+
+    // 11b. Mutable entry created from a non-executable RW source: always succeeds even under
+    //      Android SELinux; mapping it with PROT_EXEC must either succeed (and stay isolated on
+    //      copy=true, both locally and remotely) or fail up front with KERN_PROTECTION_FAILURE (2)
+    //      on copy=false without publishing an unrealizable remote slot.
+    const uint64_t rw_src = 0x400540000ull;
+    const uint64_t rw_loc_rx = 0x400550000ull;
+    const uint64_t rw_loc_cp = 0x400560000ull;
+    va = rw_src;
+    check(vm::map_anon(&va, vm::kPage, 0, 0, PROT_READ | PROT_WRITE) == 0,
+          "exec entry from RW: allocate RW source page");
+    auto* rw_src_insn = reinterpret_cast<uint32_t*>(rw_src);
+    rw_src_insn[0] = 0x528002a0u;  // mov w0, #21
+    rw_src_insn[1] = 0xd65f03c0u;  // ret
+    uint64_t rw_esz = vm::kPage;
+    uint32_t rw_eport = 0;
+    check(memobj::make_entry(&rw_esz, rw_src, PROT_READ | PROT_WRITE, 0, &rw_eport) == 0 && rw_eport != 0,
+          "exec entry from RW: make_entry succeeds");
+    uint64_t rw_eid = 0;
+    ipc::kobject_of(rw_eport, &rw_eid);
+
+    uint64_t loc_cp = rw_loc_cp;
+    check(memobj::map_entry(rw_eid, &loc_cp, vm::kPage, 0, 0, 0, /*copy=*/true, PROT_READ | PROT_EXEC) == 0 &&
+              reinterpret_cast<Fn>(loc_cp)() == 21,
+          "exec entry from RW: local copy=true PROT_EXEC snapshot executes");
+    uint64_t rem_cp = 0;
+    check(memobj::map_entry_remote(1, rw_eid, &rem_cp, vm::kPage, 0, 0, 0, /*copy=*/true, PROT_READ | PROT_EXEC) == 0 &&
+              rem_cp != 0 && memobj::on_remote_fault(rem_cp) && reinterpret_cast<Fn>(rem_cp)() == 21,
+          "exec entry from RW: remote copy=true PROT_EXEC snapshot realizes and executes");
+
+    uint64_t loc_rx = rw_loc_rx;
+    int kr_loc_rx = memobj::map_entry(rw_eid, &loc_rx, vm::kPage, 0, 0, 0, /*copy=*/false, PROT_READ | PROT_EXEC);
+    uint64_t rem_rx = 0;
+    int kr_rem_rx =
+        memobj::map_entry_remote(1, rw_eid, &rem_rx, vm::kPage, 0, 0, 0, /*copy=*/false, PROT_READ | PROT_EXEC);
+    check(kr_loc_rx == kr_rem_rx && (kr_loc_rx == 0 || kr_loc_rx == 2),
+          "exec entry from RW: local and remote copy=false PROT_EXEC agree on support or KERN_PROTECTION_FAILURE");
+    if (kr_rem_rx == 2) {
+      check(rem_rx == 0, "exec entry from RW: refused remote copy=false PROT_EXEC publishes no pending address");
+    } else if (kr_rem_rx == 0) {
+      check(rem_rx != 0 && memobj::on_remote_fault(rem_rx) && reinterpret_cast<Fn>(rem_rx)() == 21,
+            "exec entry from RW: accepted remote copy=false PROT_EXEC realizes and executes");
+    }
+
+    const uint64_t rw_loc_rwx = 0x400570000ull;
+    uint64_t loc_rwx = rw_loc_rwx;
+    int kr_loc_rwx =
+        memobj::map_entry(rw_eid, &loc_rwx, vm::kPage, 0, 0, 0, /*copy=*/false, PROT_READ | PROT_WRITE | PROT_EXEC);
+    uint64_t rem_rwx = 0;
+    int kr_rem_rwx = memobj::map_entry_remote(1, rw_eid, &rem_rwx, vm::kPage, 0, 0, 0, /*copy=*/false,
+                                              PROT_READ | PROT_WRITE | PROT_EXEC);
+    check(kr_loc_rwx == kr_rem_rwx && (kr_loc_rwx == 0 || kr_loc_rwx == 2),
+          "exec entry from RW: local and remote copy=false RWX agree on support or KERN_PROTECTION_FAILURE");
+    if (kr_rem_rwx == 2) {
+      check(rem_rwx == 0, "exec entry from RW: refused remote copy=false RWX publishes no pending address");
+    } else if (kr_rem_rwx == 0) {
+      check(rem_rwx != 0 && memobj::on_remote_fault(rem_rwx) && reinterpret_cast<Fn>(rem_rwx)() == 21,
+            "exec entry from RW: accepted remote copy=false RWX realizes and executes");
+    }
+    if (rem_rwx) unmap_backing(rem_rwx, vm::kPage);
+    if (kr_loc_rwx == 0) vm::release(rw_loc_rwx, vm::kPage);
+
+    // Concurrent first-access race on a 4-page mutable copy=true PROT_EXEC remote mapping:
+    // verifies target pages stay inaccessible until atomic mremap finishes populating all pages.
+    {
+      bool exec_race_ok = true;
+      for (int iter = 0; iter < 32; ++iter) {
+        const uint64_t msrc = 0x4005c0000ull;
+        uint64_t mva = msrc;
+        if (vm::map_anon(&mva, 4 * vm::kPage, 0, 0, PROT_READ | PROT_WRITE) != 0)
+          fatal("map_anon 4page exec race failed");
+        const uint8_t tag = static_cast<uint8_t>(0x90 + (iter & 0x3f));
+        for (int p = 0; p < 4; ++p)
+          memset(reinterpret_cast<void*>(msrc + p * vm::kPage), tag + p, vm::kPage);
+        uint64_t msz = 4 * vm::kPage;
+        uint32_t mport = 0;
+        if (memobj::make_entry(&msz, msrc, PROT_READ | PROT_WRITE, 0, &mport) != 0)
+          fatal("make_entry 4page mutable exec race failed");
+        uint64_t meid = 0;
+        ipc::kobject_of(mport, &meid);
+        uint64_t rcp4 = 0;
+        if (memobj::map_entry_remote(1, meid, &rcp4, 4 * vm::kPage, 0, 0, 0, /*copy=*/true,
+                                     PROT_READ | PROT_EXEC) != 0 ||
+            rcp4 == 0)
+          fatal("map_entry_remote 4page copy=true PROT_EXEC failed");
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        RaceArgs a1{rcp4, tag, &ready, &go, false};
+        RaceArgs a2{rcp4 + 3 * vm::kPage, static_cast<uint8_t>(tag + 3), &ready, &go, false};
+        pthread_t t1, t2;
+        pthread_create(&t1, nullptr, race_reader_thread, &a1);
+        pthread_create(&t2, nullptr, race_reader_thread, &a2);
+        while (ready.load(std::memory_order_acquire) < 2) {}
+        go.store(true, std::memory_order_release);
+        pthread_join(t1, nullptr);
+        pthread_join(t2, nullptr);
+        if (!a1.ok || !a2.ok) exec_race_ok = false;
+        unmap_backing(rcp4, 4 * vm::kPage);
+        ipc::port_deallocate(mport);
+        vm::release(msrc, 4 * vm::kPage);
+      }
+      check(exec_race_ok, "32x concurrent two-thread first-access race on mutable copy=true PROT_EXEC remote map");
+    }
+
+    // Mutate RW source after snapshots are realized and verify both local and remote copy=true stay at 21.
+    rw_src_insn[0] = 0x528009e0u;  // mov w0, #79
+    __builtin___clear_cache(reinterpret_cast<char*>(loc_cp), reinterpret_cast<char*>(loc_cp + 8));
+    __builtin___clear_cache(reinterpret_cast<char*>(rem_cp), reinterpret_cast<char*>(rem_cp + 8));
+    check(reinterpret_cast<Fn>(loc_cp)() == 21 && reinterpret_cast<Fn>(rem_cp)() == 21,
+          "exec entry from RW: local and remote copy=true PROT_EXEC snapshots remain isolated after RW write");
+    if (kr_loc_rx == 0 && kr_rem_rx == 0) {
+      __builtin___clear_cache(reinterpret_cast<char*>(loc_rx), reinterpret_cast<char*>(loc_rx + 8));
+      __builtin___clear_cache(reinterpret_cast<char*>(rem_rx), reinterpret_cast<char*>(rem_rx + 8));
+      check(reinterpret_cast<Fn>(loc_rx)() == 79 && reinterpret_cast<Fn>(rem_rx)() == 79,
+            "exec entry from RW: local and remote copy=false PROT_EXEC aliases observe RW write");
+    }
+
+    if (rem_rx) unmap_backing(rem_rx, vm::kPage);
+    if (kr_loc_rx == 0) vm::release(rw_loc_rx, vm::kPage);
+    if (rem_cp) unmap_backing(rem_cp, vm::kPage);
+    vm::release(rw_loc_cp, vm::kPage);
+    ipc::port_deallocate(rw_eport);
+    vm::release(rw_src, vm::kPage);
+
+    // 11c. Multi-VMA make_entry ([page 0: RX, page 1: RW] and [page 0: RX, page 1: unmapped]):
+    //      - spanning RX + RW preserves PROT_EXEC on page 0 and PROT_WRITE on page 1 (or fails
+    //        cleanly with KERN_PROTECTION_FAILURE under SELinux without mutating either page);
+    //      - spanning RX + unmapped fails with KERN_INVALID_ADDRESS without mutating page 0.
+    const uint64_t mix_base = 0x400580000ull;
+    const uint64_t mix_peer = 0x4005a0000ull;
+    va = mix_base;
+    check(vm::map_anon(&va, 2 * vm::kPage, 0, 0, PROT_READ | PROT_WRITE) == 0,
+          "multi-VMA make_entry: allocate two-page region");
+    auto* mix_code = reinterpret_cast<uint32_t*>(mix_base);
+    auto* mix_data = reinterpret_cast<volatile uint32_t*>(mix_base + vm::kPage);
+    mix_code[0] = 0x528002a0u;  // mov w0, #21
+    mix_code[1] = 0xd65f03c0u;  // ret
+    mix_data[0] = 0x12345678u;
+    __builtin___clear_cache(reinterpret_cast<char*>(mix_base), reinterpret_cast<char*>(mix_base + 8));
+    check(mprotect(reinterpret_cast<void*>(mix_base), vm::kPage, PROT_READ | PROT_EXEC) == 0,
+          "multi-VMA make_entry: mark page 0 RX while page 1 stays RW");
+
+    uint64_t mix_sz = 2 * vm::kPage;
+    uint32_t mix_port = 0;
+    int mix_kr = memobj::make_entry(&mix_sz, mix_base, PROT_READ | PROT_WRITE | PROT_EXEC, 0, &mix_port);
+    check((mix_kr == 0 && mix_port != 0) || (mix_kr == 2 && mix_port == 0),
+          "multi-VMA make_entry: succeeds or refuses cleanly under SELinux");
+    mix_data[0] = 0x55aa55aau;
+    check(reinterpret_cast<Fn>(mix_base)() == 21 && mix_data[0] == 0x55aa55aau,
+          "multi-VMA make_entry: page 0 stays executable and page 1 stays writable");
+    if (mix_kr == 0) {
+      uint64_t mix_eid = 0;
+      ipc::kobject_of(mix_port, &mix_eid);
+      uint64_t mp = mix_peer;
+      check(memobj::map_entry(mix_eid, &mp, 2 * vm::kPage, 0, 0, 0, /*copy=*/false, PROT_READ | PROT_WRITE) == 0,
+            "multi-VMA make_entry: map two-page entry RW in peer");
+      auto* peer_code = reinterpret_cast<uint32_t*>(mp);
+      auto* peer_data = reinterpret_cast<volatile uint32_t*>(mp + vm::kPage);
+      check(peer_data[0] == 0x55aa55aau, "multi-VMA make_entry: peer observes owner's write on page 1");
+      peer_code[0] = 0x528009e0u;  // mov w0, #79
+      peer_data[1] = 0xdeadbeefu;
+      __builtin___clear_cache(reinterpret_cast<char*>(mix_base), reinterpret_cast<char*>(mix_base + 8));
+      check(reinterpret_cast<Fn>(mix_base)() == 79 && mix_data[1] == 0xdeadbeefu,
+            "multi-VMA make_entry: owner observes peer's writes on both RX page 0 and RW page 1");
+      vm::release(mp, 2 * vm::kPage);
+      ipc::port_deallocate(mix_port);
+    }
+
+    // Release page 1 so [mix_base, mix_base + 2*kPage) spans [RX, free/unmapped].
+    vm::release(mix_base + vm::kPage, vm::kPage);
+    uint64_t hole_sz = 2 * vm::kPage;
+    uint32_t hole_port = 0;
+    int hole_kr = memobj::make_entry(&hole_sz, mix_base, PROT_READ | PROT_WRITE, 0, &hole_port);
+    check(hole_kr == 1 && hole_port == 0,
+          "multi-VMA make_entry: spanning unmapped second page returns KERN_INVALID_ADDRESS");
+    check(reinterpret_cast<Fn>(mix_base)() == (mix_kr == 0 ? 79 : 21),
+          "multi-VMA make_entry: failed multi-VMA call leaves page 0 intact and executable");
+    vm::release(mix_base, vm::kPage);
+  }
+
+  // 12. Cached host_region snapshot walks & immediate invalidation on protect / unmap / CoW fault.
+  {
+    constexpr int kBlocks = 128;
+    const uint64_t base = 0x400600000ull;
+    const uint64_t stride = 2 * vm::kPage;  // leave a 1-page PROT_NONE gap between blocks
+    for (int i = 0; i < kBlocks; ++i) {
+      uint64_t va = base + static_cast<uint64_t>(i) * stride;
+      int prot = (i & 1) ? (PROT_READ | PROT_WRITE) : PROT_READ;
+      vm::map_anon(&va, vm::kPage, 0, 0, prot);
+    }
+
+    int walked = 0;
+    bool walk_ok = true;
+    uint64_t cur = base;
+    while (cur < base + static_cast<uint64_t>(kBlocks) * stride) {
+      memobj::Region reg{};
+      if (!memobj::region(cur, &reg) || reg.lo >= base + static_cast<uint64_t>(kBlocks) * stride) break;
+      int idx = static_cast<int>((reg.lo - base) / stride);
+      int want_prot = (idx & 1) ? (PROT_READ | PROT_WRITE) : PROT_READ;
+      if (idx != walked || reg.lo != base + static_cast<uint64_t>(idx) * stride ||
+          reg.hi != reg.lo + vm::kPage || reg.prot != want_prot) {
+        walk_ok = false;
+        break;
+      }
+      ++walked;
+      cur = reg.hi;
+    }
+    check(walk_ok && walked == kBlocks, "region snapshot: full walk across 128 separated VMAs");
+
+    // Mutate protection on an interior block and verify immediate cache invalidation.
+    const uint64_t mid = base + 37 * stride;
+    memobj::on_protect(mid, vm::kPage, PROT_READ);
+    mprotect(reinterpret_cast<void*>(mid), vm::kPage, PROT_READ);
+    memobj::bump_maps_gen();
+    memobj::Region r_mid{};
+    check(memobj::region(mid, &r_mid) && r_mid.lo == mid && r_mid.prot == PROT_READ,
+          "region snapshot: mprotect invalidates cached VMA permissions immediately");
+
+    // Release an interior block and verify region(mid) advances to the next block (38).
+    vm::release(mid, vm::kPage);
+    check(memobj::region(mid, &r_mid) && r_mid.lo == base + 38 * stride,
+          "region snapshot: release invalidates cached VMA immediately");
+
+    for (int i = 0; i < kBlocks; ++i) {
+      if (i != 37) vm::release(base + static_cast<uint64_t>(i) * stride, vm::kPage);
+    }
+
+    // Two-thread copied remap invalidation: a reader refreshing its snapshot across remap(copy=true)
+    // must observe the final destination mapping and protection once remap returns.
+    const uint64_t rsrc = 0x400700000ull, rdst = 0x400710000ull;
+    uint64_t sva = rsrc;
+    vm::map_anon(&sva, vm::kPage, 0, 0, PROT_READ | PROT_WRITE);
+    *reinterpret_cast<volatile uint32_t*>(rsrc) = 0x12345678u;
+    mprotect(reinterpret_cast<void*>(rsrc), vm::kPage, PROT_READ);
+    memobj::on_protect(rsrc, vm::kPage, PROT_READ);
+
+    struct RemapSync {
+      pthread_barrier_t bar;
+      uint64_t dst;
+      bool ok;
+    } rs{};
+    pthread_barrier_init(&rs.bar, nullptr, 2);
+    rs.dst = rdst;
+    rs.ok = false;
+
+    pthread_t reader_th;
+    pthread_create(
+        &reader_th, nullptr,
+        +[](void* arg) -> void* {
+          auto* s = static_cast<RemapSync*>(arg);
+          memobj::Region warm{};
+          (void)memobj::region(s->dst, &warm);
+          pthread_barrier_wait(&s->bar);
+          // Spin-query while remap runs; once barrier 2 finishes, final query must match PROT_READ.
+          for (int k = 0; k < 200; ++k) {
+            memobj::Region tmp{};
+            (void)memobj::region(s->dst, &tmp);
+          }
+          pthread_barrier_wait(&s->bar);
+          memobj::Region fin{};
+          s->ok = memobj::region(s->dst, &fin) && fin.lo == s->dst && fin.prot == PROT_READ;
+          return nullptr;
+        },
+        &rs);
+
+    pthread_barrier_wait(&rs.bar);
+    uint64_t out_dst = rdst;
+    int cur_p = 0, max_p = 0;
+    int rkr = memobj::remap(&out_dst, vm::kPage, 0, 0, rsrc, /*copy=*/true, &cur_p, &max_p);
+    pthread_barrier_wait(&rs.bar);
+    pthread_join(reader_th, nullptr);
+    pthread_barrier_destroy(&rs.bar);
+
+    check(rkr == 0 && out_dst == rdst && cur_p == PROT_READ && rs.ok,
+          "region snapshot: concurrent reader sees final protection after copied remap");
+    vm::release(rdst, vm::kPage);
+    vm::release(rsrc, vm::kPage);
   }
 
   cleanup_dir(path::g_shm_dir);

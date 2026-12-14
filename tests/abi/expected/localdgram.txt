@@ -1,0 +1,7 @@
+send when full: errno=55
+write when full: n=-1 errno=55
+writev when full: n=-1 errno=55
+sender nonblocking: 0
+writev after drain: n=2
+received datagram: n=2 data=ab
+end: reached

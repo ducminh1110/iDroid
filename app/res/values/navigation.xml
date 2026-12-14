@@ -17,6 +17,8 @@
     <string name="nav_title">Guest quick actions</string>
     <string name="nav_detail">AssistiveTouch, Wi-Fi, location and guest controls</string>
     <string name="nav_button">Floating quick actions button</string>
-    <string name="nav_button_detail">Tap to open guest quick actions. Drag to move the button.</string>
+    <string name="nav_button_detail">Tap to open guest quick actions. Hold to go Home in iOS. Drag to move the button.</string>
     <string name="nav_confirm_restart">Restart the current iOS guest?</string>
+    <string name="nav_back">Back</string>
+    <string name="nav_switcher">App Switcher</string>
 </resources>

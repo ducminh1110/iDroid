@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <csignal>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -184,6 +185,39 @@ static Received roundtrip(uint32_t port, uint32_t copy, uint32_t payload_size) {
   return got;
 }
 
+// Semaphore waiters woken in another thread, and the semaphore's end right after. Each round
+// starts `n` threads waiting on a new semaphore, runs `then` once all of them are asleep in the
+// wait, and counts what the waits returned.
+struct SemWaits {
+  uint32_t sem;
+  std::atomic<int> success, terminated, other;
+};
+
+static void* sem_waiter(void* arg) {
+  SemWaits& w = *static_cast<SemWaits*>(arg);
+  uint64_t r = ipc::semaphore_wait(w.sem, 3000000000ll);
+  (r == 0 ? w.success : r == 37 ? w.terminated : w.other)++;
+  return nullptr;
+}
+
+static bool sem_round(int n, void (*then)(uint32_t sem), int success, int terminated) {
+  SemWaits w{ipc::semaphore_create(0), {0}, {0}, {0}};
+  pthread_t t[4];
+  for (int i = 0; i < n; ++i)
+    if (pthread_create(&t[i], nullptr, sem_waiter, &w) != 0) fatal("msgtest: no thread");
+  while (ipc::semaphore_waiters(w.sem) < n) usleep(50);
+  then(w.sem);
+  for (int i = 0; i < n; ++i) pthread_join(t[i], nullptr);
+  return w.success == success && w.terminated == terminated && w.other == 0;
+}
+
+static void check_sem_rounds(int n, void (*then)(uint32_t sem), int success, int terminated, const char* what) {
+  int bad = 0;
+  for (int i = 0; i < 100; ++i) bad += !sem_round(n, then, success, terminated);
+  if (bad) fprintf(stderr, "%d of 100 rounds differ: ", bad);
+  check(bad == 0, what);
+}
+
 int main() {
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
@@ -194,6 +228,26 @@ int main() {
 
   Received phys = roundtrip(port, 0, 64);  // MACH_MSG_PHYSICAL_COPY
   check(phys.deallocate == 0, "physical copy: receiver keeps it");
+
+  // A registry entry's port: one, whoever looks it up, until its last reference goes.
+  {
+    uint32_t a = ipc::io_object_port(7), b = ipc::io_object_port(7), c = ipc::io_object_port(8);
+    uint64_t node = 0;
+    check(a && a == b, "registry entry looked up again: the same name");
+    check(c && c != a, "another entry: another name");
+    check(ipc::kobject_of(b, &node) == mig::Kobj::kIoObject && node == 7, "the name is the entry's");
+    ipc::port_deallocate(a);
+    check(ipc::kobject_of(a, &node) == mig::Kobj::kIoObject, "released once, a reference is left");
+    ipc::port_deallocate(a);
+    check(ipc::kobject_of(a, nullptr) == mig::Kobj::kNone, "released twice, the name is gone");
+    uint32_t d = ipc::io_object_port(7);
+    check(d && ipc::kobject_of(d, &node) == mig::Kobj::kIoObject && node == 7, "looked up after that: a port again");
+    // More lookups without a release than the table has ports (65536): fatal() ends this test
+    // where each takes one.
+    bool same = true;
+    for (int i = 0; i < 100000; ++i) same &= ipc::io_object_port(7) == d;
+    check(same, "100000 lookups without a release: still the one name");
+  }
 
   // A watcher wins the race with failed-spawn cleanup. The parent then
   // attempts to tear down the same slot after another child has taken it.
@@ -208,6 +262,47 @@ int main() {
           "late cleanup preserves the new task and its port");
     if (next >= 0) ipc::task_destroy(next, 102);
     check(ipc::pid_of_task(next) == -1, "current owner can retire task");
+  }
+
+  // A signal has given the wait its answer by the time the semaphore is destroyed, whether or
+  // not the waiter has run since. Only who was not signaled is terminated.
+  check_sem_rounds(1, [](uint32_t sem) { ipc::semaphore_signal(sem, false); ipc::semaphore_destroy(sem); }, 1, 0,
+                   "semaphore signaled, then destroyed: the waiter succeeds");
+  check_sem_rounds(3, [](uint32_t sem) { ipc::semaphore_signal(sem, true); ipc::semaphore_destroy(sem); }, 3, 0,
+                   "semaphore signaled for all, then destroyed: every waiter succeeds");
+  check_sem_rounds(2, [](uint32_t sem) { ipc::semaphore_signal(sem, false); ipc::semaphore_destroy(sem); }, 1, 1,
+                   "semaphore signaled once, then destroyed: one of two waiters succeeds");
+  check_sem_rounds(2, [](uint32_t sem) { ipc::semaphore_destroy(sem); }, 0, 2,
+                   "semaphore destroyed: its waiters are terminated");
+
+  // A POSIX signal ends the wait, and a semaphore's signal after it is for the next one.
+  {
+    struct sigaction sa {};
+    sa.sa_handler = [](int) {};  // no SA_RESTART
+    sigaction(SIGUSR2, &sa, nullptr);
+    static uint32_t sem;
+    static std::atomic<bool> done;
+    int bad = 0;
+    for (int i = 0; i < 100; ++i) {
+      sem = ipc::semaphore_create(0);
+      done = false;
+      pthread_t t;
+      if (pthread_create(&t, nullptr, [](void*) -> void* {
+            uint64_t r = ipc::semaphore_wait(sem, 3000000000ll);
+            done = true;
+            return reinterpret_cast<void*>(r);
+          }, nullptr) != 0)
+        fatal("msgtest: no thread");
+      while (ipc::semaphore_waiters(sem) < 1) usleep(50);
+      // Again until it is done: the first may come before the thread is asleep.
+      while (!done) { pthread_kill(t, SIGUSR2); usleep(50); }
+      void* r;
+      pthread_join(t, &r);
+      ipc::semaphore_signal(sem, false);
+      bad += reinterpret_cast<uint64_t>(r) != 14 || ipc::semaphore_wait(sem, 0) != 0;
+      ipc::semaphore_destroy(sem);
+    }
+    check(bad == 0, "a wait interrupted by a POSIX signal is aborted, and the next takes the semaphore's");
   }
 
   // Batched port-ready notification and receive_into queue state.

@@ -4,6 +4,7 @@
 // looked up inside a directory, as XNU's namei does, so a path prefix that is a file is
 // ENOTDIR and one that is not there ENOENT; symbolic links are resolved before them.
 //   scripts/test-host.sh
+#include <atomic>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
@@ -11,7 +12,9 @@
 #include <cstring>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
+#include <vector>
 
 #include "../../kernel/darwin.h"
 #include "../../kernel/path.h"
@@ -208,6 +211,184 @@ int main() {
   // With the slash after it the prefix is the whole path: the root, as XNU resolves it.
   snprintf(want, sizeof want, "%s/", root);
   expect("/.nofollow/", 0, want);
+
+  // System path cache: writable iOS roots (g_macos_ssv == false) must never cache
+  // symlinks across mutations, while sealed macOS roots cache eligible entries, reuse
+  // final lstat metadata in resolve_stat, and stay race-free on slot collisions.
+  {
+    auto mk = [&](const char* rel) {
+      at(rel, p);
+      mkdir(p, 0755);
+    };
+    auto touch = [&](const char* rel, const char* body) {
+      at(rel, p);
+      if (FILE* f = fopen(p, "w")) {
+        fputs(body, f);
+        fclose(f);
+      }
+    };
+    mk("/usr");
+    mk("/usr/lib");
+    mk("/usr/local");
+    mk("/System");
+    mk("/System/Library");
+    mk("/System/Library/Caches");
+    mk("/System/Volumes");
+    mk("/System/Volumes/Data");
+    touch("/usr/lib/a", "a");
+    touch("/usr/lib/b", "bb");
+    touch("/usr/local/a", "a");
+    touch("/usr/local/b", "bb");
+    at("/usr/lib/link", p);
+    symlink("a", p);
+    at("/usr/local/link", p);
+    symlink("a", p);
+
+    // 1. iOS (unsealed): replacing symlink must be visible immediately.
+    darwin::g_macos_ssv = false;
+    at("/usr/lib/a", want);
+    expect("/usr/lib/link", 0, want);
+    at("/usr/lib/link", p);
+    unlink(p);
+    symlink("b", p);
+    at("/usr/lib/b", want);
+    expect("/usr/lib/link", 0, want);
+
+    // 2. macOS sealed root: verify resolve_stat returns final metadata and exclusions stay uncached.
+    darwin::g_macos_ssv = true;
+    struct stat rst{};
+    bool have_st = false;
+    char host_buf[path::kMax];
+    if (path::resolve_stat("/usr/lib/b", true, host_buf, &rst, &have_st) != 0 || !have_st ||
+        rst.st_size != 2) {
+      fprintf(stderr, "FAIL resolve_stat metadata reuse\n");
+      ++failures;
+    } else {
+      printf("ok resolve_stat metadata reuse\n");
+    }
+    // Excluded writable subtree (/usr/local) must reflect symlink replacement even when ssv=true.
+    at("/usr/local/a", want);
+    expect("/usr/local/link", 0, want);
+    at("/usr/local/link", p);
+    unlink(p);
+    symlink("b", p);
+    at("/usr/local/b", want);
+    expect("/usr/local/link", 0, want);
+
+    // A cached link does not take a lookup that may pass through none past it: with
+    // /usr/lib/link resolved (and cached) above, "/.nofollow/" and FSOPT_NOFOLLOW_ANY
+    // still answer ELOOP for it, the last component (when followed) and the middle of a path alike.
+    {
+      char through[path::kMax];
+      // Resolved the way most callers do (no nofollow asked for), which caches the link.
+      at("/usr/lib/b", want);
+      if (path::resolve("/usr/lib/link", true, through) != 0 || strcmp(through, want) != 0) {
+        fprintf(stderr, "FAIL /usr/lib/link before the cached-link checks\n");
+        ++failures;
+      }
+      if (path::resolve("/.nofollow/usr/lib/link", true, through) != darwin::ELOOP_) {
+        fprintf(stderr, "FAIL /.nofollow/ past a cached link\n");
+        ++failures;
+      }
+      struct stat lst{};
+      bool got = false;
+      if (path::resolve_stat("/.nofollow/usr/lib/link", true, through, &lst, &got) !=
+              darwin::ELOOP_ || got) {
+        fprintf(stderr, "FAIL resolve_stat /.nofollow/ past a cached link\n");
+        ++failures;
+      }
+      at("/usr/lib/link", want);
+      if (path::resolve("/.nofollow/usr/lib/link", false, through) != 0 ||
+          strcmp(through, want) != 0) {
+        fprintf(stderr, "FAIL /.nofollow/ non-following on a cached link\n");
+        ++failures;
+      }
+      at("/usr/lib/linkdir", p);
+      symlink(".", p);
+      if (path::resolve("/usr/lib/linkdir/b", true, through) != 0) {  // caches the link on the way
+        fprintf(stderr, "FAIL /usr/lib/linkdir/b\n");
+        ++failures;
+      }
+      if (path::resolve("/usr/lib/linkdir/b", true, through, nullptr, nullptr, true) !=
+          darwin::ELOOP_) {
+        fprintf(stderr, "FAIL no link anywhere past a cached link\n");
+        ++failures;
+      }
+      at("/usr/lib/linkdir", p);
+      unlink(p);
+    }
+
+    // 3. Concurrent lookups and replacements across colliding hash slots (TSan-safe).
+    auto fnv1a_test = [](const char* s, size_t n) {
+      uint64_t h = 14695981039346656037ull;
+      for (size_t i = 0; i < n; ++i) {
+        h ^= static_cast<uint8_t>(s[i]);
+        h *= 1099511628211ull;
+      }
+      return h;
+    };
+    struct Entry {
+      std::string guest;
+      std::string host;
+    };
+    std::vector<Entry> entries;
+    // Build 8 distinct /usr/lib/<name> entries hashing to the same slot so threads churn it.
+    const uint64_t target_slot = fnv1a_test("/usr/lib/c0", 11) & 1023;
+    for (int i = 0; entries.size() < 8 && i < 100000; ++i) {
+      std::string g = "/usr/lib/c" + std::to_string(i);
+      if ((fnv1a_test(g.c_str(), g.size()) & 1023) == target_slot) {
+        std::string tg = "/usr/lib/t" + std::to_string(entries.size());
+        at(tg.c_str(), p);
+        if (FILE* f = fopen(p, "w")) fclose(f);
+        at(g.c_str(), p);
+        symlink(tg.c_str() + 9, p);
+        at(tg.c_str(), want);
+        entries.push_back({g, want});
+      }
+    }
+    std::atomic<int> bad{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+      workers.emplace_back([&, t]() {
+        char h[path::kMax];
+        for (int iter = 0; iter < 4000; ++iter) {
+          const Entry& e = entries[(iter + t) % entries.size()];
+          struct stat st_local{};
+          bool got_st = false;
+          if (path::resolve_stat(e.guest.c_str(), true, h, &st_local, &got_st) != 0 || !got_st ||
+              e.host != h) {
+            bad.fetch_add(1, std::memory_order_relaxed);
+            break;
+          }
+        }
+      });
+    }
+    for (auto& w : workers) w.join();
+    if (bad.load() != 0) {
+      fprintf(stderr, "FAIL concurrent path cache collision stress (%d)\n", bad.load());
+      ++failures;
+    } else {
+      printf("ok concurrent path cache collision stress\n");
+    }
+
+    // Cleanup temporary trees.
+    darwin::g_macos_ssv = false;
+    for (size_t i = 0; i < entries.size(); ++i) {
+      unlink((std::string(root) + entries[i].guest).c_str());
+      unlink((std::string(root) + "/usr/lib/t" + std::to_string(i)).c_str());
+    }
+    for (const char* f : {"/usr/lib/a", "/usr/lib/b", "/usr/lib/link",
+                          "/usr/local/a", "/usr/local/b", "/usr/local/link"}) {
+      at(f, p);
+      unlink(p);
+    }
+    for (const char* d : {"/usr/lib", "/usr/local", "/usr",
+                          "/System/Library/Caches", "/System/Library",
+                          "/System/Volumes/Data", "/System/Volumes", "/System"}) {
+      at(d, p);
+      rmdir(p);
+    }
+  }
 
   // Clean up.
   at("/dir/file", p); unlink(p);

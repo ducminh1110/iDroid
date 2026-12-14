@@ -37,6 +37,13 @@ struct Props {
 // Derives missing stride/size fields and checks that explicit strides and sizes hold every row's elements.
 bool layout(Props& p);
 
+// A surface's bulk attachments (colour description, alpha, ...): every client reads them from the
+// surface's shared state page. Puts those of `changed` (IOSurface.framework's mask) from `from`,
+// which has the first `have` bytes of them, into the ones at `at`; with no `from` takes them away,
+// which leaves zeros.
+constexpr uint64_t kBulkAttachments = 0x84;
+void set_bulk_attachments(uint8_t* at, const uint8_t* from, uint64_t have, uint64_t changed);
+
 // Creates the shared table (first process, before any fork).
 void init();
 // Forgets this process's mappings (exec: the address space is gone).

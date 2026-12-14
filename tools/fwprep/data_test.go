@@ -10,38 +10,94 @@ import (
 	"github.com/blacktop/go-plist"
 )
 
+func writeTestApp(t *testing.T, dir, bundleID, version string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(dir, "Info.plist"), map[string]any{
+		"CFBundleIdentifier": bundleID,
+		"CFBundleVersion":    version,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestStageSystemApps(t *testing.T) {
 	root := t.TempDir()
 	staged := filepath.Join(root, "private/var/staged_system_apps")
-	if err := os.MkdirAll(filepath.Join(staged, "Calculator.app"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(staged, "Calculator.app/Info.plist"), []byte("calc"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(staged, "EmojiPoster.app"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	bundles := filepath.Join(root, "private/var/containers/Bundle/Application")
+	placeholders := filepath.Join(root, "System/Library/AppPlaceholders")
+
+	writeTestApp(t, filepath.Join(staged, "Calculator.app"), "com.apple.calculator", "1")
+	writeTestApp(t, filepath.Join(staged, "EmojiPoster.app"), "com.apple.EmojiPoster", "1")
 	if err := os.WriteFile(filepath.Join(staged, ".DS_Store"), []byte("ignore"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Pre-existing non-colliding app in /Applications must remain untouched; pre-existing
-	// pruned poster proxy apps in /Applications must be moved aside into .pruned.
-	if err := os.MkdirAll(filepath.Join(root, "Applications/Preferences.app"), 0o755); err != nil {
+	// Pre-existing built-in app without a placeholder must remain in /Applications;
+	// pruned poster proxy apps in /Applications must move to .pruned;
+	// placeholder-backed apps previously staged into /Applications by an older fwprep
+	// must migrate into bundle containers and clear stale LaunchServices caches.
+	writeTestApp(t, filepath.Join(root, "Applications/Preferences.app"), "com.apple.Preferences", "1")
+	writeTestApp(t, filepath.Join(root, "Applications/PridePosterApp.app"), "com.apple.PridePoster", "1")
+	writeTestApp(t, filepath.Join(root, "Applications/Home.app"), "com.apple.Home", "1")
+	if err := os.MkdirAll(filepath.Join(placeholders, "Home.app"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(root, "Applications/PridePosterApp.app"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(placeholders, "PridePosterApp.app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lsCache := filepath.Join(root, "private/var/mobile/Containers/Data/InternalDaemon/UUID/Library/Caches/com.apple.LaunchServices-1-v2.csstore")
+	if err := os.MkdirAll(filepath.Dir(lsCache), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lsCache, []byte("stale"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	if err := stageSystemApps(root); err != nil {
 		t.Fatalf("stageSystemApps: %v", err)
 	}
-	if b, err := os.ReadFile(filepath.Join(root, "Applications/Calculator.app/Info.plist")); err != nil || string(b) != "calc" {
-		t.Fatalf("moved app missing or wrong: %q, %v", string(b), err)
+
+	// Both Calculator.app (from staged_system_apps) and Home.app (migrated from /Applications)
+	// must now live in bundle containers with valid containermanagerd metadata.
+	got := existingBundleContainers(bundles)
+	for _, tc := range []struct {
+		id, app string
+	}{
+		{"com.apple.calculator", "Calculator.app"},
+		{"com.apple.Home", "Home.app"},
+	} {
+		dir, ok := got[tc.id]
+		if !ok {
+			t.Fatalf("missing bundle container for %s (got %v)", tc.id, got)
+		}
+		if _, err := os.Stat(filepath.Join(dir, tc.app, "Info.plist")); err != nil {
+			t.Fatalf("%s missing in bundle container %s: %v", tc.app, dir, err)
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, mcmMetadataFile))
+		if err != nil {
+			t.Fatalf("read metadata for %s: %v", tc.id, err)
+		}
+		var meta map[string]any
+		if _, err := plist.Unmarshal(raw, &meta); err != nil {
+			t.Fatalf("unmarshal metadata for %s: %v", tc.id, err)
+		}
+		if meta["MCMMetadataUUID"] != filepath.Base(dir) {
+			t.Fatalf("%s MCMMetadataUUID = %v, want %s", tc.id, meta["MCMMetadataUUID"], filepath.Base(dir))
+		}
+		if meta["MCMMetadataContentClass"] != uint64(1) && meta["MCMMetadataContentClass"] != int64(1) {
+			t.Fatalf("%s MCMMetadataContentClass = %#v, want 1", tc.id, meta["MCMMetadataContentClass"])
+		}
 	}
 	if _, err := os.Stat(filepath.Join(staged, "Calculator.app")); !os.IsNotExist(err) {
 		t.Fatalf("staged Calculator.app still exists: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "Applications/Home.app")); !os.IsNotExist(err) {
+		t.Fatalf("migrated Home.app still in /Applications: %v", err)
+	}
+	if _, err := os.Stat(lsCache); !os.IsNotExist(err) {
+		t.Fatalf("stale LaunchServices cache should have been cleared on migration: %v", err)
 	}
 	for _, poster := range []string{"EmojiPoster.app", "PridePosterApp.app"} {
 		if _, err := os.Stat(filepath.Join(root, "Applications", poster)); !os.IsNotExist(err) {
@@ -55,26 +111,56 @@ func TestStageSystemApps(t *testing.T) {
 		t.Fatalf("non-.app file should be left alone: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "Applications/Preferences.app")); err != nil {
-		t.Fatalf("existing /Applications app missing: %v", err)
+		t.Fatalf("existing built-in /Applications app missing: %v", err)
 	}
 
-	// Second call must be a clean no-op.
+	// Second call must be a clean no-op and must not remove fresh LaunchServices caches.
+	if err := os.WriteFile(lsCache, []byte("fresh"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := stageSystemApps(root); err != nil {
 		t.Fatalf("second stageSystemApps: %v", err)
 	}
-
-	// Re-staging over an existing /Applications/<App> replaces cleanly.
-	if err := os.MkdirAll(filepath.Join(staged, "Calculator.app"), 0o755); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(lsCache); err != nil {
+		t.Fatalf("fresh LaunchServices cache should not be cleared on no-op run: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(staged, "Calculator.app/Info.plist"), []byte("calc2"), 0o644); err != nil {
+
+	// Deleting a bundle container (as installd does on uninstall) must stay deleted across runs.
+	homeDir := got["com.apple.Home"]
+	if err := os.RemoveAll(homeDir); err != nil {
 		t.Fatal(err)
 	}
 	if err := stageSystemApps(root); err != nil {
+		t.Fatalf("post-delete stageSystemApps: %v", err)
+	}
+	if _, ok := existingBundleContainers(bundles)["com.apple.Home"]; ok {
+		t.Fatalf("deleted com.apple.Home reappeared after stageSystemApps")
+	}
+
+	// Re-staging over an existing bundle container replaces it in place without duplicating UUIDs
+	// and drops any stale SerializedPlaceholder.ipa.
+	calcDir := got["com.apple.calculator"]
+	stalePlaceholder := filepath.Join(calcDir, "SerializedPlaceholder.ipa")
+	if err := os.WriteFile(stalePlaceholder, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeTestApp(t, filepath.Join(staged, "Calculator.app"), "com.apple.calculator", "2")
+	if err := stageSystemApps(root); err != nil {
 		t.Fatalf("overwrite stageSystemApps: %v", err)
 	}
-	if b, err := os.ReadFile(filepath.Join(root, "Applications/Calculator.app/Info.plist")); err != nil || string(b) != "calc2" {
-		t.Fatalf("overwritten app wrong: %q, %v", string(b), err)
+	if got2 := existingBundleContainers(bundles); len(got2) != 1 || got2["com.apple.calculator"] != calcDir {
+		t.Fatalf("re-staging duplicated or moved container: got %v, want only %s", got2, calcDir)
+	}
+	b, err := os.ReadFile(filepath.Join(calcDir, "Calculator.app/Info.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info map[string]any
+	if _, err := plist.Unmarshal(b, &info); err != nil || info["CFBundleVersion"] != "2" {
+		t.Fatalf("overwritten Info.plist wrong: %v, %v", info, err)
+	}
+	if _, err := os.Stat(stalePlaceholder); !os.IsNotExist(err) {
+		t.Fatalf("stale SerializedPlaceholder.ipa not removed on re-stage: %v", err)
 	}
 }
 
@@ -260,5 +346,163 @@ func TestPruneLaunchdCache(t *testing.T) {
 	os.Remove(filepath.Join(xpcDir, ".launchd.pruned"))
 	if err := pruneLaunchdCache(root); err != nil {
 		t.Fatalf("re-prune from .orig: %v", err)
+	}
+}
+
+func TestJobMigratesStagedSystemApps(t *testing.T) {
+	root := t.TempDir()
+	writeTestApp(t, filepath.Join(root, "Applications/Home.app"), "com.apple.Home", "1")
+	writeTestApp(t, filepath.Join(root, "Applications/Preferences.app"), "com.apple.Preferences", "1")
+	if err := os.MkdirAll(filepath.Join(root, "System/Library/AppPlaceholders/Home.app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	watchCache := filepath.Join(root, "private/var/containers/Data/System/UUID/Library/Caches/com.apple.LaunchServices-1-v2.csstore")
+	if err := os.MkdirAll(filepath.Dir(watchCache), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(watchCache, []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatalf("jobCmd: %v", err)
+	}
+	got := existingBundleContainers(filepath.Join(root, "private/var/containers/Bundle/Application"))
+	if _, ok := got["com.apple.Home"]; !ok {
+		t.Fatalf("jobCmd did not migrate Home.app into bundle container: %v", got)
+	}
+	if _, err := os.Stat(filepath.Join(root, "Applications/Preferences.app")); err != nil {
+		t.Fatalf("built-in Preferences.app should stay in /Applications: %v", err)
+	}
+	if _, err := os.Stat(watchCache); !os.IsNotExist(err) {
+		t.Fatalf("stale watchOS LaunchServices cache was not cleared: %v", err)
+	}
+}
+
+func TestStageSystemAppsRecovery(t *testing.T) {
+	// 1. Interrupted migration: metadata plist exists in a bundle container without the .app
+	// yet. Re-running stageSystemApps must move the app into that container instead of deleting it.
+	root := t.TempDir()
+	bundles := filepath.Join(root, "private/var/containers/Bundle/Application")
+	partialDir := filepath.Join(bundles, "11111111-2222-4333-8444-555555555555")
+	if err := os.MkdirAll(partialDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(partialDir, mcmMetadataFile), map[string]any{
+		"MCMMetadataIdentifier": "com.apple.Home",
+		"MCMMetadataUUID":       filepath.Base(partialDir),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writeTestApp(t, filepath.Join(root, "Applications/Home.app"), "com.apple.Home", "1")
+	if err := os.MkdirAll(filepath.Join(root, "System/Library/AppPlaceholders/Home.app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := stageSystemApps(root); err != nil {
+		t.Fatalf("stageSystemApps recovery: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(partialDir, "Home.app/Info.plist")); err != nil {
+		t.Fatalf("app lost during interrupted-migration recovery: %v", err)
+	}
+
+	// 2. Partial migration failure: if one app migrates and a later one fails, stale
+	// LaunchServices caches must still be cleared so lsd does not keep stale /Applications paths.
+	root2 := t.TempDir()
+	writeTestApp(t, filepath.Join(root2, "Applications/AApp.app"), "com.apple.AApp", "1")
+	if err := os.MkdirAll(filepath.Join(root2, "Applications/BApp.app"), 0o755); err != nil {
+		t.Fatal(err) // intentionally missing Info.plist to trigger error after AApp migrates
+	}
+	for _, n := range []string{"AApp.app", "BApp.app"} {
+		if err := os.MkdirAll(filepath.Join(root2, "System/Library/AppPlaceholders", n), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lsCache := filepath.Join(root2, "private/var/mobile/Containers/Data/InternalDaemon/UUID/Library/Caches/com.apple.LaunchServices-1-v2.csstore")
+	if err := os.MkdirAll(filepath.Dir(lsCache), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lsCache, []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := stageSystemApps(root2); err == nil {
+		t.Fatalf("expected error for malformed BApp.app, got nil")
+	}
+	if _, err := os.Stat(lsCache); !os.IsNotExist(err) {
+		t.Fatalf("stale LaunchServices cache must be cleared after partial migration")
+	}
+}
+
+func TestClearSetAside(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "kept")
+	if err := os.WriteFile(outside, []byte("kept"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// No dirs_cleaner yet, as on a Data volume that has not booted.
+	clearSetAside(root)
+	v := filepath.Join(root, "private/var")
+	for _, d := range []string{"dirs_cleaner/4V", "dirs_cleaner/xp/powerlog", "mobile/dirs_cleaner/aB", "tmp/now"} {
+		if err := os.MkdirAll(filepath.Join(v, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(v, "dirs_cleaner/xp/powerlog/log"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(v, "dirs_cleaner/4V/link")); err != nil {
+		t.Fatal(err)
+	}
+	clearSetAside(root)
+	for _, d := range []string{"dirs_cleaner", "mobile/dirs_cleaner"} {
+		left, err := os.ReadDir(filepath.Join(v, d))
+		if err != nil || len(left) != 0 {
+			t.Errorf("%s: %d left, %v; want it there and empty", d, len(left), err)
+		}
+	}
+	for _, p := range []string{filepath.Join(v, "tmp/now"), outside} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s is gone: %v", p, err)
+		}
+	}
+}
+
+// A dirs_cleaner that is a link names a path of the guest's; nothing behind it is touched.
+func TestClearSetAsideLink(t *testing.T) {
+	root, other := t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(other, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "private/var"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(root, "private/var/dirs_cleaner")); err != nil {
+		t.Fatal(err)
+	}
+	clearSetAside(root)
+	if _, err := os.Stat(filepath.Join(other, "dir")); err != nil {
+		t.Errorf("deleted through the link: %v", err)
+	}
+}
+
+// One that cannot be deleted keeps neither the others nor the boot.
+func TestClearSetAsideUndeletable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root deletes it all the same")
+	}
+	root := t.TempDir()
+	dir := filepath.Join(root, "private/var/dirs_cleaner")
+	for _, d := range []string{"aa/kept", "bb/gone"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(filepath.Join(dir, "aa"), 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(filepath.Join(dir, "aa"), 0o755)
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatalf("fwprep job fails with it: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "bb")); !os.IsNotExist(err) {
+		t.Errorf("the one after it is still there: %v", err)
 	}
 }

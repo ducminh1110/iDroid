@@ -1,5 +1,12 @@
 # Contributing
 
+## Android settings and translations
+
+For a new setting, a change to user-facing text or a translation-only pull request,
+see [Settings and translations](docs/settings-and-translations.md). Run
+`python3 scripts/check-translations.py` from the repository root to check the resources.
+To see what's missing in a language, add e.g. `--missing values-es`.
+
 ## License
 
 iDroid is under the GNU GPL, version 3 or later ([LICENSE](LICENSE)). What you contribute

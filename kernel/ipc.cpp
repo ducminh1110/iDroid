@@ -178,6 +178,9 @@ struct Task {
   bool ever_used;               // slot has been allocated at least once
 };
 
+// Registry entries that have one port each (an iPhone's registry has a few thousand).
+constexpr uint32_t kMaxIoObjects = 8192;
+
 struct Ipc {
   shm::Lock lock;
   uint32_t port_hi;             // one past highest port id ever allocated (1..kMaxPorts)
@@ -186,6 +189,7 @@ struct Ipc {
   uint32_t task_hi;             // one past highest task slot ever allocated
   uint32_t host_port, host_priv_port, clock_port;
   uint32_t host_special[64];  // host special ports set by launchd (port ids, a send right each)
+  uint64_t io_object[kMaxIoObjects];  // the port of each registry entry, by its node: a port_key (0: none yet)
   uint32_t port_free_q[kMaxPorts];  // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
   Port ports[kMaxPorts];
   Task tasks[kMaxTasks];
@@ -365,7 +369,7 @@ uint64_t port_key(uint32_t id) {
 
 uint32_t port_for_key(uint64_t key) {
   const uint32_t id = static_cast<uint32_t>(key);
-  if (!id || !g->ports[id].used || !g->ports[id].alive || port_key(id) != key) return 0;
+  if (!id || id >= kMaxPorts || !g->ports[id].used || !g->ports[id].alive || port_key(id) != key) return 0;
   return id;
 }
 
@@ -1914,6 +1918,27 @@ uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
   return insert(id, R_SEND);
 }
 
+// A registry entry has one port, as on XNU (iokit_make_object_port), for whoever asks and
+// however often: a task that looks one up again gets the name it has, with one more reference.
+// Apps look the same services up over and over and forget IOObjectRelease; with a new port for
+// each lookup one such app used up the port table, which is the whole system's.
+static uint32_t io_object_id(uint64_t node) {
+  uint32_t id = node < kMaxIoObjects ? port_for_key(g->io_object[node]) : 0;
+  if (!id) {  // the first holder, or the last one before gave it up and the port went
+    id = alloc_port(Kind::kKobj);
+    g->ports[id].kobj = mig::Kobj::kIoObject;
+    g->ports[id].kobj_data = node;
+    if (node < kMaxIoObjects) g->io_object[node] = port_key(id);
+  }
+  g->ports[id].srights++;  // the caller's
+  return id;
+}
+
+uint32_t io_object_port(uint32_t node) {
+  IpcHold h;
+  return insert(io_object_id(node), R_SEND);
+}
+
 // The kernel object `name` stands for is gone (a thread ended, a semaphore was destroyed):
 // its port dies, and the names tasks have for it become dead names.
 void kobject_destroy(uint32_t name) {
@@ -1933,6 +1958,30 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   if (p.kind != Kind::kKobj) return mig::Kobj::kNone;
   if (data) *data = p.kobj_data;
   return p.kobj;
+}
+
+uint64_t kobject_key(uint32_t name, mig::Kobj kind) {
+  IpcHold h;
+  Entry* e = entry(name);
+  if (!e || !e->send_urefs || e->dead_urefs || e->port == kDead) return 0;
+  const uint32_t id = e->port;
+  if (!id || id >= kMaxPorts) return 0;
+  const Port& p = g->ports[id];
+  if (!p.used || !p.alive || e->port_gen != p.gen || p.kind != Kind::kKobj || p.kobj != kind ||
+      p.owner_task != g_task)
+    return 0;
+  return port_key(id);
+}
+
+uint32_t kobject_copyout_send(uint64_t key, mig::Kobj kind) {
+  if (!key) return 0;
+  IpcHold h;
+  const uint32_t id = port_for_key(key);
+  if (!id) return 0;
+  Port& p = g->ports[id];
+  if (p.kind != Kind::kKobj || p.kobj != kind || p.owner_task != g_task) return 0;
+  p.srights++;
+  return insert(id, R_SEND);
 }
 
 // WebKit passes semaphore send rights between WebContent and the GPU process.
@@ -1996,36 +2045,53 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns) {
     int64_t t = now();
     deadline = timeout_ns > INT64_MAX - t ? INT64_MAX : t + timeout_ns;
   }
-  bool waited = false;
-  uint32_t gen = 0;
+  // The wait is the semaphore's from here on, not the name's: XNU's waiter holds a reference,
+  // and a signal gives it its answer at once. Here it finds that out once it runs, and by then
+  // the semaphore may be destroyed, by the very thread that signaled it, and its name gone.
+  // The port's slot keeps the count and the broadcasts until it is allocated again, which its
+  // generation tells.
+  Port* p = nullptr;
+  uint32_t port_gen = 0, broadcast = 0;
+  bool interrupted = false;
   while (true) {
-    Port* p;
     uint32_t seq;
     int64_t left = -1;
     {
       IpcHold h;
-      p = semaphore_port(name);
-      if (!p) return waited ? 37 /*KERN_TERMINATED*/ : not_a_semaphore(name);
-      if (waited && p->seqno != gen) return 0;
+      const bool waited = p != nullptr;
+      if (!waited) {
+        p = semaphore_port(name);
+        if (!p) return not_a_semaphore(name);
+        port_gen = p->gen;
+        broadcast = p->seqno;
+      } else if (p->gen != port_gen) {
+        return 37;  // KERN_TERMINATED
+      }
+      if (p->seqno != broadcast) return 0;
       if (p->kobj_data) {
         --p->kobj_data;
         return 0;
       }
+      if (!p->used || !p->alive) return 37;  // KERN_TERMINATED: destroyed, and no signal for this one
+      if (interrupted) return 14;  // KERN_ABORTED: the wake before it was for another waiter
       if (timeout_ns >= 0 && (left = deadline - now()) <= 0) return 49;
-      if (!waited) {
-        gen = p->seqno;
-        waited = true;
-      }
       seq = p->seq.load(std::memory_order_relaxed);
       p->waiters.fetch_add(1, std::memory_order_relaxed);
     }
-    bool interrupted = false;
     shm::wait(&p->seq, seq, left, &interrupted);
     p->waiters.fetch_sub(1, std::memory_order_relaxed);
-    // A signal ends the wait, as it does XNU's abortable one: the caller gets
-    // KERN_ABORTED (EINTR) rather than sleeping out the timeout.
-    if (interrupted) return 14;  // KERN_ABORTED
+    // A signal (a POSIX one) ends the wait, as it does XNU's abortable one: the caller gets
+    // KERN_ABORTED (EINTR) rather than sleeping out the timeout. Only where the semaphore had
+    // been signaled or destroyed by then is there an answer to look for first; what comes
+    // after the interruption is for the other waiters.
+    if (interrupted && p->seq.load(std::memory_order_acquire) == seq) return 14;  // KERN_ABORTED
   }
+}
+
+int semaphore_waiters(uint32_t name) {
+  IpcHold h;
+  Port* p = semaphore_port(name);
+  return p ? static_cast<int>(p->waiters.load(std::memory_order_relaxed)) : -1;
 }
 
 // Eventlinks (os_eventlink: the real-time threads of Core Audio's out-of-process converters):
@@ -2576,10 +2642,7 @@ uint64_t io_interest_create(uint32_t wake_port, uint64_t service_node) {
   if (!wake || wake->dead_urefs || (!wake->recv && !wake->send_urefs) ||
       g->ports[wake->port].kind != Kind::kNormal) return 0;
   g->ports[wake->port].srights++;
-  const uint32_t service = alloc_port(Kind::kKobj);
-  g->ports[service].kobj = mig::Kobj::kIoObject;
-  g->ports[service].kobj_data = service_node;
-  g->ports[service].srights = 1;
+  const uint32_t service = io_object_id(service_node);
   const uint32_t id = alloc_port(Kind::kKobj);
   Port& notifier = g->ports[id];
   notifier.kobj = mig::Kobj::kIoInterest;

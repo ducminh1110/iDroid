@@ -18,6 +18,26 @@
 namespace idroid::bsd_fd {
 namespace d = idroid::darwin;
 
+bool listed_at(const uint8_t* block, size_t used, size_t* at, Listed* out) {
+  // Darwin's record: d_ino, d_seekoff, d_reclen, d_namlen, d_type, d_name, 8-aligned.
+  if (*at + 21 > used) return false;
+  uint16_t reclen, namlen;
+  memcpy(&reclen, block + *at + 16, 2);
+  memcpy(&namlen, block + *at + 18, 2);
+  // The name is terminated inside the record: 21 bytes of header, then the name and its NUL,
+  // rounded up to eight. A record shorter than that is not one this module wrote.
+  if (reclen < 22 || *at + reclen > used || reclen < 22 + namlen) return false;
+  memcpy(&out->ino, block + *at, 8);
+  out->namlen = namlen;
+  out->name = reinterpret_cast<const char*>(block + *at + 21);
+  *at += reclen;
+  return true;
+}
+
+bool listed_is_dot(const Listed& e) {
+  return (e.namlen == 1 && e.name[0] == '.') || (e.namlen == 2 && e.name[0] == '.' && e.name[1] == '.');
+}
+
 int64_t getdirentries64(int fd, uint8_t* out, size_t cap, int64_t* base, int* err) {
   // Where the block starts: XNU's getdirentries_common returns loff, the offset before
   // the read, in basep (getdirentries(2): "the position of the block read").

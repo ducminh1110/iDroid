@@ -38,6 +38,15 @@ final class PhoneDisplay {
         throw new IllegalArgumentException("Invalid --phone-display");
     }
 
+    // MobileGestalt saves the scale from /chosen across boots, even when the panel
+    // has changed. Drop just its generated cache before launchd starts any clients.
+    static boolean refreshScale(java.io.File root, int previous, int scale) {
+        if (previous == scale) return true;
+        java.io.File cache = new java.io.File(root, "private/var/containers/Shared/SystemGroup/"
+                + "systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist");
+        return cache.delete() || !cache.exists();
+    }
+
     boolean standard() { return points == 390 && scale == 3; }
     String mode() { return width + "x" + height; }
 }

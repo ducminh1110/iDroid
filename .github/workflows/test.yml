@@ -11,6 +11,9 @@
 # says whether the runner's kernel and processor let it get as far as loading a guest
 # program (the shared arena, the address space's reservation, seccomp).
 #
+# `scripts` runs the tests of the bots' scripts in .github/scripts (the PR review and the issue
+# triage) with the runner's Node.
+#
 # `guest` runs the guest tests (scripts/test-guest.sh) on the firmware, which the runner
 # makes itself as a phone does: the IPSW from Apple's servers (the app's FirmwareDownload.java
 # has the same address), then `fwprep install`, three minutes together. Nothing of the
@@ -63,6 +66,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # the base's commit, built beside this one
+      - name: Android translations
+        run: |
+          python3 tests/android/test_translations.py
+          python3 scripts/check-translations.py
       - name: NDK
         run: |
           NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
@@ -82,6 +89,8 @@ jobs:
         run: scripts/build.sh
       - name: Host tests
         run: scripts/test-host.sh build
+      - name: SurfaceFlinger timestamp tests
+        run: python3 -m unittest discover -s gpu/perf
       - name: Java unit tests
         run: |
           mkdir -p build/host/java-classes
@@ -89,11 +98,32 @@ jobs:
             app/src/dev/idroid/panel/PhoneDisplay.java tests/android/PhoneDisplayTest.java
           java -cp build/host/java-classes dev.idroid.panel.PhoneDisplayTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/PosterCache.java tests/android/PosterCacheTest.java
+          java -cp build/host/java-classes dev.idroid.panel.PosterCacheTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/MacDesktop.java tests/android/MacDesktopTest.java
+          java -cp build/host/java-classes dev.idroid.panel.MacDesktopTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/ScrollPacing.java tests/android/ScrollPacingTest.java
+          java -cp build/host/java-classes dev.idroid.panel.ScrollPacingTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/MacKeyMap.java tests/android/MacKeyMapTest.java
+          java -cp build/host/java-classes dev.idroid.panel.MacKeyMapTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/ExternalTrackpad.java tests/android/ExternalTrackpadTest.java
+          java -cp build/host/java-classes dev.idroid.panel.ExternalTrackpadTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/TorchLinkState.java tests/host/TorchLinkTest.java
           java -cp build/host/java-classes dev.idroid.panel.TorchLinkTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/FirmwareChunkLog.java tests/host/FirmwareChunkLogTest.java
+          java -cp build/host/java-classes dev.idroid.panel.FirmwareChunkLogTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/IpaSpace.java tests/host/IpaSpaceTest.java
           java -cp build/host/java-classes dev.idroid.panel.IpaSpaceTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/IpaPayload.java tests/host/IpaPayloadTest.java
+          java -cp build/host/java-classes dev.idroid.panel.IpaPayloadTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/InstallJobs.java tests/host/InstallJobsTest.java
           java -cp build/host/java-classes dev.idroid.panel.InstallJobsTest
@@ -103,6 +133,12 @@ jobs:
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/BundleAssets.java tests/host/BundleAssetsTest.java
           java -cp build/host/java-classes dev.idroid.panel.BundleAssetsTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/FirmwareRange.java tests/host/FirmwareRangeTest.java
+          java -cp build/host/java-classes dev.idroid.panel.FirmwareRangeTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/PanelOutbox.java tests/host/PanelOutboxTest.java
+          java -cp build/host/java-classes dev.idroid.panel.PanelOutboxTest
       # The base's ikernel, for the comparison of the two (the guest job). A pull request is
       # checked out merged into its target branch, whose commit is the merge's first parent.
       - name: ikernel of the base
@@ -141,7 +177,17 @@ jobs:
             build/host/stattest
             build/host/torchtest
             build/host/iokittest
+            build/host/threadinfotest
+            build/host/vulkanadapttest
           if-no-files-found: error
+
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: node --test
+        run: node --test .github/scripts/*.test.cjs
 
   fwprep:
     runs-on: ubuntu-24.04-arm
@@ -177,7 +223,7 @@ jobs:
           getconf PAGESIZE
           grep -m1 -E '^Features' /proc/cpuinfo
           grep -m1 -E '^CPU part' /proc/cpuinfo
-          file build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/torchtest build/host/iokittest || true
+          file build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/torchtest build/host/iokittest build/host/threadinfotest || true
       - name: Host tests
         run: |
           scripts/test-host.sh 2>&1 | tee locktest.log
@@ -296,7 +342,7 @@ jobs:
           [ "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40 ]
       - name: fwprep
         run: |
-          chmod 755 build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/iokittest build/guest/*
+          chmod 755 build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/iokittest build/host/threadinfotest build/guest/*
           [ ! -e build/android/ikernel-base ] || chmod 755 build/android/ikernel-base
           scripts/build-fwprep.sh host
       - name: IPSW
@@ -316,6 +362,11 @@ jobs:
         run: |
           scripts/run.sh /usr/local/bin/hello 2>&1 | tail -20 || true
           time scripts/test-guest.sh
+      - name: Wallpaper preview on the CPU
+        run: |
+          # This job pins the iPhone cache. A missing overlay must fail the test.
+          test -s "$IDROID_LOCAL_DIR/root/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/idroid-cpu"
+          scripts/test-guest.sh postersnapshot
       - name: ABI tests, ikernel against XNU's records
         run: scripts/test-abi.sh
       - name: Basic operations, base against head

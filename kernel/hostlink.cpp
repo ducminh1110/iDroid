@@ -32,10 +32,12 @@
 #include <vector>
 
 #include "battery.h"
+#include "sensors.h"
 #include "log.h"
 #include "pidfd.h"
 #include "shm.h"
 #include "torch.h"
+#include "wifi.h"
 
 namespace idroid::hostlink {
 
@@ -47,6 +49,7 @@ namespace {
 constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
 constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
+constexpr uint32_t kTrackpadMagic = 0x50544449;  // 'IDTP'
 constexpr uint32_t kPointerMagic = 0x54504449;  // 'IDPT'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
 constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
@@ -55,6 +58,8 @@ constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
 constexpr uint32_t kSensorRateMagic = 0x52534449;  // 'IDSR'
 constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
 constexpr uint32_t kDeviceMotionMagic = 0x4d444449;  // 'IDDM'
+constexpr uint32_t kStylusAttrMagic = 0x41504449;    // 'IDPA'
+constexpr uint32_t kStylusMagic = 0x4e504449;        // 'IDPN'
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
@@ -104,6 +109,7 @@ void* touch_main(void* arg) {
   uint8_t pkt[20];
   size_t have = 0;
   uint64_t at = 0;  // when the client's touches happened, as it last said
+  float pen_pressure = 0.f, pen_altitude = 0.f, pen_azimuth = 0.f;
   while (true) {
     ssize_t r = recv(fd, pkt + have, sizeof pkt - have, 0);
     if (r < 0 && errno == EINTR) continue;
@@ -116,8 +122,8 @@ void* touch_main(void* arg) {
     memcpy(w, pkt + 4, 16);
     Input in{};
     in.source = fd;
-    if (magic == kTouchMagic) {
-      in.kind = Input::kTouch;
+    if (magic == kTouchMagic || magic == kTrackpadMagic) {
+      in.kind = magic == kTouchMagic ? Input::kTouch : Input::kTrackpad;
       in.a = w[0];
       in.b = w[1];
       memcpy(&in.x, &w[2], 4);
@@ -151,6 +157,21 @@ void* touch_main(void* arg) {
       in.kind = Input::kKey;
       in.a = w[0] << 16 | (w[1] & 0xffff);
       in.b = w[2];
+    } else if (magic == kStylusAttrMagic) {
+      memcpy(&pen_pressure, &w[0], 4);
+      memcpy(&pen_altitude, &w[1], 4);
+      memcpy(&pen_azimuth, &w[2], 4);
+      continue;
+    } else if (magic == kStylusMagic) {
+      in.kind = Input::kStylus;
+      in.a = w[0];
+      in.b = w[1];
+      memcpy(&in.x, &w[2], 4);
+      memcpy(&in.y, &w[3], 4);
+      in.pressure = pen_pressure;
+      in.altitude = pen_altitude;
+      in.azimuth = pen_azimuth;
+      in.time_ns = at;
     } else if (magic == kWheelMagic) {
       in.kind = Input::kWheel;
       memcpy(&in.y, &w[0], 4);
@@ -373,9 +394,10 @@ void* listen_main(void*) {
   return nullptr;
 }
 
-// ---- the battery ----
+// ---- the battery (and location reports on the same link) ----
 
-constexpr uint32_t kBatteryMagic = 0x54424449;  // 'IDBT'
+constexpr uint32_t kBatteryMagic = 0x54424449;   // 'IDBT'
+constexpr uint32_t kLocationMagic = 0x434c4449;  // 'IDLC' (kernel/sensors.h)
 std::mutex g_battery_fds_lock;
 int g_battery_listener = -1;
 int g_battery_client = -1;
@@ -415,21 +437,35 @@ void* battery_main(void*) {
     ucred peer{};
     socklen_t len = sizeof peer;
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid) {
-      uint8_t record[4 + sizeof(battery::Report)];
-      size_t have = 0;
+      // Each record is its magic, then a body whose size the magic gives.
+      static_assert(sizeof(sensors::Report) >= sizeof(battery::Report));
+      uint8_t record[4 + sizeof(sensors::Report)];
+      size_t have = 0, need = 4;
       while (true) {
-        ssize_t r = recv(fd, record + have, sizeof record - have, 0);
+        ssize_t r = recv(fd, record + have, need - have, 0);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
         have += static_cast<size_t>(r);
-        if (have < sizeof record) continue;
-        have = 0;
+        if (have < need) continue;
         uint32_t magic;
         memcpy(&magic, record, 4);
-        if (magic != kBatteryMagic) break;
-        battery::Report reading;
-        memcpy(&reading, record + 4, sizeof reading);
-        if (valid_battery_report(reading)) battery::report(reading);
+        if (need == 4) {
+          if (magic == kBatteryMagic) need += sizeof(battery::Report);
+          else if (magic == kLocationMagic) need += sizeof(sensors::Report);
+          else break;
+          continue;
+        }
+        have = 0;
+        need = 4;
+        if (magic == kBatteryMagic) {
+          battery::Report reading;
+          memcpy(&reading, record + 4, sizeof reading);
+          if (valid_battery_report(reading)) battery::report(reading);
+        } else {
+          sensors::Report report;
+          memcpy(&report, record + 4, sizeof report);
+          sensors::report_location(report);
+        }
       }
     }
     std::lock_guard<std::mutex> hold(g_battery_fds_lock);
@@ -439,6 +475,72 @@ void* battery_main(void*) {
   std::lock_guard<std::mutex> hold(g_battery_fds_lock);
   close(ls);
   g_battery_listener = -1;
+  return nullptr;
+}
+
+// ---- Wi-Fi ----
+
+constexpr uint32_t kWifiMagic = 0x46574449;  // 'IDWF'
+std::mutex g_wifi_fds_lock;
+int g_wifi_listener = -1;
+int g_wifi_client = -1;
+
+bool valid_wifi_report(const wifi::Report& r) {
+  return (r.powered == 0 || r.powered == 1) &&
+         (r.associated == 0 || r.associated == 1) &&
+         r.ssid_len <= 32 &&
+         r.security <= wifi::kSecEap;
+}
+
+void read_wifi_client(int fd) {
+  uint8_t record[4 + sizeof(wifi::Report)];
+  size_t have = 0;
+  while (true) {
+    ssize_t r = recv(fd, record + have, sizeof record - have, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    have += static_cast<size_t>(r);
+    if (have < sizeof record) continue;
+    have = 0;
+    uint32_t magic;
+    memcpy(&magic, record, 4);
+    if (magic != kWifiMagic) break;
+    wifi::Report reading;
+    memcpy(&reading, record + 4, sizeof reading);
+    if (valid_wifi_report(reading)) wifi::report(reading);
+  }
+}
+
+void* wifi_main(void*) {
+  const int ls = g_wifi_listener;
+  const uid_t uid = getuid();
+  while (true) {
+    pollfd ready{ls, POLLIN, 0};
+    if (poll(&ready, 1, -1) < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    int fd;
+    {
+      std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
+      fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+      if (fd < 0) {
+        if (errno == EINTR || errno == EAGAIN) continue;
+        break;
+      }
+      g_wifi_client = fd;
+    }
+    ucred peer{};
+    socklen_t len = sizeof peer;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid)
+      read_wifi_client(fd);
+    std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
+    close(fd);
+    g_wifi_client = -1;
+  }
+  std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
+  close(ls);
+  g_wifi_listener = -1;
   return nullptr;
 }
 
@@ -952,6 +1054,39 @@ void battery_after_fork(bool child) {
     g_battery_client = g_battery_listener = -1;
   }
   g_battery_fds_lock.unlock();
+}
+
+void serve_wifi_client(int fd) { read_wifi_client(fd); }
+
+bool serve_wifi(const char* path) {
+  int fd = listen_unix(path, "wifi");
+  if (fd < 0) return false;
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  g_wifi_listener = fd;
+  int err = create_host_thread(&t, &attr, wifi_main, nullptr);
+  pthread_attr_destroy(&attr);
+  if (err != 0) {
+    logf("ikernel: wifi link: cannot start listener: errno %d", err);
+    close(fd);
+    g_wifi_listener = -1;
+    unlink(path);
+    return false;
+  }
+  return true;
+}
+
+void wifi_before_fork() { g_wifi_fds_lock.lock(); }
+
+void wifi_after_fork(bool child) {
+  if (child) {
+    if (g_wifi_client >= 0) close(g_wifi_client);
+    if (g_wifi_listener >= 0) close(g_wifi_listener);
+    g_wifi_client = g_wifi_listener = -1;
+  }
+  g_wifi_fds_lock.unlock();
 }
 
 bool serve_torch(const char* path) {

@@ -34,7 +34,7 @@
 #include "../../kernel/vm.h"
 
 static std::string test_root = "/";
-static bool route_up;
+static uint32_t route_addr;  // the IPv4 source address, 0 when there is no route
 static int route_source = -1;
 
 namespace idroid {
@@ -83,6 +83,11 @@ namespace torch {
 bool is_inherited_writable(int) { return false; }
 bool is_writable_fd(int) { return false; }
 }  // namespace torch
+namespace wifi {
+bool enabled() { return false; }
+int open_kev_socket() { return -1; }
+void on_fd_closed(int) {}
+}  // namespace wifi
 namespace commpage {
 uint64_t absolute_time() { return 1000; }
 }  // namespace commpage
@@ -114,7 +119,17 @@ int snapshot_net(NetSnapshot* out, int max_out) {
 
 namespace idroid::trap {
 bool net_call(int n, const uint64_t* a, Sys* out);
-bool net_ipv4_route() { return route_up; }
+uint32_t net_ipv4_source() { return route_addr; }
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!vm::range_in_guest(src, n)) return false;
+  memcpy(dst, reinterpret_cast<void*>(src), n);
+  return true;
+}
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!vm::range_in_guest(dst, n)) return false;
+  memcpy(reinterpret_cast<void*>(dst), src, n);
+  return true;
+}
 }
 
 using namespace idroid;
@@ -178,13 +193,13 @@ static bool readable(int fd, int ms = 0) {
 
 // Publish the same rename as Android's NetworkLink. Stand in for epoll_main
 // by dispatching the actual inotify event; no guest NECP call is involved.
-static bool publish_route(bool up) {
+static bool publish_route(bool up, uint32_t addr = 0x0a000001) {
   std::string file = test_root + "/../network-v4";
   std::string tmp = file + ".tmp";
   int fd = open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
   if (fd < 0) return false;
   close(fd);
-  route_up = up;
+  route_addr = up ? addr : 0;
   if (rename(tmp.c_str(), file.c_str())) return false;
   if (route_source < 0) return true;  // initial publication
   if (!readable(route_source, 1000)) return false;
@@ -220,10 +235,14 @@ static void necp_monitor() {
   check("NECP all clients get the new route", consume(first, true) && readable(first) &&
         consume(first, true) && consume(second, true) && !readable(first) && !readable(second));
   check("NECP same route stays quiet", publish_route(true) && !readable(first) && !readable(second));
+  check("NECP a new source on the same route wakes clients",
+        publish_route(true, 0x0a000002) && readable(first) && readable(second));
+  check("NECP all clients get the route's new source", consume(first, true) && readable(first) &&
+        consume(first, true) && consume(second, true) && !readable(first) && !readable(second));
   int alias = dup(first);
   if (alias >= 0) trap::necp_duplicated(first, alias);
   // No rename: the panel has stopped with an old network-v4 file in place.
-  route_up = false;
+  route_addr = 0;
   trap::necp_route_tick();
   check("NECP stale panel file", readable(first) && readable(second) && consume(second, false));
   trap::necp_before_fork();

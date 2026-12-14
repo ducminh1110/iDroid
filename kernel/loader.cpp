@@ -22,6 +22,7 @@
 #include "darwin.h"
 #include "gpu.h"
 #include "log.h"
+#include "memobj.h"
 #include "macho.h"
 #include "path.h"
 #include "signals.h"
@@ -66,6 +67,17 @@ int g_nwr_maps = 0;
 vm::Range g_ro_ranges[kMaxRoRanges];
 int g_nro_ranges = 0;
 bool g_cache_ready = false;
+// An exec can cross a --gpu-only or --gpu-not boundary. The inherited
+// read-only mappings then have the wrong CAMetalContextCreate implementation.
+bool g_cache_metal = false;
+bool needs_metal() {
+  if (!gpu::present()) return false;
+  // In an apps-only iOS boot, backboardd keeps the software renderer while
+  // applications and wallpaper extensions still need CAMetalContextCreate.
+  if (gpu::restricted() || (identity::ios() && gpu::kept_from("backboardd")))
+    return !gpu::kept_from_here();
+  return true;
+}
 bool g_cache_overflow = false;
 
 template <typename T>
@@ -118,6 +130,7 @@ void map_cache_file(const char* host_path, bool first) {
                    MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(cm.file_off));
     if (r == MAP_FAILED) fatal("map %s @%#llx: %s", host_path, (unsigned long long)cm.addr, strerror(errno));
     vm::mark(cm.addr, cm.size, true);
+    memobj::bump_maps_gen();
     if (first && (!g_cache.base || cm.addr < g_cache.base)) g_cache.base = cm.addr;
     if ((cm.addr & (vm::kPage - 1)) || (cm.size & (vm::kPage - 1))) {
       g_cache_overflow = true;
@@ -226,19 +239,24 @@ void restore_metal_compositor() {
 // before fwprep kept it) stays as it is, drawn on the CPU. Where the window server is kept
 // from the GPU (--gpu-not backboardd: a GPU that draws for the apps alone), the words are
 // those of fwprep's second file, which has all but the window server's (appsRestoreFile).
-void restore_replaced_words(const char* host_dir) {
+// For a phone without Metal, idroid-cpu supplies the PosterBoard fallback
+// instead. Its terminator keeps a short read from installing half the pair.
+void apply_cache_words(const char* host_dir, const char* file) {
   char p[path::kMax];
-  snprintf(p, sizeof p, "%s/%s", host_dir,
-           gpu::kept_from("backboardd") ? "idroid-restore-apps" : "idroid-restore");
+  snprintf(p, sizeof p, "%s/%s", host_dir, file);
   int fd = open(p, O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
-    logf("ikernel: no %s: the window server stays on the CPU", p);
+    if (errno != ENOENT) logf("ikernel: cannot open %s", p);
     return;
   }
   char text[4096];
   ssize_t n = read(fd, text, sizeof text - 1);
   close(fd);
-  if (n <= 0) return;
+  if (n < 38 || n == sizeof(text) - 1 || memchr(text, 0, n)) return;
+  if (strcmp(file, "idroid-cpu") == 0) {
+    if (memcmp(text + n - 4, "end\n", 4) != 0) return;
+    n -= 4;
+  }
   text[n] = 0;
   static const char kHex[] = "0123456789abcdef";
   char uuid[40] = "uuid ";
@@ -249,19 +267,20 @@ void restore_replaced_words(const char* host_dir) {
   uuid[37] = '\n';
   uuid[38] = 0;
   if (strncmp(text, uuid, 38) != 0) {
-    logf("ikernel: %s is another cache's: the window server stays on the CPU", p);
+    logf("ikernel: %s is another cache's: ignored", p);
     return;
   }
   struct Word { uint64_t addr; uint32_t word; };
   Word words[64];
   int count = 0;
-  for (char* line = text + 38; *line && count < 64;) {
+  for (char* line = text + 38; *line;) {
+    if (count == 64) return;
     char* end;
     uint64_t addr = strtoull(line, &end, 16);
-    if (end == line || *end != ' ') break;
+    if (end == line || *end != ' ') return;
     char* word = end + 1;
     uint64_t w = strtoull(word, &end, 16);
-    if (end == word || (*end != '\n' && *end != 0) || w > 0xFFFFFFFFull) break;
+    if (end == word || (*end != '\n' && *end != 0) || w > 0xFFFFFFFFull) return;
     if (!vm::range_in_guest(addr, 4) || (addr & 3)) {
       logf("ikernel: %s names %#llx, which is not the cache's code: nothing restored", p,
            (unsigned long long)addr);
@@ -274,7 +293,7 @@ void restore_replaced_words(const char* host_dir) {
     if (*reinterpret_cast<uint32_t*>(words[i].addr) != words[i].word &&
         !vm::write_code(words[i].addr, &words[i].word, 4))
       fatal("cache code at %#llx: %s", (unsigned long long)words[i].addr, strerror(errno));
-  logf("ikernel: %d words of the cache restored for the GPU (%s)", count, p);
+  logf("ikernel: %d cache words applied (%s)", count, p);
 }
 
 // Every iPhone's counter runs at 24 MHz, and the firmware's audio libraries were built
@@ -550,7 +569,13 @@ void patch_shared_cache_fast_svc() {
 }  // namespace
 
 namespace {
-struct KnownFile { uint64_t dev, ino; char path[512]; };
+struct KnownFile { uint64_t dev, ino; char path[path::kMax]; };
+
+// Main stack reservation shared between map_macho (to exclude it from PIE ASLR slides)
+// and build_stack.
+constexpr uint64_t kMainStackSize = 8 << 20;
+constexpr uint64_t kMainStackTop = 0x170000000ull;
+constexpr uint64_t kMainStackGuard = kMainStackTop - kMainStackSize - vm::kPage;
 KnownFile g_known[16];
 int g_nknown;
 }  // namespace
@@ -612,11 +637,17 @@ void map_shared_cache(const char* guest_dir) {
     map_cache_file(p, false);
   }
   closedir(d);
-  if (gpu::present()) {
+  g_cache_metal = needs_metal();
+  if (g_cache_metal) {
     // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
     // looks before it writes). macOS has no CPU-only QuartzCore patches to undo.
     if (identity::ios()) restore_metal_compositor();
-    else if (!identity::mac()) restore_replaced_words(host);
+    else if (!identity::mac())
+      apply_cache_words(host, gpu::kept_from("backboardd") ? "idroid-restore-apps" : "idroid-restore");
+  }
+  // Even GPU-backed extensions send their snapshots to the CPU window server.
+  if (identity::phone() && (!gpu::present() || gpu::kept_from("backboardd"))) {
+    apply_cache_words(host, "idroid-cpu");
   }
   if (identity::phone()) set_counter_rate();
   patch_shared_cache_fast_svc();
@@ -662,7 +693,7 @@ void map_shared_cache(const char* guest_dir) {
 }
 
 void reset_and_map_shared_cache(const char* guest_dir) {
-  if (g_cache_ready && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
+  if (g_cache_ready && g_cache_metal == needs_metal() && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);
     g_nknown = 0;
     register_file(g_cache.dev, g_cache.ino, cache_guest_path());
@@ -710,8 +741,8 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
 }
 
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
-  char host[path::kMax];
-  if (int e = path::resolve(guest_path, true, host)) return e;
+  char host[path::kMax], canonical[path::kMax];
+  if (int e = path::resolve(guest_path, true, host, canonical)) return e;
   int fd = open(host, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return darwin::err(errno);
   struct stat st;
@@ -775,7 +806,37 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   uint32_t platform = 2;
   const long host_page = sysconf(_SC_PAGESIZE);
   // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
+  // PIE executables also receive a non-zero page-aligned ASLR slide, matching XNU
+  // (skipped when --probe/--poke is active so absolute guest addresses stay deterministic).
   uint64_t slide = 0, dyld_tramp = 0;
+  if (filetype == 2 && (header.flags & 0x200000u /* MH_PIE */) && !probes_configured()) {
+    uint64_t lo = ~0ull, hi = 0;
+    for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
+      uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
+      if (!size) { close(fd); return 8; }
+      if (cmd == 0x19 /* LC_SEGMENT_64 */) {
+        if (size < 72 /* sizeof(segment_command_64) */) { close(fd); return 8; }
+        uint64_t seg_vm = rd<uint64_t>(cmds + off + 24);
+        uint64_t seg_sz = rd<uint64_t>(cmds + off + 32);
+        if (seg_sz && seg_vm >= vm::kGuestLo) {
+          if (seg_vm < lo) lo = seg_vm;
+          if (seg_vm + seg_sz > hi) hi = seg_vm + seg_sz;
+        }
+      }
+      off += size;
+    }
+    uint64_t ceiling = g_cache.base ? g_cache.base : vm::guest_hi();
+    if (hi <= kMainStackGuard && kMainStackGuard < ceiling) ceiling = kMainStackGuard;
+    if (lo < hi && hi + vm::kPage <= ceiling) {
+      uint32_t r = 0;
+      if (getrandom(&r, sizeof r, 0) != sizeof r) r = static_cast<uint32_t>(getpid());
+      uint64_t max_pages = (ceiling - hi) / vm::kPage;
+      uint64_t cap = max_pages < 0x400ull ? max_pages : 0x400ull;  // up to 16 MiB
+      uint64_t cand = (1ull + (r % cap)) * vm::kPage;
+      // Exclude any slide that would overlap the fixed main stack or its guard page.
+      if (lo + cand >= kMainStackTop || hi + cand <= kMainStackGuard) slide = cand;
+    }
+  }
   if (filetype == 7) {
     uint64_t total = 0;
     for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
@@ -862,6 +923,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
         }
         vm::mark(vmaddr, vmsize, true);
+        memobj::bump_maps_gen();
         ILOG(kLoad, "exe %s %#llx+%#llx prot %u", name, (unsigned long long)vmaddr,
              (unsigned long long)vmsize, initprot);
       }
@@ -875,7 +937,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   out->platform = platform;
   if (filetype == 2 && platform) g_platform = platform;
   const uint32_t dev = static_cast<uint32_t>(trap::volume_dev(host));
-  register_file(dev, st.st_ino, guest_path);
+  register_file(dev, st.st_ino, canonical);
   out->dev = dev;
   out->ino = st.st_ino;
   return 0;
@@ -887,21 +949,30 @@ int map_dylinker(const char* guest_path, Image* out) { return map_macho(guest_pa
 uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const char* const* argv,
                      const char* const* envp, uint64_t* stack_lo, uint64_t* stack_hi, uint32_t main_thread_port) {
   // iOS: a 1 MiB main stack just below the shared region's neighbourhood; we take 8 MiB.
-  constexpr uint64_t kSize = 8 << 20;
-  constexpr uint64_t kTop = 0x170000000ull;
+  constexpr uint64_t kSize = kMainStackSize;
+  constexpr uint64_t kTop = kMainStackTop;
   uint64_t lo = kTop - kSize;
   if (!vm::is_free(lo - vm::kPage, kSize + vm::kPage)) fatal("stack range taken");
   vm::mark(lo - vm::kPage, kSize + vm::kPage, true);  // guard page stays PROT_NONE
   if (mmap(reinterpret_cast<void*>(lo), kSize, PROT_READ | PROT_WRITE,
            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
     fatal("stack: %s", strerror(errno));
+  memobj::bump_maps_gen();
   *stack_lo = lo;
   *stack_hi = kTop;
 
   uint64_t rnd[6];
-  getrandom(rnd, sizeof rnd, 0);
+  if (getrandom(rnd, sizeof rnd, 0) != sizeof rnd) memset(rnd, 0, sizeof rnd);
+  // XNU populates apple[0] executable_path from vn_getpath(imgp->ip_vp) — the canonical
+  // symlink-resolved path (e.g. /private/var/containers/...) rather than the unresolved
+  // caller path (/var/containers/...). Frameworks such as Meta's PNGraphQLModel match
+  // _dyld_get_image_name(i) against NSBundle.mainBundle.bundlePath (which is canonicalized);
+  // passing /var/... caused every app-bundle image to miss the prefix check.
+  char host[path::kMax], canonical[path::kMax];
+  const char* exe_path =
+      path::resolve(guest_path, true, host, canonical) == 0 ? canonical : guest_path;
   char exec_apple[path::kMax + 32];
-  snprintf(exec_apple, sizeof exec_apple, "executable_path=%s", guest_path);
+  snprintf(exec_apple, sizeof exec_apple, "executable_path=%s", exe_path);
   char apple[12][160];
   int napple = 0;
   snprintf(apple[napple++], 160, "ptr_munge=0x%llx", (unsigned long long)rnd[0]);

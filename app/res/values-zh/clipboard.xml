@@ -6,7 +6,5 @@
     <string name="clip_failed">没有文字或剪贴板不可用</string>
     <string name="clip_long">文字超过 4087 个 UTF-8 字节</string>
     <string name="clip_title">剪贴板</string>
-    <string name="clip_detail">通过 iDroid Clip 传递纯文本</string>
-    <string name="clip_install">在 iOS 内安装 iDroid Clip</string>
-    <string name="clip_pending">正在安装，请等待 iOS 桌面出现 Clip 图标</string>
+    <string name="clip_detail">通过 iDroid 助手传递纯文本</string>
 </resources>

@@ -1,0 +1,30 @@
+basic self: kr=0 count=10
+basic self oversized: kr=0 count=10
+basic self running and timeshare: 1
+basic self times in range: 1
+identifier self: kr=0 count=6
+identifier self oversized: kr=0 count=32
+identifier self matches pthread_threadid_np: 1
+identifier self stable and handle nonzero: 1
+extended self: kr=0 count=28
+extended self oversized: kr=0 count=28
+extended self running and timeshare: 1
+extended self nanoseconds at least basic: 1
+extended self name terminated: 1
+peer created: 1
+basic peer: kr=0 count=10
+basic peer times in range: 1
+basic peer live state and unsuspended: 1
+identifier peer: kr=0 count=6
+identifier peer matches pthread_threadid_np: 1
+identifier peer distinct from self: 1
+identifier peer stable: 1
+extended peer: kr=0 count=28
+extended peer timeshare and name terminated: 1
+basic peer suspended: suspend=0 kr=0 suspend_count=1
+basic peer resumed: resume=0 kr=0 suspend_count=0
+basic short count: kr=4
+identifier short count: kr=4
+extended short count: kr=4
+unknown flavor: kr=4
+end: reached

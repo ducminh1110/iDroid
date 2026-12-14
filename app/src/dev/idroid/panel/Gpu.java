@@ -46,15 +46,23 @@ final class Gpu {
     }
 
     /**
-     * Mesa's Turnip and what loads it (scripts/build-gpu.sh driver; gpu/README.md), where the
-     * package carries them: the driver the host takes, through libidroid_vulkan.so and
-     * libadrenotools (gpu-host --driver), where the device's own is below metal2vulkan's floor,
-     * as Qualcomm's for the Adreno 740 is (no shaderInt64).
+     * Mesa's Turnip (Adreno) and PanVK (ARM Mali Bifrost/Valhall over mali_kbase) and what loads
+     * them (libidroid_vulkan.so + libadrenotools via gpu-host --driver), where the device's own
+     * driver is below metal2vulkan's floor.
      */
     static final String TURNIP = "libvulkan_freedreno.so";
+    static final String PANVK = "libvulkan_panfrost.so";
     private static final String SHIM = "libidroid_vulkan.so";
-    /** Beside the root: the driver the last host that took a device had, "turnip" or "system". */
+    /** Beside the root: the driver the last host that took a device had ("system", "turnip", "panvk"). */
     private static final String DRIVER = "gpu-driver";
+
+    enum Driver {
+        SYSTEM("system", "the device's driver"),
+        TURNIP("turnip", "Turnip"),
+        PANVK("panvk", "PanVK");
+        final String id, label;
+        Driver(String id, String label) { this.id = id; this.label = label; }
+    }
 
     enum TurnipMode {
         SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc"),
@@ -84,16 +92,9 @@ final class Gpu {
 
     /**
      * Starts the host and returns ikernel's options for a boot that draws with it; none
-     * where there is no host to start (a package built without it, a file `no-gpu` beside
-     * the root, a GPU the library does not take): iOS then draws on the CPU. The driver the
-     * last boot's host had is tried first, then the other, where the package carries Turnip.
-     * A watch's system asks less of a GPU than a phone's: where no driver's device is over
-     * metal2vulkan's floor, its host is tried once more under the small floor (floor.rs,
-     * `small`: ARM's Mali-G78 is over that one), and then draws for the apps alone, the window
-     * server compositing on the CPU (`--gpu-not backboardd`; the translator refuses the
-     * two-plane blends it composites with).
+     * where there is no host to start. See attempts() for driver and compositor selection.
      */
-    static List<String> start(Context c, File home, PhoneDisplay display) {
+    static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera) {
         if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
@@ -109,21 +110,16 @@ final class Gpu {
                         && new File(bundleDst, "Contents/MacOS/reims-graphics").exists();
                 if (!hasMacBundle) return Collections.emptyList();
             }
-            List<Boolean> order = drivers(c, home);
+            // Inspect the previous boot's log before clearing it (preferTurnip).
+            List<Attempt> order = attempts(c, home, device);
             log.delete();
-            boolean watch = device == Device.WATCH;
-            boolean stuck = false;
-            for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
-            for (boolean turnip : order) {
-                boolean small = pass == 1;
+            for (Attempt a : order) {
                 // The frames go to this app's window through the relay the package carries for a
                 // host of another user (the development boot's): for this one it only connects.
                 // For debugging, a file gpu-host.args beside the root, one argument a line: the
                 // host's options in place of -v (--trace: a line for each command buffer), after
                 // the driver's, so that they can change them.
-                List<String> cmd = new ArrayList<>();
-                cmd.add(host.getPath());
-                cmd.addAll(driver(c, turnip));
+                List<String> cmd = a.command(c, host);
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
                 if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
@@ -139,22 +135,30 @@ final class Gpu {
                     if (panel != null)
                         Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
                 }
-                Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
+                if (a.probe != Probe.SERVICES) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
+                cmd.add(SOCKET);
                 long from = log.length();
-                Process p = launch(cmd, dir, log, small);
+                Process p = launch(cmd, dir, log, a.small);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
-                    Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver")
-                            + (small ? ", for the apps alone" : "") + ")");
-                    remember(c, home, turnip);
-                    List<String> o = options(c, home);
-                    if (small) Collections.addAll(o, "--gpu-not", "backboardd");
+                    Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
+                    remember(c, home, a.driver);
+                    if (device == Device.PHONE && (a.probe == Probe.SERVICES || a.probe == Probe.APPS)) {
+                        try {
+                            PosterCache.refresh(new File(home, "root"));
+                        } catch (IOException e) {
+                            Log.w(TAG, "cannot refresh wallpaper thumbnails", e);
+                        }
+                    }
+                    if (a.probe == Probe.SERVICES) return serviceOptions(home, true, enableCamera);
+                    List<String> o = options(c, home, a.small, enableCamera);
+                    if (a.probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }
                 boolean ended = end(p);
-                Log.w(TAG, "the GPU's host did not start with " + (turnip ? "Turnip" : "the device's driver"));
+                Log.w(TAG, "the GPU's host did not start with " + a.name());
                 // One that has not ended may still hold the socket: no other is tried.
-                if (!ended) { stuck = true; break; }
+                if (!ended) break;
             }
             Log.w(TAG, "no GPU's host (files/gpu-host.log): drawing on the CPU");
         } catch (IOException | InterruptedException e) {
@@ -163,14 +167,44 @@ final class Gpu {
         return Collections.emptyList();
     }
 
-    /** APPS: for the apps alone, the window server compositing on the CPU (the second pass of `start`). */
-    enum Probe { YES, APPS, NO_HOST, REFUSED }
+    private static boolean hasCameraProvider(File home) {
+        return new File(home, "root/System/Library/MediaCapture/ISP.mediacapture").isFile();
+    }
+
+    static List<String> serviceOptions(File home, boolean restricted, boolean enableCamera) {
+        List<String> options = new ArrayList<>();
+        Collections.addAll(options, "--gpu", SOCKET);
+        // An earlier boot may have installed the ISP. Leave its files intact.
+        // IOKit omits the camera if cameracaptured cannot use the GPU.
+        boolean capture = enableCamera && hasCameraProvider(home);
+        if (restricted) {
+            Collections.addAll(options, "--gpu-only", "MercuryPosterExtension", "--gpu-only", "CollectionsPoster");
+            if (capture) Collections.addAll(options, "--gpu-only", "cameracaptured");
+        } else if (!capture) {
+            Collections.addAll(options, "--gpu-not", "cameracaptured");
+        }
+        return options;
+    }
+
+    /**
+     * EXPERIMENTAL: works through an experimental driver (e.g. PanVK on Mali).
+     * APPS: for the apps alone, the window server compositing on the CPU.
+     * SERVICES: GPU acceleration for wallpaper and camera services on small-floor phones, the rest drawn on the CPU.
+     */
+    enum Probe {
+        YES, EXPERIMENTAL, APPS, SERVICES, NO_HOST, REFUSED;
+
+        // Accelerating these services does not change scrolling or app rendering.
+        boolean cpuRendering() {
+            return this == SERVICES || this == NO_HOST || this == REFUSED;
+        }
+    }
 
     /**
      * Can this device's GPU draw for iOS? The host is started as a boot starts it (without
      * the display, on a socket of its own) and asked nothing: it listens once the library
-     * has taken the device. With the device's driver, then with Turnip where the package
-     * carries it. A few seconds; not on the main thread.
+     * has taken the device. With the device's driver, then bundled Mesa drivers where the
+     * package carries them. A few seconds; not on the main thread.
      */
     static Probe probe(Context c) {
         if (!supportsHost()) return Probe.NO_HOST;
@@ -181,23 +215,18 @@ final class Gpu {
         new File(dir, "tmp").mkdirs();
         log.delete();
         try {
-            boolean watch = Device.current(c) == Device.WATCH;
-            boolean stuck = false;
-            for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
-            for (boolean turnip : drivers(c, null)) {
-                List<String> cmd = new ArrayList<>();
-                cmd.add(host.getPath());
-                cmd.addAll(driver(c, turnip));
+            for (Attempt a : attempts(c, home, Device.current(c))) {
+                List<String> cmd = a.command(c, host);
                 Collections.addAll(cmd, "-v", SOCKET + "-probe");
                 long from = log.length();
-                Process p = launch(cmd, dir, log, pass == 1);
+                Process p = launch(cmd, dir, log, a.small);
                 boolean up = listens(p, log, from, SOCKET + "-probe");
                 boolean ended = end(p);
                 if (up) {
-                    remember(c, home, turnip);
-                    return pass == 1 ? Probe.APPS : Probe.YES;
+                    remember(c, home, a.driver);
+                    return a.probe;
                 }
-                if (!ended) { stuck = true; break; }
+                if (!ended) break;
             }
             Log.w(TAG, "the GPU's host did not start (files/gpu-probe.log)");
         } catch (IOException | InterruptedException e) {
@@ -206,20 +235,98 @@ final class Gpu {
         return Probe.REFUSED;
     }
 
-    /**
-     * The drivers to try, in order: false for the device's own, true for Turnip. Turnip only
-     * where the package carries it; first if it worked last or macOS lost the system GPU early, with
-     * this package and this system (`home`'s record, stamped: an update of either can change
-     * which driver takes the device, the device's own first again then; none given: the device's
-     * own first).
-     */
-    private static List<Boolean> drivers(Context c, File home) {
-        boolean carried = carriesTurnip(c);
-        boolean preferTurnip = carried && home != null && preferTurnip(home, stamp(c), Device.current(c));
-        List<Boolean> order = new ArrayList<>();
-        order.add(preferTurnip);
-        if (carried) order.add(!preferTurnip);
+    /** The setup probe and the actual boot must agree about which processes can use Metal. */
+    static final class Attempt {
+        final Driver driver;
+        final boolean small, adapt;
+        final Probe probe;
+
+        Attempt(Driver driver, boolean small, boolean adapt, Probe probe) {
+            this.driver = driver;
+            this.small = small;
+            this.adapt = adapt;
+            this.probe = probe;
+        }
+
+        List<String> command(Context c, File host) {
+            List<String> cmd = new ArrayList<>();
+            cmd.add(host.getPath());
+            cmd.addAll(driver(c, driver));
+            if (adapt) cmd.add("--adapt");
+            return cmd;
+        }
+
+        String name() {
+            return driver.label + (adapt ? " through the 1.3 adapter" : "");
+        }
+    }
+
+    private static List<Attempt> attempts(Context c, File home, Device device) {
+        boolean shim = new File(c.getApplicationInfo().nativeLibraryDir, SHIM).isFile();
+        boolean appsOnly = device != Device.MAC && new File(home, "gpu-apps-only").exists();
+        return attempts(device, drivers(c, home), shim, appsOnly);
+    }
+
+    static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim, boolean appsOnly) {
+        List<Attempt> order = new ArrayList<>();
+        for (Driver driver : drivers) {
+            Probe mode = driver == Driver.PANVK ? Probe.EXPERIMENTAL : Probe.YES;
+            order.add(new Attempt(driver, false, false, appsOnly ? Probe.APPS : mode));
+        }
+        // Try the system driver with the adapter before settling for a services-only
+        // phone boot. The small floor cannot promise the iOS compositor's blends.
+        if (shim && device == Device.PHONE)
+            order.add(new Attempt(Driver.SYSTEM, true, true, Probe.APPS));
+        for (Driver driver : drivers) {
+            if (device == Device.WATCH)
+                order.add(new Attempt(driver, true, false, Probe.APPS));
+            else if (driver == Driver.PANVK)
+                order.add(new Attempt(driver, true, false, appsOnly ? Probe.APPS : Probe.EXPERIMENTAL));
+            else if (device == Device.PHONE)
+                order.add(new Attempt(driver, true, false, Probe.SERVICES));
+        }
+        if (shim && device != Device.PHONE)
+            order.add(new Attempt(Driver.SYSTEM, true, true, device == Device.MAC ? Probe.YES : Probe.APPS));
         return order;
+    }
+
+    private static boolean hasDriver(Context c, Driver drv) {
+        if (drv == Driver.SYSTEM) return true;
+        File libs = new File(c.getApplicationInfo().nativeLibraryDir);
+        if (!new File(libs, SHIM).exists()) return false;
+        String lib = drv == Driver.PANVK ? PANVK : TURNIP;
+        return new File(libs, lib).exists();
+    }
+
+    /**
+     * The drivers to try, in order: the device's own first, then bundled Mesa drivers
+     * (Turnip, PanVK); whichever last succeeded with this package and system (or Turnip
+     * when macOS lost the system GPU early) goes first.
+     */
+    private static List<Driver> drivers(Context c, File home) {
+        List<Driver> available = new ArrayList<>();
+        available.add(Driver.SYSTEM);
+        if (hasDriver(c, Driver.TURNIP)) available.add(Driver.TURNIP);
+        if (hasDriver(c, Driver.PANVK)) available.add(Driver.PANVK);
+        if (home != null) {
+            String currentStamp = stamp(c);
+            if (available.contains(Driver.TURNIP) && preferTurnip(home, currentStamp, Device.current(c))) {
+                available.remove(Driver.TURNIP);
+                available.add(0, Driver.TURNIP);
+            } else {
+                List<String> saved = Kernel.lines(new File(home, DRIVER));
+                if (saved.size() == 2 && currentStamp.equals(saved.get(1))) {
+                    for (Driver d : available) {
+                        if (d.id.equals(saved.get(0))) {
+                            available.remove(d);
+                            available.add(0, d);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return available;
     }
 
     static boolean preferTurnip(File home, String stamp, Device device) {
@@ -232,29 +339,31 @@ final class Gpu {
     }
 
     static boolean carriesTurnip(Context c) {
-        File libs = new File(c.getApplicationInfo().nativeLibraryDir);
-        return new File(libs, TURNIP).exists() && new File(libs, SHIM).exists();
+        return hasDriver(c, Driver.TURNIP);
     }
 
-    /**
-     * The host's options for a driver: none for the device's own; for Turnip, --driver and the
-     * selected mode. By default its buffers are uncompressed (TU_DEBUG=noubwc). With UBWC,
-     * both drivers must set TP_UBWC_FLAG_HINT alike. Where they differ, SurfaceFlinger can show
-     * diamond-shaped black dots (docs/gpu/adreno-740-turnip.md). gpu-host.args comes after these
-     * options and can override them for debugging.
-     */
-    private static List<String> driver(Context c, boolean turnip) {
+    private static List<String> driver(Context c, Driver drv) {
         List<String> o = new ArrayList<>();
-        if (!turnip) return o;
-        for (String env : TurnipMode.current(c).env) Collections.addAll(o, "--env", env);
-        Collections.addAll(o, "--driver", c.getApplicationInfo().nativeLibraryDir);
+        if (drv == Driver.SYSTEM) return o;
+        String libs = c.getApplicationInfo().nativeLibraryDir;
+        if (drv == Driver.PANVK) {
+            Collections.addAll(o,
+                    "--env", "IDROID_VULKAN_DRIVER_NAME=" + PANVK,
+                    "--env", "PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1",
+                    "--env", "MESA_VK_ENABLE_SUBMIT_THREAD=1",
+                    "--driver", libs);
+        } else {
+            Collections.addAll(o, "--env", "IDROID_VULKAN_DRIVER_NAME=" + TURNIP);
+            for (String env : TurnipMode.current(c).env) Collections.addAll(o, "--env", env);
+            Collections.addAll(o, "--driver", libs);
+        }
         return o;
     }
 
     /** Records the driver that took the device, with this package's and this system's stamp. */
-    private static void remember(Context c, File home, boolean turnip) {
+    private static void remember(Context c, File home, Driver drv) {
         if (home == null) return;
-        String record = (turnip ? "turnip" : "system") + "\n" + stamp(c) + "\n";
+        String record = drv.id + "\n" + stamp(c) + "\n";
         try (OutputStream out = new FileOutputStream(new File(home, DRIVER))) {
             out.write(record.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         } catch (IOException e) {
@@ -289,11 +398,16 @@ final class Gpu {
 
     /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */
     private static Process launch(List<String> cmd, File dir, File log, boolean small) throws IOException {
+        File mesaCache = new File(dir, ".cache/mesa");
+        mesaCache.mkdirs();
         ProcessBuilder b = new ProcessBuilder(cmd)
                 .directory(dir)
                 .redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(log));
         b.environment().put("HOME", dir.getPath());
+        b.environment().put("XDG_CACHE_HOME", new File(dir, ".cache").getPath());
+        b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());
+        b.environment().put("MESA_SHADER_CACHE_MAX_SIZE", "512M");
         if (small) b.environment().put("M2V_SMALL_FLOOR", "1");
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
         return b.start();
@@ -348,7 +462,9 @@ final class Gpu {
                     line = line.trim();
                     if (!line.contains("the device is below the runtime floor: it lacks")
                             && !line.contains("the device is below the runtime's floor: it lacks")
-                            && !line.startsWith("gpu-host:")) continue;
+                            && !line.startsWith("gpu-host:")
+                            && !line.startsWith("vulkan_adapt:")
+                            && !line.startsWith("libidroid_vulkan:")) continue;
                     int limit = Math.min(1024, 4096 - detail.length() - (detail.length() > 0 ? 1 : 0));
                     if (limit < 2) break;
                     if (detail.length() > 0) detail.append('\n');
@@ -364,24 +480,15 @@ final class Gpu {
     }
 
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
-    private static List<String> options(Context c, File home) {
-        List<String> o = new ArrayList<>();
-        Collections.addAll(o, "--gpu", SOCKET);
-        // cameracaptured is off the GPU only with no ISP provider: with one, its Metal
-        // device is what preview draws through, and excluding it crash-loops the daemon
-        // ('Output can't be nil'). The retry cost of its refused pipelines (hundreds of
-        // creations a second, each a full translation in the host) is handled host-side,
-        // where gpu-host caches refused pipeline creates instead of re-translating them.
-        File cameraProvider = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
-        if (!cameraProvider.isFile())
-            Collections.addAll(o, "--gpu-not", "cameracaptured");
+    private static List<String> options(Context c, File home, boolean small, boolean enableCamera) {
+        List<String> o = serviceOptions(home, false, enableCamera);
         if (Device.current(c) != Device.MAC) {
-            Collections.addAll(o, "--guest-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
-                    "--guest-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1");
+            Collections.addAll(o, "--system-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
+                    "--system-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1");
         }
-        Collections.addAll(o, "--guest-env", "RB_DISABLE_GPU=1",
-                "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
-                "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
+        Collections.addAll(o, "--system-env", "RB_DISABLE_GPU=1",
+                "--system-env", "CA_DISABLE_COMPUTE_BLUR=1",
+                "--system-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
         // iOS draws as often as this screen refreshes, up to the rate the system allows.
         // The fastest advertised mode can be above that (a 165 Hz mode on a panel capped
         // at 120 Hz): asking for it makes SurfaceFlinger repeat and drop frames unevenly.
@@ -394,7 +501,8 @@ final class Gpu {
         // saver is on the guest may pace above the 60 Hz panel until saver turns off.
         // Settings' refresh rate lowers that rate, for this boot, the same way: the guest then
         // paces its frames at the limit and PanelView asks the panel for its reported rate.
-        float allowed = allowedRate(c, false);
+        // Keep 60 Hz on small-floor GPUs (e.g. 2-core Mali-G57) so high-refresh panels do not saturate them.
+        float allowed = allowedRate(c, small);
         int limit = RefreshMode.current(c).hz;
         if (limit > 0 && allowed > limit) allowed = limit;
         if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
@@ -448,24 +556,32 @@ final class Gpu {
     }
 
     /**
-     * The rate the default display may refresh at: the highest mode at its current
-     * resolution at or under the peak the system allows (`saver`: capped at 60 Hz,
-     * which battery saver holds the panel to while it is on). 0 with no display.
-     * `peak_refresh_rate` is a per-user System setting, read for this app's user,
-     * and unset there is no known cap.
+     * The rate the active macOS or default display may refresh at: for macOS with a
+     * connected presentation display, uses that external display's active mode rate
+     * (capped at 60 Hz under battery saver); otherwise uses DEFAULT_DISPLAY's highest
+     * mode at its current resolution at or under the peak the system allows (`saver`:
+     * capped at 60 Hz). 0 with no display.
      */
     static float allowedRate(Context c, boolean saver) {
-        float allowed = 0;
-        Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
+        Display d = Device.current(c) == Device.MAC ? MacExternalDisplay.pickDisplay(c) : null;
+        boolean external = d != null;
+        if (d == null) {
+            DisplayManager dm = c.getSystemService(DisplayManager.class);
+            d = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
+        }
         if (d == null) return 0;
+        Display.Mode now = d.getMode();
+        if (now == null) return 0;
+        float active = now.getRefreshRate();
+        if (external) return saver ? Math.min(active, 60f) : active;
         float peak = Settings.System.getFloat(c.getContentResolver(), "peak_refresh_rate", 0);
         if (saver) peak = Math.min(peak == 0 ? 60 : peak, 60);
-        float active = d.getMode().getRefreshRate();
+        float allowed = 0;
         // No known cap (no setting): keep the fastest mode at this resolution, as
         // before. With a cap but no mode fitting under it, clamp to the cap.
         for (Display.Mode m : d.getSupportedModes())
-            if (m.getPhysicalWidth() == d.getMode().getPhysicalWidth()
-                    && m.getPhysicalHeight() == d.getMode().getPhysicalHeight()
+            if (m.getPhysicalWidth() == now.getPhysicalWidth()
+                    && m.getPhysicalHeight() == now.getPhysicalHeight()
                     && (peak == 0 || m.getRefreshRate() <= peak + 1))
                 allowed = Math.max(allowed, m.getRefreshRate());
         if (allowed == 0) allowed = peak == 0 ? active : Math.min(active, peak);

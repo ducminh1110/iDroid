@@ -5,8 +5,9 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
-static UILabel *label;
-static void startClipboard(void) {
+// A scene can reconnect while the process still owns the clipboard pipes.
+static __weak UILabel *label;
+static void serveClipboard(void) {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     char in[PATH_MAX], out[PATH_MAX];
     __attribute__((objc_precise_lifetime)) NSString *directory = NSHomeDirectory();
@@ -74,26 +75,8 @@ static void startClipboard(void) {
   });
 }
 
-@interface ClipDelegate : UIResponder <UIApplicationDelegate>
-@property(nonatomic,strong) UIWindow *window;
-@end
-@implementation ClipDelegate
-- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
-  self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-  UIViewController *vc = [UIViewController new];
-  vc.view.backgroundColor = UIColor.systemBackgroundColor;
-  label = [[UILabel alloc] initWithFrame:vc.view.bounds];
-  label.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-  label.textAlignment = NSTextAlignmentCenter;
-  label.font = [UIFont systemFontOfSize:26 weight:UIFontWeightSemibold];
-  label.text = @"iDroid Clip";
-  [vc.view addSubview:label];
-  self.window.rootViewController = vc;
-  [self.window makeKeyAndVisible];
-  startClipboard();
-  return YES;
-}
-@end
-int main(int argc, char **argv) {
-  @autoreleasepool { return UIApplicationMain(argc, argv, nil, NSStringFromClass(ClipDelegate.class)); }
+void startClipboard(UILabel *statusLabel) {
+  label = statusLabel;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ serveClipboard(); });
 }

@@ -78,7 +78,7 @@ struct Knote {
   bool in_epoll;
   int edge_fd = -1;
   uint64_t edge_token;
-  bool sock_connected;  // EVFILT_SOCK: connect completed, now watching for disconnect
+  uint32_t sock_state;  // EVFILT_SOCK: last observed connection and half-close flags
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
   uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
@@ -249,15 +249,20 @@ int16_t g_timer_knotes[kMaxKnotes];
 int g_ntimer_knotes = 0;
 uint64_t g_timer_next_deadline = UINT64_MAX;
 uint64_t g_timer_wake_mono_ns = UINT64_MAX;
-std::atomic<uint64_t> g_ever_tracked_fd[16];
+std::atomic<uint64_t> g_ever_tracked_fd[kSockBits / 64];
 std::atomic<int> g_nwaiting_atomic{0};
 std::atomic<uint32_t> g_timer_seq{0};
 pthread_t g_timer_thread;
 bool g_threads_started = false;
 
 inline void mark_tracked_fd(int fd) {
-  if (fd >= 0 && fd < 1024)
+  if (fd >= 0 && fd < kSockBits)
     g_ever_tracked_fd[fd >> 6].fetch_or(1ull << (fd & 63), std::memory_order_seq_cst);
+}
+
+inline bool ever_tracked_fd(int fd) {
+  return fd >= 0 && fd < kSockBits &&
+         (g_ever_tracked_fd[fd >> 6].load(std::memory_order_acquire) & (1ull << (fd & 63)));
 }
 
 uint64_t mono_now_ns() {
@@ -377,20 +382,33 @@ void forget_socket(int fd) {
   }
 }
 
+bool connect_started(int fd) {
+  return fd >= 0 && fd < kSockBits && (g_sock_connecting[fd >> 6] & (1ull << (fd & 63)));
+}
+
 bool is_sock_connecting(int fd) {
   if (fd < 0) return false;
-  if (fd < kSockBits) return (g_sock_connecting[fd >> 6] & (1ull << (fd & 63))) != 0;
+  if (connect_started(fd)) return true;
+  // An accepted or inherited socket can already be connected without a local connect.
+  if (waiting_socket(fd)) return false;
   sockaddr_storage ss{};
   socklen_t len = sizeof ss;
   return getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len) == 0;
 }
 
+// XNU bsd/sys/event_private.h, EVFILT_SOCK. A peer FIN closes only the read side.
+constexpr uint32_t kReadClosed = 0x2, kWriteClosed = 0x4, kConnected = 0x800, kDisconnected = 0x1000;
+
 uint32_t epoll_events(const Knote& k) {
   if (k.kev.filter == EVFILT_READ) return EPOLLIN | EPOLLRDHUP;
   if (k.kev.filter == EVFILT_WRITE) return EPOLLOUT;
   if (k.kev.filter == EVFILT_SOCK) {
-    if (!k.sock_connected) return EPOLLOUT;
-    return (k.kev.fflags & 0x1000) ? EPOLLRDHUP : 0;
+    if (k.sock_state & kDisconnected) return 0;
+    uint32_t events = (k.sock_state & kConnected) ? 0 : EPOLLOUT;
+    if (k.kev.fflags & ~k.sock_state & kReadClosed) events |= EPOLLRDHUP;
+    if (events) return events;
+    // RDHUP stays set after FIN. Still watch for a full close without spinning.
+    return (k.kev.fflags & (kDisconnected | kWriteClosed)) ? EPOLLHUP : 0;
   }
   return 0;
 }
@@ -491,17 +509,19 @@ void* epoll_main(void*) {
         if (!(events & (ready | EPOLLERR | EPOLLHUP))) continue;
         k.in_epoll = false;
         if (k.kev.filter == EVFILT_SOCK) {
-          if (!k.sock_connected) {
-            bool failed = (events & (EPOLLERR | EPOLLHUP)) != 0;
-            k.fired = failed ? 0x1000 : 0x800;  // disconnected / connected
-            if (!failed) k.sock_connected = true;
-            if (!(k.kev.fflags & k.fired)) {
-              if (!failed && (k.kev.fflags & 0x1000)) k.in_epoll = true;
-              continue;
-            }
-          } else {
-            k.fired = 0x1000;  // disconnected
-            if (!(k.kev.fflags & k.fired)) continue;
+          // A server may send the response and FIN together. Network.framework still
+          // needs to drain the response and may write to the other half. Never read
+          // SO_ERROR here: the pending error belongs to the guest.
+          uint32_t previous = k.sock_state;
+          if (events & (EPOLLERR | EPOLLHUP)) k.sock_state = kDisconnected | kReadClosed | kWriteClosed;
+          else {
+            k.sock_state |= kConnected;
+            if (events & EPOLLRDHUP) k.sock_state |= kReadClosed;
+          }
+          // A newly asserted flag triggers delivery of all requested current levels.
+          if (!(k.sock_state & ~previous & k.kev.fflags)) {
+            k.in_epoll = epoll_events(k) != 0;
+            continue;
           }
         } else if (k.kev.filter == EVFILT_READ ? (events & (EPOLLHUP | EPOLLRDHUP)) : (events & EPOLLHUP)) {
           k.kev.flags |= EV_EOF;
@@ -924,7 +944,18 @@ int apply(int kq, const Kev& c) {
     }
     k.kev.udata = c.udata;
     k.kev.flags = static_cast<uint16_t>((k.kev.flags & EV_EOF) | c.flags);
-    if (c.filter == EVFILT_SOCK) k.kev.fflags = c.fflags;
+    if (c.filter == EVFILT_SOCK && k.kev.fflags != c.fflags) {
+      // Re-enabling the same watch does not replay a FIN. Subscribing anew to
+      // an already asserted level does, even if epoll has no new edge for it.
+      uint32_t added = c.fflags & ~k.kev.fflags;
+      k.kev.fflags = c.fflags;
+      if (!(k.sock_state & c.fflags)) k.active = false;
+      if (added & k.sock_state) k.active = true;
+      if (k.in_epoll) {
+        k.in_epoll = !k.active && epoll_events(k) != 0;
+        update_epoll(static_cast<int>(c.ident));
+      }
+    }
     if (c.filter == EVFILT_MACHPORT) {
       k.kev.fflags = c.fflags;
       k.kev.ext[0] = c.ext[0];
@@ -944,10 +975,10 @@ int apply(int kq, const Kev& c) {
     if (c.fflags & NOTE_TRIGGER) activate(i);
   }
   if (c.flags & EV_DISABLE) k.enabled = false;
-  if (c.flags & EV_ENABLE) {
+  if ((c.flags & EV_ENABLE) || (c.filter == EVFILT_SOCK && (c.flags & (EV_ADD | EV_DISABLE)) == EV_ADD)) {
     k.enabled = true;
     if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
-        (k.kev.filter == EVFILT_SOCK && is_sock_connecting(static_cast<int>(k.kev.ident))))
+        (k.kev.filter == EVFILT_SOCK && !k.active && is_sock_connecting(static_cast<int>(k.kev.ident))))
       epoll_arm(i);
     if (k.kev.filter == EVFILT_MACHPORT) {
       uint32_t sz;
@@ -985,7 +1016,9 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       k.active = false;
       break;
     case EVFILT_SOCK:
-      out->fflags = k.fired;
+      out->fflags = k.sock_state & k.kev.fflags;
+      // SOCKEV_CONNECTED remains set after a peer FIN (XNU get_sockev_state).
+      out->data = (k.sock_state & kDisconnected) ? 2 : 1;
       k.active = false;
       break;
     case EVFILT_USER:
@@ -1496,6 +1529,16 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   return n;
 }
 
+void workloop_rebind_thread(uint64_t id, uint32_t old_thread, uint32_t new_thread) {
+  if (!id || !old_thread || old_thread == new_thread) return;
+  KevHold h;
+  int kq = find_workloop(id, false);
+  if (kq < 0) return;
+  Kq& q = g_kqs[kq];
+  if (q.servicing && q.servicer == old_thread) q.servicer = new_thread;
+  if (q.owner == old_thread) q.owner = new_thread;
+}
+
 void socket_waiting(int fd) {
   mark_tracked_fd(fd);
   KevHold h;
@@ -1506,9 +1549,15 @@ void socket_waiting(int fd) {
 }
 
 void socket_duplicated(int from, int to) {
-  if (from == to || g_nwaiting_atomic.load(std::memory_order_acquire) == 0) return;
+  if (from == to) return;
+  // A nonblocking connect has already left g_waiting, even before it has a peer.
+  if (g_nwaiting_atomic.load(std::memory_order_acquire) == 0 && !ever_tracked_fd(from) && !ever_tracked_fd(to))
+    return;
   KevHold h;
   forget_socket(to);
+  bool started = connect_started(from);
+  if (started) mark_tracked_fd(to);
+  set_sock_connecting(to, started);
   uint64_t serial = waiting_socket(from);
   if (serial && g_nwaiting < kMaxKnotes) {
     mark_tracked_fd(to);
@@ -1517,48 +1566,50 @@ void socket_duplicated(int from, int to) {
   }
 }
 
-// Arms the read and write filters a waiting socket held back, on fd and on every waiting
-// descriptor for the same socket (dup, dup2, dup3, F_DUPFD): the state is the socket's, as
-// in XNU, so a connect or listen through any one of them wakes them all. Called with g_lock
-// held.
-static void arm_waiting(int fd) {
+// A connect or listen releases the read and write filters on every descriptor
+// for this socket. Only a connect also starts EVFILT_SOCK. Called with g_lock held.
+static bool arm_waiting(int fd, bool connecting) {
   uint64_t serial = waiting_socket(fd);
-  if (!serial) return;
+  if (!serial) return false;
   for (int j = g_nwaiting - 1; j >= 0; --j) {
     if (g_waiting[j].serial != serial) continue;
     int alias = g_waiting[j].fd;
     g_waiting[j] = g_waiting[--g_nwaiting];
     sync_waiting_count();
+    if (connecting) set_sock_connecting(alias, true);
     for (int i = 0; i < g_knote_end; ++i) {
       auto& k = g_knotes[i];
       if (!k.used || k.dying || k.kev.ident != uint64_t(alias)) continue;
       if (k.edge_fd >= 0) {
         if (int err = register_edge(i, k.edge_fd))
           ILOG(kMissing, "kevent: arming edge fd %d failed: errno %d", k.edge_fd, err);
-      } else if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE) {
+      } else if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE ||
+                 (connecting && k.kev.filter == EVFILT_SOCK)) {
         epoll_arm(i);
       }
     }
   }
+  return true;
 }
 
 void socket_ready(int fd) {
   if (g_nwaiting_atomic.load(std::memory_order_acquire) == 0) return;
   KevHold h;
-  arm_waiting(fd);
+  arm_waiting(fd, false);
 }
 
 void socket_gone(int fd) {
-  if (g_nwaiting_atomic.load(std::memory_order_acquire) == 0) return;
+  if (g_nwaiting_atomic.load(std::memory_order_acquire) == 0 && !ever_tracked_fd(fd)) return;
   KevHold h;
   forget_socket(fd);
+  set_sock_connecting(fd, false);
 }
 
 void socket_connecting(int fd) {
   mark_tracked_fd(fd);
   KevHold h;
+  if (arm_waiting(fd, true)) return;
   set_sock_connecting(fd, true);
-  arm_waiting(fd);
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
     if (k.used && !k.dying && k.kev.ident == uint64_t(fd) && k.kev.filter == EVFILT_SOCK) epoll_arm(i);
@@ -1584,9 +1635,7 @@ void fd_replaced(int fd) {
 
 int fd_closed(int fd) {
   if (fd < 0) return 0;
-  if (fd < kEdgeFdMin && fd < 1024 &&
-      !(g_ever_tracked_fd[fd >> 6].load(std::memory_order_acquire) & (1ull << (fd & 63))))
-    return 0;
+  if (fd < kEdgeFdMin && fd < kSockBits && !ever_tracked_fd(fd)) return 0;
   KevHold h;
   // A guest close or dup2 can target the private duplicate. Move the watch
   // while fd is still occupied, then leave fd itself to the caller.

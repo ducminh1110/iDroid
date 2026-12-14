@@ -110,4 +110,4 @@ official app. Sign your own builds with your own key and package name
 Long-press iDroid's icon → **Settings** → **Share logs**, after the problem and before opening the
 app again (each boot overwrites the log), and attach the ZIP file to a
 [bug report](https://github.com/tiann/iDroid/issues/new/choose). A report without logs is closed
-after a week.
+at once; reply to it with them and it is reopened.

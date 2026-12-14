@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -22,6 +23,8 @@
 #include "gpu_link.h"
 #include "iosurface.h"
 #include "log.h"
+#include "memobj.h"
+#include "path.h"
 #include "shm.h"
 #include "vm.h"
 
@@ -94,6 +97,8 @@ bool g_present = false;
 constexpr int kMaxKept = 16;
 char g_kept[kMaxKept][64];
 int g_nkept = 0;
+const char* g_allowed[kMaxKept];
+int g_nallowed = 0;
 Record g_record;
 std::vector<uint8_t> g_info;  // the device info, then the video caps
 
@@ -207,6 +212,43 @@ std::vector<int> g_idle, g_busy;  // its connections
 uint32_t g_generation = 0;        // bumped at the client's end: a connection of before is stale
 std::map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the window
 int g_opens = 0;  // the 'RGFX' connections this process holds
+
+// --log frames: this process's calls to the host. The completion thread's sleep is
+// left out. Keep the lock off the log write, and out of a fork's child.
+struct CallStats {
+  uint64_t since_us = 0, calls = 0, calls_us = 0, submits = 0, submits_us = 0, longest_us = 0, failed = 0;
+  uint32_t longest_selector = 0;
+};
+std::mutex g_calls_lock;
+CallStats g_calls;
+
+void note_call(uint32_t selector, int32_t result, uint64_t now_us, uint64_t us) {
+  CallStats report;
+  {
+    std::lock_guard<std::mutex> hold(g_calls_lock);
+    auto& s = g_calls;
+    if (!s.since_us) s.since_us = now_us;
+    ++s.calls;
+    s.calls_us += us;
+    if (result != 0) ++s.failed;
+    if (selector == 0x105) ++s.submits, s.submits_us += us;  // object creates and destroys
+    if (s.calls == 1 || us > s.longest_us) {
+      s.longest_us = us;
+      s.longest_selector = selector;
+    }
+    // Threads sample the clock before taking this lock, so an older call can arrive late.
+    // 乱序样本也要计数，先比较时间再做无符号减法。
+    if (now_us < s.since_us || now_us - s.since_us < 1000000) return;
+    report = s;
+    s = {};
+    s.since_us = now_us;
+  }
+  logf("gpu calls: %llu in %llu ms took %.1f ms (longest %.1f); of them %llu creates and destroys, %.1f ms; "
+       "host pid %d, longest selector %#x, %llu failed",
+       (unsigned long long)report.calls, (unsigned long long)((now_us - report.since_us) / 1000),
+       report.calls_us / 1e3, report.longest_us / 1e3, (unsigned long long)report.submits,
+       report.submits_us / 1e3, getpid(), report.longest_selector, (unsigned long long)report.failed);
+}
 
 int dial() {
   int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
@@ -397,9 +439,11 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
     std::lock_guard<std::mutex> hold(g_lock);
     auto it = g_blocks.find(in[0]);
     if (it != g_blocks.end()) {
-      if (g_window)
+      if (g_window) {
         mmap(reinterpret_cast<void*>(g_window + it->first), it->second, PROT_NONE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+        memobj::bump_maps_gen();
+      }
       g_blocks.erase(it);
     }
   }
@@ -448,6 +492,7 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
       return kIOReturnNoMemory;
     }
     g_blocks[rp.map_offset] = rp.map_size;
+    memobj::bump_maps_gen();
   }
   return 0;
 }
@@ -501,14 +546,59 @@ bool present() { return g_present; }
 
 uint32_t surface_row_alignment() { return g_surface_rows; }
 
+void write_corevideo_alignment() {
+  const char* root = path::root();
+  if (!root || !*root) return;
+  char dir[path::kMax], file[path::kMax + 64], fresh[path::kMax + 80];
+  snprintf(dir, sizeof dir, "%s/private/var/preferences", root);
+  snprintf(file, sizeof file, "%s/com.apple.corevideo.plist", dir);
+  snprintf(fresh, sizeof fresh, "%s.new", file);
+  char plist[512];
+  const int n = snprintf(plist, sizeof plist,
+                         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+                         "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                         "<plist version=\"1.0\">\n<dict>\n"
+                         "\t<key>corevideo_minimum_alignment</key>\n\t<integer>%u</integer>\n"
+                         "</dict>\n</plist>\n",
+                         g_surface_rows);
+  // The same file already there: nothing to write.
+  if (int fd = ::open(file, O_RDONLY | O_CLOEXEC); fd >= 0) {
+    char have[sizeof plist];
+    const ssize_t got = read(fd, have, sizeof have);
+    ::close(fd);
+    if (got == n && memcmp(have, plist, n) == 0) return;
+  }
+  mkdir(dir, 0755);
+  int fd = ::open(fresh, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  bool ok = fd >= 0 && write(fd, plist, n) == n;
+  if (fd >= 0) ok = ::close(fd) == 0 && ok;
+  if (ok) ok = rename(fresh, file) == 0;
+  if (!ok) {
+    logf("ikernel: cannot write %s (errno %d)", file, errno);
+    unlink(fresh);
+    return;
+  }
+  logf("ikernel: CoreVideo aligns its buffers' rows to %u bytes (corevideo_minimum_alignment)",
+       g_surface_rows);
+}
+
 void keep_from(const char* program) {
   if (g_nkept < kMaxKept) snprintf(g_kept[g_nkept++], sizeof g_kept[0], "%s", program);
 }
 
+void allow_only(const char* program) {
+  if (g_nallowed < kMaxKept) g_allowed[g_nallowed++] = program;
+}
+
+bool restricted() { return g_nallowed != 0; }
+
 bool kept_from(const char* program) {
   for (int i = 0; i < g_nkept; ++i)
     if (strcmp(g_kept[i], program) == 0) return true;
-  return false;
+  for (int i = 0; i < g_nallowed; ++i)
+    if (strcmp(g_allowed[i], program) == 0) return false;
+  return restricted();
 }
 
 bool kept_from_here() {
@@ -548,6 +638,10 @@ void close(uint32_t type) {
 }
 
 void reset() {
+  {
+    std::lock_guard<std::mutex> hold(g_calls_lock);
+    g_calls = {};
+  }
   std::lock_guard<std::mutex> hold(g_lock);
   g_opens = 0;
   g_window = 0;  // vm::reset dropped it
@@ -564,6 +658,8 @@ void reset_after_fork() {
   new (&g_lock) std::mutex();
   new (&g_plain_lock) std::mutex();
   new (&g_ram_lock) std::mutex();
+  new (&g_calls_lock) std::mutex();
+  g_calls = {};
   if (g_host.empty()) {
     g_slot = -1;  // the parent's, by its pid in the table
   } else {
@@ -609,31 +705,15 @@ int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in
       std::lock_guard<std::mutex> hold(g_lock);
       if (g_opens == 0) return kIOReturnNotOpen;
     }
-    if (!log_on(Log::kFrames)) return host_method(selector, in, struct_in, struct_out_max, out, struct_out);
-    // --log frames: once a second while this process calls, how many calls of the bundle's
-    // went to the host and how long they took from here (the wait for completions apart: it
-    // is a thread's sleep), with the object creates and destroys (selector 0x105) named.
+    if (!log_on(Log::kFrames) || selector == kRgfxSelWaitCompletions)
+      return host_method(selector, in, struct_in, struct_out_max, out, struct_out);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     const int32_t r = host_method(selector, in, struct_in, struct_out_max, out, struct_out);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     const uint64_t us = static_cast<uint64_t>((t1.tv_sec - t0.tv_sec) * 1000000ll + (t1.tv_nsec - t0.tv_nsec) / 1000);
-    static std::mutex note_lock;
-    static uint64_t since_us = 0, calls = 0, calls_us = 0, submits = 0, submits_us = 0, longest_us = 0;
-    std::lock_guard<std::mutex> hold(note_lock);
     const uint64_t now_us = static_cast<uint64_t>(t1.tv_sec) * 1000000ull + static_cast<uint64_t>(t1.tv_nsec) / 1000;
-    if (selector != 0x107) {
-      if (!since_us) since_us = now_us;
-      ++calls, calls_us += us;
-      if (selector == 0x105) ++submits, submits_us += us;
-      if (us > longest_us) longest_us = us;
-      if (now_us - since_us >= 1000000) {
-        logf("gpu calls: %llu in %llu ms took %.1f ms (longest %.1f); of them %llu creates and destroys, %.1f ms",
-             (unsigned long long)calls, (unsigned long long)((now_us - since_us) / 1000), calls_us / 1e3,
-             longest_us / 1e3, (unsigned long long)submits, submits_us / 1e3);
-        since_us = now_us, calls = calls_us = submits = submits_us = longest_us = 0;
-      }
-    }
+    note_call(selector, r, now_us, us);
     return r;
   }
 

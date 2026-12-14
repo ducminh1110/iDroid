@@ -17,6 +17,8 @@
     <string name="nav_title">客体快捷操作</string>
     <string name="nav_detail">辅助触控、Wi-Fi、定位及客体控制</string>
     <string name="nav_button">快捷操作悬浮球</string>
-    <string name="nav_button_detail">轻点打开客体快捷操作，拖动调整位置。</string>
+    <string name="nav_button_detail">轻点打开快捷操作，长按回到 iOS 主屏幕，拖动调整位置。</string>
     <string name="nav_confirm_restart">重新启动当前 iOS 客体？</string>
+    <string name="nav_back">返回</string>
+    <string name="nav_switcher">多任务</string>
 </resources>

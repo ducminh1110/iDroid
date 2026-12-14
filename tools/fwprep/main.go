@@ -5,7 +5,7 @@
 // step is done, on the device and on a computer alike:
 //
 //	fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]   all of it (what the app runs)
-//	fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] DIR      the shared cache (cache.go)
+//	fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] DIR      the shared cache (cache.go)
 //	fwprep registry DEVICETREE OUT.bin                       the IOKit registry (registry.go)
 //	fwprep registry -root DIR [DEVICETREE]                   the root's, again if an older fwprep
 //	                                                         made it (what the app runs at boot)
@@ -54,6 +54,8 @@ func main() {
 		err = jobCmd(os.Args[2:])
 	case "locale":
 		err = localeCmd(os.Args[2:])
+	case "wifi":
+		err = wifiCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -69,12 +71,13 @@ func usage() {
        fwprep ls IMAGE [PATH]
        fwprep extract IMAGE DEST [PATH]
        fwprep decrypt IMAGE.aea OUT
-       fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] DIR
+       fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] DIR
        fwprep camera ROOT PROVIDER CAPABILITIES.json
        fwprep registry DEVICETREE OUT.bin
        fwprep registry -root DIR [DEVICETREE]
        fwprep data -root DIR -ikernel PATH [-lockscreen]
        fwprep job -root DIR
-       fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no]`)
+       fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no]
+       fwprep wifi -root DIR [-remove]`)
 	os.Exit(2)
 }

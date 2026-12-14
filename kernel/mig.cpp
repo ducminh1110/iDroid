@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -173,7 +174,13 @@ class Reply {
   bool complex_ = false;
 };
 
-int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
+int ncpu() {
+  static const int cached = [] {
+    long n = sysconf(_SC_NPROCESSORS_CONF);
+    return n > 0 ? static_cast<int>(n) : 1;
+  }();
+  return cached;
+}
 
 // mach/processor_info.h and mach/machine.h: four cumulative natural_t
 // counters per processor, in user, system, idle, nice order.
@@ -220,9 +227,124 @@ void processor_load(uint32_t* ticks, int count) {
   }
 }
 uint64_t memsize() {
-  struct sysinfo si;
-  sysinfo(&si);
-  return static_cast<uint64_t>(si.totalram) * si.mem_unit;
+  static const uint64_t cached = [] {
+    struct sysinfo si{};
+    sysinfo(&si);
+    return static_cast<uint64_t>(si.totalram) * si.mem_unit;
+  }();
+  return cached;
+}
+
+uint64_t host_page_size() {
+  static const uint64_t cached = [] {
+    long p = sysconf(_SC_PAGESIZE);
+    return p > 0 ? static_cast<uint64_t>(p) : 4096ull;
+  }();
+  return cached;
+}
+
+// Stack-only /proc/<pid>/status reader for RSS and peak RSS (VmHWM), paired with
+// vm::mapped_bytes() for guest virtual_size (excluding vm::reserve_all()'s PROT_NONE
+// reservation). Self queries cache RSS/peak for 50 ms keyed by host PID (reset on fork).
+void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_t* rss_peak_out) {
+  static std::atomic<pid_t> s_cached_pid{0};
+  static std::atomic<uint64_t> s_last_ms{0};
+  static std::atomic<uint64_t> s_rss{0};
+  static std::atomic<uint64_t> s_rss_peak{0};
+  const pid_t self_pid = hpid <= 0 ? getpid() : 0;
+  uint64_t now_ms = 0;
+  if (hpid <= 0) {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    now_ms = static_cast<uint64_t>(ts.tv_sec) * 1000ull + static_cast<uint64_t>(ts.tv_nsec) / 1000000ull;
+    if (s_cached_pid.load(std::memory_order_relaxed) == self_pid) {
+      uint64_t prev = s_last_ms.load(std::memory_order_relaxed);
+      if (prev && now_ms - prev < 50) {
+        uint64_t rss = s_rss.load(std::memory_order_relaxed);
+        uint64_t peak = s_rss_peak.load(std::memory_order_relaxed);
+        uint64_t vsize = vm::mapped_bytes();
+        if (vsize < rss) vsize = rss;
+        *vsize_out = vsize;
+        *rss_out = rss;
+        *rss_peak_out = peak;
+        return;
+      }
+    }
+  }
+  uint64_t host_vsize = 0, rss = 0, hwm = 0;
+  char path[48];
+  if (hpid > 0) snprintf(path, sizeof path, "/proc/%d/status", hpid);
+  else memcpy(path, "/proc/self/status", 18);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    char buf[2048];
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n > 0) {
+      buf[n] = '\0';
+      auto parse_kb = [&](const char* key) -> uint64_t {
+        const char* p = strstr(buf, key);
+        if (!p) return 0;
+        p += strlen(key);
+        while (*p == ' ' || *p == '\t') ++p;
+        uint64_t kb = 0;
+        while (*p >= '0' && *p <= '9') kb = kb * 10 + static_cast<uint64_t>(*p++ - '0');
+        return kb * 1024ull;
+      };
+      host_vsize = parse_kb("\nVmSize:");
+      hwm = parse_kb("\nVmHWM:");
+      rss = parse_kb("\nVmRSS:");
+    }
+  }
+  if (!rss) {
+    if (hpid > 0) snprintf(path, sizeof path, "/proc/%d/statm", hpid);
+    else memcpy(path, "/proc/self/statm", 17);
+    int sfd = open(path, O_RDONLY | O_CLOEXEC);
+    if (sfd >= 0) {
+      char buf[128];
+      ssize_t n = read(sfd, buf, sizeof buf - 1);
+      close(sfd);
+      if (n > 0) {
+        buf[n] = '\0';
+        char* p = buf;
+        auto parse_u64 = [&]() -> uint64_t {
+          while (*p == ' ' || *p == '\t') ++p;
+          uint64_t v = 0;
+          while (*p >= '0' && *p <= '9') v = v * 10 + static_cast<uint64_t>(*p++ - '0');
+          return v;
+        };
+        uint64_t s_vm = parse_u64();
+        uint64_t s_rs = parse_u64();
+        uint64_t pg = host_page_size();
+        if (!host_vsize && s_vm) host_vsize = s_vm * pg;
+        if (s_rs) rss = s_rs * pg;
+      }
+    }
+  }
+  uint64_t peak = hwm > rss ? hwm : rss;
+  uint64_t vsize = 0;
+  if (hpid <= 0) {
+    if (s_cached_pid.exchange(self_pid, std::memory_order_relaxed) != self_pid) {
+      s_rss_peak.store(peak, std::memory_order_relaxed);
+    } else {
+      uint64_t prev_peak = s_rss_peak.load(std::memory_order_relaxed);
+      while (peak > prev_peak &&
+             !s_rss_peak.compare_exchange_weak(prev_peak, peak, std::memory_order_relaxed)) {}
+      if (prev_peak > peak) peak = prev_peak;
+    }
+    s_rss.store(rss, std::memory_order_relaxed);
+    s_last_ms.store(now_ms, std::memory_order_relaxed);
+    vsize = vm::mapped_bytes();
+    if (vsize < rss) vsize = rss;
+  } else {
+    // Exclude the PROT_NONE guest reservation from remote host VmSize.
+    const uint64_t reserved = vm::guest_hi() - vm::kGuestLo;
+    vsize = host_vsize > reserved ? host_vsize - reserved : rss;
+    if (vsize < rss) vsize = rss;
+  }
+  *vsize_out = vsize;
+  *rss_out = rss;
+  *rss_peak_out = peak;
 }
 
 // HOST_VM_INFO64 reports counts in guest pages (16 KiB), even on 4 KiB hosts.
@@ -292,9 +414,69 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
   }
 }
 
+uint64_t limit_bytes_remaining_for_rss(uint64_t rss) {
+  uint64_t total = memsize();
+  uint64_t limit = total / 2;
+  if (limit < (1536ull << 20)) limit = 1536ull << 20;
+  uint64_t remaining = limit > rss ? limit - rss : 0;
+  if (proc::memorystatus_level() < 25) {
+    uint64_t host_avail = 0;
+    if (proc::host_mem_available_bytes(&host_avail) && host_avail < remaining) remaining = host_avail;
+  }
+  return remaining;
+}
+
 uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
   memset(out, 0, cap * 4);
   switch (flavor) {
+    case 2:  // TASK_EVENTS_INFO (osfmk/mach/task_info.h: 8 integer_t = 32 bytes)
+      return cap < 8 ? cap : 8;
+    case 3: {  // TASK_THREAD_TIMES_INFO (osfmk/mach/task_info.h: 4 integer_t = 16 bytes)
+      int32_t pid = ipc::pid_of_task(task);
+      rusage ru{};
+      if (pid <= 0 || pid == proc::self_pid()) getrusage(RUSAGE_SELF, &ru);
+      int32_t v[4] = {static_cast<int32_t>(ru.ru_utime.tv_sec), static_cast<int32_t>(ru.ru_utime.tv_usec),
+                      static_cast<int32_t>(ru.ru_stime.tv_sec), static_cast<int32_t>(ru.ru_stime.tv_usec)};
+      uint32_t n = cap < 4 ? cap : 4;
+      memcpy(out, v, n * 4);
+      return n;
+    }
+    case 4:    // TASK_BASIC_INFO_32 (8 integer_t = 32 bytes)
+    case 5:    // TASK_BASIC_INFO_64 (legacy 64-bit, 10 integer_t = 40 bytes, pack(4))
+    case 18: { // TASK_BASIC_INFO_64_2 (arm64 TASK_BASIC_INFO / TASK_BASIC_INFO_64, 10 integer_t = 40 bytes, pack(4))
+      int32_t pid = ipc::pid_of_task(task);
+      int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
+      uint64_t vsize = 0, rss = 0, rss_peak = 0;
+      read_task_mem(hpid, &vsize, &rss, &rss_peak);
+      rusage ru{};
+      if (hpid <= 0) getrusage(RUSAGE_SELF, &ru);
+      uint8_t raw[40] = {};
+      uint32_t zero = 0, policy = 1;
+      int32_t ut[2] = {static_cast<int32_t>(ru.ru_utime.tv_sec), static_cast<int32_t>(ru.ru_utime.tv_usec)};
+      int32_t st[2] = {static_cast<int32_t>(ru.ru_stime.tv_sec), static_cast<int32_t>(ru.ru_stime.tv_usec)};
+      if (flavor == 4) {
+        uint32_t v32 = vsize > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(vsize);
+        uint32_t r32 = rss > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(rss);
+        memcpy(raw + 0, &zero, 4);
+        memcpy(raw + 4, &v32, 4);
+        memcpy(raw + 8, &r32, 4);
+        memcpy(raw + 12, ut, 8);
+        memcpy(raw + 20, st, 8);
+        memcpy(raw + 28, &policy, 4);
+        uint32_t n = cap < 8 ? cap : 8;
+        memcpy(out, raw, n * 4);
+        return n;
+      }
+      memcpy(raw + 0, &zero, 4);
+      memcpy(raw + 4, &vsize, 8);
+      memcpy(raw + 12, &rss, 8);
+      memcpy(raw + 20, ut, 8);
+      memcpy(raw + 28, st, 8);
+      memcpy(raw + 36, &policy, 4);
+      uint32_t n = cap < 10 ? cap : 10;
+      memcpy(out, raw, n * 4);
+      return n;
+    }
     case 15: {  // TASK_AUDIT_TOKEN: auid euid egid ruid rgid pid asid pidversion
       if (cap < 8) return 0;
       int32_t pid = ipc::pid_of_task(task);
@@ -310,11 +492,51 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       return cap < 5 ? cap : 5;
     case 25:  // TASK_WAIT_STATE_INFO (osfmk/mach/task_info.h: 2 u64 + 4 u32 = 8 words)
       return cap < 8 ? 0 : 8;
-    case 20: {  // MACH_TASK_BASIC_INFO
-      uint64_t v[5] = {memsize(), 64ull << 20, 64ull << 20, 0, 0};
-      memcpy(out, v, 40);
-      out[10] = 1;  // policy
-      return cap < 12 ? cap : 12;
+    case 20: {  // MACH_TASK_BASIC_INFO (12 integer_t = 48 bytes)
+      int32_t pid = ipc::pid_of_task(task);
+      int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
+      uint64_t vsize = 0, rss = 0, rss_peak = 0;
+      read_task_mem(hpid, &vsize, &rss, &rss_peak);
+      rusage ru{};
+      if (hpid <= 0) getrusage(RUSAGE_SELF, &ru);
+      uint8_t raw[48] = {};
+      memcpy(raw + 0, &vsize, 8);
+      memcpy(raw + 8, &rss, 8);
+      memcpy(raw + 16, &rss_peak, 8);  // resident_size_max
+      int32_t ut[2] = {static_cast<int32_t>(ru.ru_utime.tv_sec), static_cast<int32_t>(ru.ru_utime.tv_usec)};
+      int32_t st[2] = {static_cast<int32_t>(ru.ru_stime.tv_sec), static_cast<int32_t>(ru.ru_stime.tv_usec)};
+      memcpy(raw + 24, ut, 8);
+      memcpy(raw + 32, st, 8);
+      int32_t policy = 1;
+      memcpy(raw + 40, &policy, 4);
+      uint32_t n = cap < 12 ? cap : 12;
+      memcpy(out, raw, n * 4);
+      return n;
+    }
+    case 22: {  // TASK_VM_INFO (osfmk/mach/task_info.h, 93 words / 372 bytes, pack(4))
+      int32_t pid = ipc::pid_of_task(task);
+      int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
+      uint64_t vsize = 0, rss = 0, rss_peak = 0;
+      read_task_mem(hpid, &vsize, &rss, &rss_peak);
+      uint64_t remaining = limit_bytes_remaining_for_rss(rss);
+      uint8_t raw[372] = {};
+      auto put64 = [&](size_t off, uint64_t val) { memcpy(raw + off, &val, 8); };
+      auto put32 = [&](size_t off, uint32_t val) { memcpy(raw + off, &val, 4); };
+      put64(0, vsize);            // virtual_size
+      put32(8, 256);              // region_count
+      put32(12, vm::kPage);       // page_size
+      put64(16, rss);             // resident_size
+      put64(24, rss_peak);        // resident_size_peak
+      put64(48, rss);             // internal
+      put64(56, rss_peak);        // internal_peak
+      put64(144, rss);            // phys_footprint
+      put64(152, vm::kGuestLo);   // min_address
+      put64(160, vm::guest_hi()); // max_address
+      put64(168, rss_peak);       // ledger_phys_footprint_peak
+      put64(336, remaining);      // limit_bytes_remaining
+      uint32_t n = cap < 93 ? cap : 93;
+      memcpy(out, raw, n * 4);
+      return n;
     }
     default:
       ILOG(kMissing, "task_info flavor %d: zeroes", flavor);
@@ -324,6 +546,12 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
 
 
 }  // namespace
+
+uint64_t self_limit_bytes_remaining() {
+  uint64_t vsize = 0, rss = 0, rss_peak = 0;
+  read_task_mem(0, &vsize, &rss, &rss_peak);
+  return limit_bytes_remaining_for_rss(rss);
+}
 
 bool parse(Request& rq) {
   if (rq.size < 24) return false;
@@ -1033,9 +1261,24 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_thread_get_state_to_user: {
       // (flavor, old_stateCnt) -> old_stateCnt, old_state[old_stateCnt]
       uint32_t flavor = arg<uint32_t>(rq, 0), count = arg<uint32_t>(rq, 4);
-      uint32_t reply[1 + 70] = {};
-      if (count > 70) count = 70;
+      uint32_t reply[1 + 132] = {};  // flavor 17 (ARM_NEON_STATE64) answers 132 words
+      if (count > 132) count = 132;
       int kr = thread_get_state_port(rq.remote, flavor, reply + 1, &count);
+      reply[0] = count;
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));
+      return 0;
+    }
+    case gen::MIG_thread_info: {
+      // (flavor, thread_info_outCnt) -> thread_info_outCnt, thread_info_out[...]
+      if (kind != Kobj::kThread || rq.data_size < 8) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      int32_t flavor = arg<int32_t>(rq, 0);
+      uint32_t count = arg<uint32_t>(rq, 4);
+      if (count > 32) count = 32;  // THREAD_INFO_MAX
+      uint32_t reply[1 + 32] = {};
+      int kr = thread_info_port(rq.remote, flavor, reply + 1, &count);
       reply[0] = count;
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));
       return 0;

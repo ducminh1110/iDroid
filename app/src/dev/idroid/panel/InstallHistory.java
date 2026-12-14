@@ -132,7 +132,7 @@ final class InstallHistory {
                     + ":" + j.id.substring(11,13) + ":" + j.id.substring(13,15);
             if (j.bytes > 0) time += "   ·   " + activity.getString(R.string.ipa_unpacked, Setup.bytes(j.bytes));
             label(item, time, 12, ui.textSecondary);
-            if (!j.detail.isEmpty()) label(item, detail(j.detail), 13, ui.warn);
+            if (!j.detail.isEmpty() && !"installed".equals(j.stage)) label(item, detail(j.detail), 13, ui.warn);
         }
         progress.setVisibility(active ? View.VISIBLE : View.INVISIBLE);
     }

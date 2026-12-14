@@ -35,11 +35,13 @@ final class HomeReady {
 
     private final File dir;
     private final PanelView panel;
+    private final GuestShare share;
     private FileObserver observer;
 
-    HomeReady(Context c, PanelView panel) {
+    HomeReady(Context c, PanelView panel, GuestShare share) {
         this.dir = dir(c);
         this.panel = panel;
+        this.share = share;
     }
 
     /** Tells the panel now, and when the file comes. */
@@ -58,11 +60,16 @@ final class HomeReady {
     }
 
     synchronized void stop() {
+        share.stop();
         if (observer != null) observer.stopWatching();
         observer = null;
     }
 
-    private void check() {
-        panel.onReady(new File(dir, NAME).exists());
+    private synchronized void check() {
+        if (observer == null) return;
+        File f = new File(dir, NAME);
+        boolean ready = f.exists();
+        panel.onReady(ready, ready ? f.lastModified() : 0L);
+        if (ready) share.start();
     }
 }

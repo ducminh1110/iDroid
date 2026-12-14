@@ -20,6 +20,7 @@
 #include "loader.h"
 #include "log.h"
 #include "path.h"
+#include "mig.h"
 #include "proc.h"
 #include "shm.h"
 #include "signals.h"
@@ -325,6 +326,9 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_memorystatus_get_level:
       if (a[0]) { int32_t lvl = proc::memorystatus_level(); memcpy(gp<uint8_t>(a[0]), &lvl, 4); }
       *out = Sys::ok();
+      return true;
+    case B_memorystatus_available_memory:
+      *out = Sys::ok(mig::self_limit_bytes_remaining());
       return true;
     case B_proc_rlimit_control:
     case B_process_policy:

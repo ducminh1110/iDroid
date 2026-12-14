@@ -1,11 +1,29 @@
 # Builds the Android app with every part (ikernel, fwprep, the GPU path, the speaker's driver,
-# the IPA installer and DNS bridge) on a Mac, as scripts/build-*.sh do by hand, and keeps it as the run's
+# the IPA installer and DNS bridge), as scripts/build-*.sh do by hand, and keeps it as the run's
 # artifact. A tag v* also puts it on that tag's release: a release made here is the latest at
 # once (not a pre-release), which the app's check for new versions offers (UpdateCheck.java).
 #
+# A build of main (a push, or a run by hand) is the beta: the pre-release "beta", its tag
+# moved to the commit, its APK always iDroid-beta.apk, its name "iDroid beta VERSION", from
+# which the app reads the version (UpdateCheck.java) where the user turned on beta builds in
+# the settings.
+#
+# Two runners build it. `ios`, on a Mac, builds what only Xcode's SDKs build: the programs that
+# run inside iOS and macOS (the camera provider, the speaker's driver, the IPA installer and the
+# DNS bridge) and the Metal bundles. `build`, on Linux, builds everything else as a Linux host
+# does (the GPU library with the metallibs committed in reims-vgpu's working copy, gpu/README.md),
+# takes what `ios` made, and packs the APK.
+#
+# The Macs are few and every run waited for one, so what `ios` makes is kept (a cache) under a
+# key of all it is made from: guest/, the scripts that build it, the sources the bundles are made
+# of (the pins, reims-vgpu's patches and gpu/bundle), and this file, which names the Xcode.
+# `ios-kept` looks for it on a Linux runner, and where it is there (most changes touch none of
+# that) `ios` is skipped and `build` takes the kept parts. A new image of the Mac runner (its
+# macOS, its Xcode's build) is only met when one of those files next changes.
+#
 # Signing: the repository secret ANDROID_KEYSTORE (build/debug.keystore, base64) signs with the
 # project's key, so a build installs over the last one. Without it (pull requests from forks)
-# a key made for the run signs it; a tag will not be released that way.
+# a key made for the run signs it; neither a tag nor the beta is released that way.
 name: APK
 
 on:
@@ -19,7 +37,8 @@ on:
 
 # A pull request's newer push ends its older run. A run on main or a tag goes to its end: it is
 # the one whose kept builds (the caches below) every pull request reads, and ended early it keeps
-# none, so each pull request would build Turnip and the Metal bundle for itself.
+# none, so each pull request would build the GPU library, Turnip and, on a Mac, the guest's parts
+# for itself. Pushes to main while one builds wait, the newest only: it is the next beta.
 concurrency:
   group: apk-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -27,17 +46,104 @@ concurrency:
 permissions:
   contents: read
 
+# The metallibs committed in reims-vgpu's working copy, not ones a Mac's Xcode compiles: the path
+# a Linux host always takes, and the Mac's build script then watches nothing of Xcode's, whose
+# paths and times differ from runner to runner (gpu/README.md).
+env:
+  RVG_COMMITTED_METALLIBS: 1
+
 jobs:
-  build:
+  ios-kept:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      hit: ${{ steps.kept.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v7
+      # git's own list of those files (path, mode, content), so that a renamed source is another
+      # key as a changed one is. Not scripts/gpu-sources.sh: a change to it changes no source.
+      - id: key
+        run: |
+          INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh \
+            scripts/build-audio.sh scripts/build-installer.sh scripts/build-dns.sh \
+            scripts/build-location.sh \
+            scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle \
+            .github/workflows/apk.yml)
+          [ -n "$INPUTS" ]
+          echo "key=ios-$(echo "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: kept
+        with:
+          path: build/ios
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+
+  ios:
+    needs: ios-kept
+    if: needs.ios-kept.outputs.hit != 'true'
     runs-on: xcode-27
-    timeout-minutes: 120
+    timeout-minutes: 30
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-      # The library takes the metallibs committed in reims-vgpu's working copy, as a Linux host
-      # does, not ones this runner's Xcode compiles: its build script then watches nothing of
-      # Xcode's, whose paths and times differ from runner to runner, and a kept target directory
-      # stays fresh (gpu/README.md).
-      RVG_COMMITTED_METALLIBS: 1
+    steps:
+      - uses: actions/checkout@v7
+      - name: Xcode
+        run: xcrun --sdk iphoneos --show-sdk-version
+
+      # The Metal bundles are built from reims-vgpu's guest sources and gpu/bundle alone: kept by
+      # themselves as well, so that a change to guest/ does not build them again.
+      - uses: actions/cache@v6
+        id: bundle
+        with:
+          path: |
+            build/gpu/bundle/reims-graphics.bundle
+            build/gpu/bundle-watch/reims-graphics.bundle
+            build/gpu/bundle-mac/reims-graphics.bundle
+          key: bundle-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh', '.github/workflows/apk.yml') }}
+
+      - name: Camera provider, speaker driver, IPA installer, DNS bridge and location daemon
+        run: |
+          scripts/build-camera.sh
+          scripts/build-audio.sh
+          scripts/build-installer.sh
+          scripts/build-dns.sh
+          scripts/build-location.sh
+      - name: Metal bundles
+        if: steps.bundle.outputs.cache-hit != 'true'
+        run: |
+          scripts/gpu-sources.sh reims-vgpu
+          JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle
+
+      # One archive, which keeps the files' modes as they are: an artifact's files lose them.
+      - name: Pack
+        run: |
+          mkdir -p build/ios
+          tar -cf build/ios/ios.tar -C build camera guest-audio guest-audio-mac guest-installer guest-dns \
+            guest-location \
+            gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
+            gpu/bundle-mac/reims-graphics.bundle
+          ls -l build/ios
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios
+          path: build/ios/
+          retention-days: 1
+          if-no-files-found: error
+
+  build:
+    needs: [ios-kept, ios]
+    # ios skipped is the kept parts found; without this a skipped need skips this.
+    if: >-
+      !cancelled() && needs.ios-kept.result == 'success'
+      && (needs.ios.result == 'success' || needs.ios.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      signed: ${{ steps.key.outputs.signed }}
+      version: ${{ steps.apk.outputs.version }}
+    env:
+      NDK_VERSION: 29.0.14206865
     steps:
       - uses: actions/checkout@v7
         with:
@@ -45,10 +151,15 @@ jobs:
 
       - name: Toolchains
         run: |
-          echo "ANDROID_NDK=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
-          test -d "$ANDROID_HOME/ndk/29.0.14206865"
-          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
-          xcrun --sdk iphoneos --show-sdk-version
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          JAR="$ANDROID_HOME/platforms/android-36/android.jar"
+          [ -f "$JAR" ] || yes | "$SDKMANAGER" "platforms;android-36" >/dev/null
+          test -f "$JAR"
+          command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
 
       - uses: actions/setup-go@v7
         with:
@@ -57,19 +168,23 @@ jobs:
 
       # reims-vgpu's build (Rust) is most of the time: its dependencies, its target directory and
       # the two working copies themselves are kept between runs, per pinned sources (gpu/sources.lock)
-      # and patches. scripts/gpu-sources.sh is in no key: a change to it changes no source, and it
-      # brings a kept working copy to what it would make anew.
+      # and their patches. scripts/gpu-sources.sh is in no key: a change to it changes no source,
+      # and it brings a kept working copy to what it would make anew.
       # The working copies are kept because cargo goes by the sources' times: a new clone is
       # newer than a kept target directory, and every crate of the two is built again.
-      - uses: actions/cache@v6
+      # Only main, a tag and a run by hand keep theirs (below): a pull request reads main's and
+      # keeps none of its own, as one is some 460 MB and the pull requests' together would push
+      # main's out of the repository's 10 GB of caches.
+      - uses: actions/cache/restore@v6
+        id: gpu
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             work/src/reims-vgpu
             work/src/metal2vulkan
-          key: gpu2-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**') }}
-          restore-keys: gpu2-
+          key: gpu-linux-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**') }}
+          restore-keys: gpu-linux-
 
       # Turnip and what loads it (scripts/build-gpu.sh driver), built from the pinned Mesa and
       # libadrenotools: kept, and not built again where neither the pins, the shim nor what writes
@@ -78,20 +193,12 @@ jobs:
         id: driver
         with:
           path: build/gpu/driver
-          key: driver-${{ hashFiles('gpu/sources.lock', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/env.sh', '.github/workflows/apk.yml') }}
-
-      # The Metal bundle is built from the same sources and this tree's gpu/bundle alone, with
-      # the Xcode this file names: kept whole, and not built where nothing of that changed.
-      - uses: actions/cache@v6
-        id: bundle
-        with:
-          path: |
-            build/gpu/bundle/reims-graphics.bundle
-            build/gpu/bundle-watch/reims-graphics.bundle
-            build/gpu/bundle-mac/reims-graphics.bundle
-          key: bundle-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh', '.github/workflows/apk.yml') }}
+          key: driver-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh', '.github/workflows/apk.yml') }}
 
       - name: GPU sources
+        env:
+          # Mesa and libadrenotools only where Turnip is built: a kept one needs neither.
+          SOURCES: ${{ steps.driver.outputs.cache-hit == 'true' && 'reims-vgpu metal2vulkan' || '' }}
         run: |
           # Working copies kept from another pin or other patches (restore-keys) get the patches
           # applied anew in place, which leaves the files no patch changed their times. One that
@@ -104,7 +211,7 @@ jobs:
           IDX=work/src/reims-vgpu/.git/index
           WAS=$(git -C work/src/reims-vgpu rev-parse -q --verify HEAD 2>/dev/null || true)
           if [ -f $IDX ]; then touch -r $IDX "$RUNNER_TEMP/index-time"; fi
-          if scripts/gpu-sources.sh; then
+          if scripts/gpu-sources.sh $SOURCES; then
             if [ -f "$RUNNER_TEMP/index-time" ] && [ "$(git -C work/src/reims-vgpu rev-parse HEAD)" = "$WAS" ]; then
               touch -r "$RUNNER_TEMP/index-time" $IDX
             fi
@@ -114,7 +221,7 @@ jobs:
               git -C $d log --oneline -30 | cat || true
             done
             find work/src/reims-vgpu work/src/metal2vulkan -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
-            scripts/gpu-sources.sh
+            scripts/gpu-sources.sh $SOURCES
           fi
           cd work/src/reims-vgpu
           rustup toolchain install   # the one its rust-toolchain.toml names
@@ -122,30 +229,61 @@ jobs:
 
       - name: ikernel
         run: scripts/build.sh
-      - name: Camera provider, speaker driver, IPA installer and DNS bridge (iOS)
+
+      # What `ios` has just made, or the kept one, which is kept here: saved and read on Linux
+      # alike, and only after `ios` passed. Kept parts that went between ios-kept's look and this
+      # (GitHub drops old caches) leave no artifact to take either, and the download fails: run
+      # it again.
+      - uses: actions/cache/restore@v6
+        id: kept
+        with:
+          path: build/ios
+          key: ${{ needs.ios-kept.outputs.key }}
+      - uses: actions/download-artifact@v8
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          name: ios
+          path: build/ios
+      - uses: actions/cache/save@v6
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          path: build/ios
+          key: ${{ needs.ios-kept.outputs.key }}
+      - name: Camera provider, speaker driver, IPA installer, DNS bridge and Metal bundles (from ios)
         run: |
-          scripts/build-camera.sh
-          scripts/build-audio.sh
-          scripts/build-installer.sh
-          scripts/build-dns.sh
-      - name: GPU library, Metal bundle, host
-        env:
-          BUNDLE: ${{ steps.bundle.outputs.cache-hit != 'true' && 'bundle' || '' }}
-        run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib $BUNDLE host
+          tar -xf build/ios/ios.tar -C build
+          tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u
+
+      - name: GPU library and host
+        run: scripts/build-gpu.sh lib host
+      - uses: actions/cache/save@v6
+        if: github.event_name != 'pull_request' && steps.gpu.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu
+            work/src/metal2vulkan
+          key: ${{ steps.gpu.outputs.cache-primary-key }}
+
       - name: Turnip and libadrenotools (gpu-host --driver)
         if: steps.driver.outputs.cache-hit != 'true'
         run: |
-          brew install meson bison flex glslang
-          python3 -m pip install --user --break-system-packages mako packaging pyyaml
-          PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH" scripts/build-gpu.sh driver
+          sudo apt-get update -q
+          sudo apt-get install -y -q bison flex glslang-tools
+          # Ubuntu's Meson is older than the one Mesa's meson.build asks for.
+          python3 -m pip install --user --break-system-packages meson mako packaging pyyaml
+          PATH="$HOME/.local/bin:$PATH" scripts/build-gpu.sh driver
 
       - name: Signing key
+        id: key
         env:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
         run: |
           mkdir -p build
           if [ -n "$KEYSTORE" ]; then
             echo "$KEYSTORE" | base64 --decode > build/debug.keystore
+            echo "signed=true" >> "$GITHUB_OUTPUT"
           elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
             echo "::error::a release needs the project's key (secret ANDROID_KEYSTORE)"; exit 1
           else
@@ -153,15 +291,24 @@ jobs:
           fi
 
       - name: APK
+        id: apk
         run: |
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
           if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
+          echo "version=$(sed -n 's/^build-apk.sh: version \([^ ]*\) .*/\1/p' build/apk.log)" >> "$GITHUB_OUTPUT"
           NAME=iDroid-${GITHUB_REF_NAME//\//-}
           [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=iDroid-$(git rev-parse --short HEAD)
           mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
-          (cd out && shasum -a 256 "$NAME.apk" | tee "$NAME.apk.sha256")
+          (cd out && sha256sum "$NAME.apk" | tee "$NAME.apk.sha256")
           echo "NAME=$NAME" >> "$GITHUB_ENV"
+
+      - name: GPU driver selection
+        run: |
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-36/android.jar"
+          mkdir -p build/gpu-tests
+          javac --release 8 -Xlint:-options -cp "$CP" -d build/gpu-tests tests/android/GpuDriverTest.java
+          java -cp "build/gpu-tests:$CP" dev.idroid.panel.GpuDriverTest
 
       - uses: actions/upload-artifact@v7
         with:
@@ -169,8 +316,11 @@ jobs:
           path: out/
           if-no-files-found: error
 
+  # Both publishing jobs say build's result themselves: the implicit success() looks at every job
+  # before, and ios, skipped where its parts are kept, would skip them too.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      !cancelled() && needs.build.result == 'success' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -178,6 +328,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
+          pattern: iDroid-*   # the APK's, not ios's parts
           path: out
           merge-multiple: true
       - name: Release
@@ -191,4 +342,73 @@ jobs:
           else
             gh release create "$TAG" out/*.apk --title "iDroid ${TAG#v}" --latest --generate-notes \
               --verify-tag
+          fi
+
+  # A build of main as the beta: the APK first, then the name that says its version, so the
+  # app never offers a version whose APK is not there yet. Its notes, in English and Chinese
+  # as a release's (UpdateCheck.notes), list main's commits since the latest release.
+  beta:
+    if: >-
+      !cancelled() && needs.build.result == 'success' && github.ref == 'refs/heads/main'
+      && needs.build.outputs.signed == 'true'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: iDroid-*   # the APK's, not ios's parts
+          path: out
+          merge-multiple: true
+      - name: Beta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAG=beta
+          [ -n "$VERSION" ]
+          mkdir beta
+          mv out/*.apk beta/iDroid-beta.apk
+          (cd beta && sha256sum iDroid-beta.apk | tee iDroid-beta.apk.sha256)
+          SHORT=${GITHUB_SHA:0:7}
+          LATEST=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
+          LOG=""
+          if [ -n "$LATEST" ]; then
+            gh api "repos/$GH_REPO/compare/$LATEST...$GITHUB_SHA" \
+              --jq '{total: .total_commits, log: [.commits[] | .commit.message | split("\n")[0]]}' > compare.json
+            TOTAL=$(jq .total compare.json)
+            LOG=$(jq -r '.log | reverse | .[:50][] | "- " + .' compare.json)
+            [ "$TOTAL" -le 50 ] || LOG="$LOG"$'\n'"- … ($((TOTAL - 50)) more)"
+            CMP="https://github.com/$GH_REPO/compare/$LATEST...$GITHUB_SHA"
+          fi
+          {
+            echo "Built from main at $SHORT, as every change to main is. Published without being tested."
+            echo
+            echo "It installs over a release. Going back to the release of the same number does not (Android does not install an older version over a newer one): turning beta builds off in the settings keeps this one until the next release."
+            if [ -n "$LOG" ]; then
+              echo; echo "Changes since ${LATEST#v} ([all]($CMP)):"; echo; echo "$LOG"
+            fi
+            echo; echo "---"; echo
+            echo "由 main 的 $SHORT 构建：main 每次更新都会构建一个测试版。发布前未经测试。"
+            echo
+            echo "可以覆盖安装在正式版上；但不能退回同版本号的正式版（安卓不能用旧版本覆盖安装新版本）：在设置中关闭测试版后，这个版本会保留到下一个正式版。"
+            if [ -n "$LOG" ]; then
+              echo; echo "自 ${LATEST#v} 以来的改动（[全部]($CMP)）："; echo; echo "$LOG"
+            fi
+          } > notes.md
+          # The tag at this commit: moved where it is, made the first time.
+          if gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$TAG" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+          else
+            gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" beta/iDroid-beta.apk beta/iDroid-beta.apk.sha256 --clobber
+            gh release edit "$TAG" --prerelease --latest=false --title "iDroid beta $VERSION" --notes-file notes.md
+          else
+            gh release create "$TAG" beta/iDroid-beta.apk beta/iDroid-beta.apk.sha256 --verify-tag \
+              --prerelease --latest=false --title "iDroid beta $VERSION" --notes-file notes.md
           fi

@@ -23,6 +23,9 @@ import java.nio.ByteOrder;
  * (kernel/battery.h). The link is up with the panel's; this reconnects for as long as the
  * app process lives, since iOS goes on running in the background and the battery goes on
  * changing there.
+ *
+ * The same link carries location fixes from LocationLink via {@link #post}, tagged by their
+ * magic. The latest record of each type goes over every new connection, the battery's first.
  */
 final class BatteryLink {
     private static final int MAGIC = 0x54424449;  // 'IDBT'
@@ -30,8 +33,10 @@ final class BatteryLink {
 
     private final Context app;
     private final Object lock = new Object();
-    private byte[] last;    // the latest report
-    private boolean fresh;  // `last` is not yet sent over the connection there is
+    // The latest record of each type, by its magic (the battery's first), and the types whose
+    // record is not yet sent over the connection there is; both under `lock`.
+    private final java.util.LinkedHashMap<Integer, byte[]> last = new java.util.LinkedHashMap<>();
+    private final java.util.LinkedHashSet<Integer> fresh = new java.util.LinkedHashSet<>();
     private LocalSocket socket;  // the connection, under `lock`
     private boolean started;
 
@@ -46,6 +51,27 @@ final class BatteryLink {
     static synchronized void start(Context c) {
         if (instance == null) instance = new BatteryLink(c.getApplicationContext());
         instance.begin();
+    }
+
+    /** A record of another type (its magic first, little-endian; kernel/hostlink.h) for ikernel. */
+    static void post(Context c, byte[] record) {
+        BatteryLink link;
+        synchronized (BatteryLink.class) {
+            if (instance == null) instance = new BatteryLink(c.getApplicationContext());
+            link = instance;
+        }
+        link.put(record);
+    }
+
+    private void put(byte[] record) {
+        int magic = ByteBuffer.wrap(record).order(ByteOrder.LITTLE_ENDIAN).getInt(0);
+        synchronized (lock) {
+            byte[] was = last.get(magic);
+            if (was != null && java.util.Arrays.equals(was, record)) return;
+            last.put(magic, record);
+            fresh.add(magic);
+            lock.notifyAll();
+        }
     }
 
     private void begin() {
@@ -126,11 +152,7 @@ final class BatteryLink {
         b.putInt(current);
         b.putInt(charge);
         b.putInt(cycles);
-        synchronized (lock) {
-            last = b.array();
-            fresh = true;
-            lock.notifyAll();
-        }
+        put(b.array());
     }
 
     /**
@@ -140,24 +162,32 @@ final class BatteryLink {
      */
     private void run() {
         while (true) {
-            byte[] report;
+            java.io.ByteArrayOutputStream reports = new java.io.ByteArrayOutputStream();
             LocalSocket s;
             synchronized (lock) {
-                while (!fresh) {
+                while (fresh.isEmpty()) {
                     try {
                         lock.wait();
                     } catch (InterruptedException e) {
                         return;
                     }
                 }
-                report = last;
-                fresh = false;
+                // The battery's first where it is among them (the map's order). Where the
+                // phone is goes to an iOS only (iPhone, iPad): never to a watch or a Mac this
+                // process connects to later, whose systems have no use for it.
+                boolean ios = Device.current(app).ios();
+                for (java.util.Map.Entry<Integer, byte[]> e : last.entrySet()) {
+                    if (!fresh.contains(e.getKey())) continue;
+                    if (e.getKey() == LocationLink.MAGIC && !ios) continue;
+                    reports.write(e.getValue(), 0, e.getValue().length);
+                }
+                fresh.clear();
                 s = socket;
             }
             try {
                 if (s == null) s = connect();
                 OutputStream out = s.getOutputStream();
-                out.write(report);
+                reports.writeTo(out);
                 out.flush();
             } catch (IOException e) {
                 lost(s);
@@ -196,12 +226,12 @@ final class BatteryLink {
         return s;
     }
 
-    /** The connection `s` (or none yet) is gone: the latest report goes over the next. */
+    /** The connection `s` (or none yet) is gone: the latest records go over the next. */
     private void lost(LocalSocket s) {
         synchronized (lock) {
             if (socket != s) return;  // an older one's
             socket = null;
-            fresh = true;
+            fresh.addAll(last.keySet());
             lock.notifyAll();
         }
         if (s != null) {

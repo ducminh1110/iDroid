@@ -4,6 +4,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -146,15 +148,173 @@ func moveReplace(src, dst string) error {
 	return os.Rename(src, dst)
 }
 
+const mcmMetadataFile = ".com.apple.mobile_container_manager.metadata.plist"
+
+func randomUUID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08X-%04X-%04X-%04X-%012X", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+func appBundleID(appDir string) (string, error) {
+	b, err := os.ReadFile(filepath.Join(appDir, "Info.plist"))
+	if err != nil {
+		return "", err
+	}
+	var info map[string]any
+	if _, err := plist.Unmarshal(b, &info); err != nil {
+		return "", err
+	}
+	id, _ := info["CFBundleIdentifier"].(string)
+	if id == "" {
+		return "", fmt.Errorf("missing CFBundleIdentifier")
+	}
+	return id, nil
+}
+
+// existingBundleContainers indexes bundle containers under /private/var/containers/Bundle/Application
+// by their MCMMetadataIdentifier so re-staging an app updates its container instead of duplicating it.
+func existingBundleContainers(bundlesDir string) map[string]string {
+	existing := map[string]string{}
+	entries, err := os.ReadDir(bundlesDir)
+	if err != nil {
+		return existing
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		dir := filepath.Join(bundlesDir, e.Name())
+		b, err := os.ReadFile(filepath.Join(dir, mcmMetadataFile))
+		if err != nil {
+			continue
+		}
+		var meta map[string]any
+		if _, err := plist.Unmarshal(b, &meta); err == nil {
+			if id, _ := meta["MCMMetadataIdentifier"].(string); id != "" {
+				existing[id] = dir
+			}
+		}
+	}
+	return existing
+}
+
+func hasAppBundle(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".app") && e.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func stageIntoBundleContainer(src, bundlesDir string, existing map[string]string, replace bool) error {
+	bundleID, err := appBundleID(src)
+	if err != nil {
+		return fmt.Errorf("read %s Info.plist: %w", filepath.Base(src), err)
+	}
+	name := filepath.Base(src)
+	if dir, ok := existing[bundleID]; ok {
+		if !replace && hasAppBundle(dir) {
+			return os.RemoveAll(src)
+		}
+		if err := moveReplace(src, filepath.Join(dir, name)); err != nil {
+			return err
+		}
+		_ = os.Remove(filepath.Join(dir, "SerializedPlaceholder.ipa"))
+		return nil
+	}
+	uuid, err := randomUUID()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(bundlesDir, uuid)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	meta := map[string]any{
+		"MCMMetadataActiveDPClass": -1,
+		"MCMMetadataContentClass":  1,
+		"MCMMetadataCreator":       "com.apple.mobile.installd",
+		"MCMMetadataIdentifier":    bundleID,
+		"MCMMetadataInfo": map[string]any{
+			"com.apple.MobileInstallation.ContentProtectionClass": -1,
+		},
+		"MCMMetadataOwnership": map[string]any{
+			"gid":     33,
+			"mode":    "u+rwx,g+rx,o+rx",
+			"uid":     33,
+			"version": 1,
+		},
+		"MCMMetadataSchemaVersion": 1,
+		"MCMMetadataUUID":          uuid,
+		"MCMMetadataVersion":       11,
+	}
+	raw, err := plist.Marshal(meta, plist.BinaryFormat)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return err
+	}
+	if err := writeFileAtomic(filepath.Join(dir, mcmMetadataFile), raw); err != nil {
+		_ = os.RemoveAll(dir)
+		return err
+	}
+	if err := os.Rename(src, filepath.Join(dir, name)); err != nil {
+		_ = os.RemoveAll(dir)
+		return err
+	}
+	existing[bundleID] = dir
+	return nil
+}
+
+func clearLaunchServicesCaches(root string) {
+	patterns := []string{
+		filepath.Join(root, "private/var/mobile/Containers/Data/InternalDaemon/*/Library/Caches/*.csstore"),
+		filepath.Join(root, "private/var/containers/Data/System/*/Library/Caches/*.csstore"),
+	}
+	for _, pat := range patterns {
+		matches, _ := filepath.Glob(pat)
+		for _, m := range matches {
+			_ = os.Remove(m)
+		}
+	}
+}
+
 // stageSystemApps moves removable system apps out of /private/var/staged_system_apps into
-// /Applications so LaunchServices registers them in place on first boot instead of
-// SystemAppMigrator copying ~1 GB through installd. Auto-removable wallpaper proxy apps
-// in prunedPosterApps are moved aside into staged_system_apps/.pruned (including on
-// already-staged roots) so PosterBoard does not spawn a boot-time extension burst.
+// bundle containers under /private/var/containers/Bundle/Application/<UUID>/ (matching how
+// SystemAppMigrator installs them, but in O(1) via rename without copying ~1 GB through
+// installd). Placing them in bundle containers instead of /Applications lets installd
+// recognise them as removable system apps rather than built-in ones, so deleting them from
+// the Home Screen destroys their containers, records SystemAppInstallState.plist, and
+// persists across reboots (#403).
+//
+// Auto-removable wallpaper proxy apps in prunedPosterApps are moved aside into
+// staged_system_apps/.pruned so PosterBoard does not spawn a boot-time extension burst.
+// On roots staged by an older fwprep (which placed removable system apps in /Applications),
+// placeholder-backed apps still in /Applications are migrated into bundle containers once
+// and stale LaunchServices caches are cleared so lsd picks up their new container paths.
 func stageSystemApps(root string) error {
 	staged := filepath.Join(root, "private/var/staged_system_apps")
 	pruned := filepath.Join(staged, ".pruned")
 	apps := filepath.Join(root, "Applications")
+	bundles := filepath.Join(root, "private/var/containers/Bundle/Application")
+	placeholders := filepath.Join(root, "System/Library/AppPlaceholders")
+
+	var existing map[string]string
+	loadExisting := func() map[string]string {
+		if existing == nil {
+			existing = existingBundleContainers(bundles)
+		}
+		return existing
+	}
 
 	if entries, err := os.ReadDir(staged); err == nil {
 		for _, e := range entries {
@@ -162,11 +322,13 @@ func stageSystemApps(root string) error {
 				continue
 			}
 			src := filepath.Join(staged, e.Name())
-			dstDir := apps
 			if prunedPosterApps[e.Name()] {
-				dstDir = pruned
+				if err := moveReplace(src, filepath.Join(pruned, e.Name())); err != nil {
+					return err
+				}
+				continue
 			}
-			if err := moveReplace(src, filepath.Join(dstDir, e.Name())); err != nil {
+			if err := stageIntoBundleContainer(src, bundles, loadExisting(), true); err != nil {
 				return err
 			}
 		}
@@ -181,6 +343,31 @@ func stageSystemApps(root string) error {
 				return err
 			}
 		}
+	}
+
+	migratedFromApps := false
+	defer func() {
+		if migratedFromApps {
+			clearLaunchServicesCaches(root)
+		}
+	}()
+	if entries, err := os.ReadDir(placeholders); err == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if !strings.HasSuffix(name, ".app") || prunedPosterApps[name] {
+				continue
+			}
+			src := filepath.Join(apps, name)
+			if fi, err := os.Lstat(src); err != nil || !fi.IsDir() {
+				continue
+			}
+			if err := stageIntoBundleContainer(src, bundles, loadExisting(), false); err != nil {
+				return err
+			}
+			migratedFromApps = true
+		}
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 	return nil
 }
@@ -327,6 +514,36 @@ func touch(path string) error {
 	return os.Chtimes(path, now, now)
 }
 
+// clearSetAside deletes what earlier boots left in dirs_cleaner. At every boot launchd has
+// /usr/libexec/dirs_cleaner put new directories in the place of /tmp, /var/run, /var/mobile/tmp
+// and /var/boot and move the old ones there; deleting them is left to CacheDelete's
+// deleted_helper, when space runs short. A phone starts again every few weeks, iDroid's
+// system whenever the app does, and each start added four directories that stayed. Only from
+// before a boot: nothing in them is of use by then. What cannot be deleted is said on stderr and
+// left for the next time: the system boots with it as well.
+func clearSetAside(root string) {
+	var errs []error
+	for _, d := range []string{"private/var/dirs_cleaner", "private/var/mobile/dirs_cleaner"} {
+		dir := filepath.Join(root, d)
+		// A link is not followed: its target is a path of the guest's, not the host's.
+		if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
+			continue
+		}
+		old, err := os.ReadDir(dir)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		for _, e := range old {
+			if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		fmt.Fprintln(os.Stderr, "fwprep: dirs_cleaner not emptied:", err)
+	}
+}
+
 func dataCmd(args []string) error {
 	fl := flag.NewFlagSet("data", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
@@ -343,5 +560,9 @@ func dataCmd(args []string) error {
 	if *ikernel == "" {
 		usage()
 	}
-	return prepareData(*root, *ikernel, *lockscreen)
+	if err := prepareData(*root, *ikernel, *lockscreen); err != nil {
+		return err
+	}
+	clearSetAside(*root)
+	return nil
 }

@@ -14,9 +14,92 @@ public final class InstallJobsTest {
         Files.write(f.toPath(), data.getBytes(StandardCharsets.UTF_8));
     }
 
+    static void shares(File home) throws IOException {
+        InstallJobs store = new InstallJobs(home);
+        String uuid = java.util.UUID.randomUUID().toString();
+        String key = "install-" + uuid;
+        String name = String.join("", java.util.Collections.nCopies(80, "包")) + ".TIPA";
+        File preview = new File(store.shares, java.util.UUID.randomUUID() + ".part");
+        File legacyPreview = new File(store.shares, java.util.UUID.randomUUID() + ".part");
+        write(new File(preview, name), "preview");
+        write(legacyPreview, "old");
+        write(new File(new File(store.shares, key), name), "confirmed");
+        store.discardPreviews();
+        check(!preview.exists() && !legacyPreview.exists());
+        check(store.claimShare(key).isFile());
+        store = new InstallJobs(home); // killed before the first job write
+        File file = store.claimShare(key);
+        InstallJobs.Job job = store.resumeShare(key, file);
+        check(job.name.equals(name) && job.id.endsWith(uuid));
+        store.save(job, "unpacking", "");
+        File partial = new File(store.inbox, job.id + ".part");
+        write(new File(partial, "partial"), "x");
+        store = new InstallJobs(home);
+        store.recover();
+        check(store.resumeShare(key, store.claimShare(key)).id.equals(job.id) && !partial.exists());
+        store.save(job, "waiting", "");
+        check(new File(store.inbox, job.id).mkdir());
+        check(store.resumeShare(key, file) == null); // already published
+        String old = "install-" + java.util.UUID.randomUUID() + "-Old.ipa";
+        write(new File(store.shares, old), "old");
+        check(store.resumeShare(old, store.claimShare(old)).name.equals("Old.ipa"));
+    }
+
+    static void clipboard(File home) throws IOException {
+        File apps = new File(home, "apps").getCanonicalFile();
+        File selected = new File(home, "selection");
+        String clip = java.util.UUID.randomUUID().toString().toUpperCase(java.util.Locale.ROOT);
+        String assistant = java.util.UUID.randomUUID().toString();
+        String metadata = ".com.apple.mobile_container_manager.metadata.plist";
+        write(new File(new File(apps, clip), metadata), "dev.idroid.clip");
+        write(new File(new File(apps, assistant), metadata), "dev.idroid.install");
+        check(InstallJobs.clipboardCache(apps, selected) == null);
+        // Old Clip before migration; Assistant after migration even if the old pipes survive.
+        write(selected, "dev.idroid.clip\n" + clip);
+        check(InstallJobs.clipboardCache(apps, selected).equals(new File(apps, clip + "/Library/Caches")));
+        write(selected, "dev.idroid.install\n" + assistant);
+        check(InstallJobs.clipboardCache(apps, selected).equals(new File(apps, assistant + "/Library/Caches")));
+        write(selected, "dev.idroid.install\n" + clip);
+        check(InstallJobs.clipboardCache(apps, selected) == null);
+    }
+
+    static void helper(File home) throws IOException {
+        String[] parts = {"Info.plist", "Install", "PlugIns/Share.appex/Info.plist", "PlugIns/Share.appex/Share"};
+        for (int omit = -1; omit < parts.length; omit++) {
+            File apk = new File(home, "helper.zip");
+            try (java.util.zip.ZipOutputStream out = new java.util.zip.ZipOutputStream(Files.newOutputStream(apk.toPath()))) {
+                for (int i = 0; i < parts.length; i++) if (i != omit) {
+                    out.putNextEntry(new java.util.zip.ZipEntry(InstallJobs.HELPER + parts[i]));
+                    out.write(1);
+                    out.closeEntry();
+                }
+            }
+            try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(apk)) {
+                check(InstallJobs.bundledHelper(zip) == (omit == -1));
+            }
+        }
+    }
+
+    static void metadata(File staging) throws IOException {
+        String info = "Payload/Reader.app/Info.plist";
+        for (String second : new String[]{info, "Payload/Other.app/Info.plist"}) {
+            InstallJobs.Payload payload = new InstallJobs.Payload();
+            payload.entry(staging, info);
+            payload.entry(staging, "Payload/Reader.app/PlugIns/Share.appex/Info.plist");
+            try {
+                payload.entry(staging, second);
+                throw new AssertionError("accepted a second application plist");
+            } catch (IOException expected) { }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         File home = Files.createTempDirectory("ipa-job-test").toFile();
         try {
+            clipboard(home);
+            helper(home);
+            metadata(new File(home, "metadata"));
+            shares(new File(home, "shares"));
             InstallJobs store = new InstallJobs(home);
             File staged = new File(store.inbox, "malformed.part");
             check(InstallJobs.payloadFile(staged, "iTunesMetadata.plist") == null);
@@ -40,7 +123,9 @@ public final class InstallJobsTest {
                 check(!failed.exists());
             }
             InstallJobs.deletePart(badStatus);
-            String first = InstallJobs.newId(), second = InstallJobs.newId();
+            java.util.UUID request = java.util.UUID.randomUUID();
+            String first = InstallJobs.newId(), second = InstallJobs.newId(request);
+            check(second.endsWith("-" + request));
             check(first.compareTo(second) < 0);
             InstallJobs.Job a = new InstallJobs.Job(first, "更新\nReader.ipa");
             InstallJobs.Job b = new InstallJobs.Job(second, "Reader.ipa");
@@ -97,6 +182,10 @@ public final class InstallJobsTest {
                 check(updated.finished() == stage.equals("restored"));
                 check(store.list().get(1).stage.equals("interrupted"));
             }
+            write(receipt, "installed\ndev.example.reader");
+            InstallJobs.Job installed = store.list().get(0);
+            check(installed.finished() && installed.id.equals(second)
+                    && installed.stage.equals("installed") && installed.detail.equals("dev.example.reader"));
             InstallJobs.Job noResult = new InstallJobs.Job(InstallJobs.newId(), "missing.ipa");
             store.save(noResult, "waiting", "");
             check(store.list().get(0).stage.equals("unknown"));
@@ -109,7 +198,7 @@ public final class InstallJobsTest {
             check(store.list().size() == 33);
             // Only the daemon retires a transaction. Its receipt survives until the next trim.
             InstallJobs.deletePart(claim);
-            check(store.list().get(32).stage.equals("restored"));
+            check(store.list().get(32).stage.equals("installed"));
             store.recover();
             check(store.list().size() == 32 && !receipt.exists());
             check(new String(Files.readAllBytes(source.toPath()), StandardCharsets.UTF_8).equals("original"));

@@ -11,6 +11,7 @@
     <color name="text_secondary">#FF8E8E93</color>
     <color name="accent">#FF3DDC84</color>
     <color name="ok">#FF3DDC84</color>
+    <color name="info">#FF0A84FF</color>
     <color name="warn">#FFFFB340</color>
     <color name="error">#FFFF453A</color>
 

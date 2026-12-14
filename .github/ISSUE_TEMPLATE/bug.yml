@@ -1,5 +1,6 @@
 # The one form for an issue. The logs are what make a report something we can act on: an
-# issue without them is labelled needs-logs and closed after a week (workflows/issues.yml).
+# issue without them is closed at once, until its author replies with them
+# (workflows/issues.yml).
 name: Bug report
 description: iDroid fails, hangs or crashes. With its logs.
 labels: [bug]
@@ -69,7 +70,7 @@ body:
     attributes:
       label: Logs
       description: |
-        Long-press iDroid's icon → **Settings** → **Share logs**, and drop the ZIP file here. Share them after the problem and before opening the app again: each boot overwrites the log.
+        Long-press iDroid's icon → **Settings** → **Share logs**, and drop the ZIP file here. Share them after the problem and before opening the app again: each boot overwrites the log. A report without them is closed until they are added.
       placeholder: Drop idroid-logs-*.zip here
     validations:
       required: true

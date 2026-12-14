@@ -1,0 +1,91 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="mac_desktop_title">Desktop on a computer</string>
+    <string name="mac_desktop_summary_off">Use macOS full-screen on a computer via scrcpy or external display</string>
+    <string name="mac_desktop_summary_on">Ready · %1$s</string>
+    <string name="mac_desktop_summary_connected">Display connected · %1$s</string>
+
+    <string name="mac_desktop_status_heading">Environment check</string>
+    <string name="mac_desktop_check_android">Android &amp; UHID input</string>
+    <string name="mac_desktop_check_android_uhid">Android %1$s (API %2$d): virtual display + UHID mouse &amp; keyboard supported</string>
+    <string name="mac_desktop_check_android_mirror">Android %1$s (API %2$d): Mirror + UHID or External Display recommended (Android 15+ needed for virtual-display UHID mouse)</string>
+    <string name="mac_desktop_check_android_sdk">Android %1$s (API %2$d): SDK virtual display or External Display mode (Android 11+ needed for UHID &amp; audio)</string>
+    <string name="mac_desktop_check_android_mirror_sdk">Android %1$s (API %2$d): Mirror (SDK) or External Display mode (Android 10+ needed for virtual display, Android 11+ for UHID &amp; audio)</string>
+    <string name="mac_desktop_check_dev">Developer options</string>
+    <string name="mac_desktop_check_dev_on">Enabled</string>
+    <string name="mac_desktop_check_dev_off">Off: enable in About phone (tap Build number 7 times) to use ADB and scrcpy</string>
+    <string name="mac_desktop_check_adb">USB debugging</string>
+    <string name="mac_desktop_check_adb_on">Enabled</string>
+    <string name="mac_desktop_check_adb_off">Off: turn on USB debugging in Developer options so scrcpy can connect from a computer</string>
+    <string name="mac_desktop_check_display">External display</string>
+    <string name="mac_desktop_check_display_found">Connected: %1$s</string>
+    <string name="mac_desktop_check_display_none">None connected yet — plug in USB-C HDMI/DP or run scrcpy on your computer</string>
+
+    <string name="mac_desktop_setup_heading">Computer setup (scrcpy)</string>
+    <string name="mac_desktop_setup_body">Install scrcpy (v3.3 or newer recommended) and ADB on your computer, then connect your phone over USB or wireless ADB. Enable Desktop on a computer or tap Start before running a custom-resolution command. Choose your computer OS at the top-right of the command box:</string>
+    <string name="mac_desktop_setup_install_label">Install scrcpy</string>
+    <string name="mac_desktop_setup_linux_note">If your Linux distribution ships an older scrcpy (&lt; 3.3), download the latest release from GitHub.</string>
+    <string name="mac_desktop_setup_releases">Open scrcpy Releases</string>
+    <string name="mac_desktop_setup_done">I installed scrcpy</string>
+    <string name="mac_desktop_setup_reopen">Computer setup guide</string>
+    <string name="mac_desktop_setup_reopen_detail">scrcpy installation &amp; ADB instructions (tap to view again)</string>
+
+    <string name="mac_desktop_launch_heading">Launch &amp; command</string>
+    <string name="mac_desktop_launch_cmd_label">Launch command</string>
+    <string name="mac_desktop_launch_tip_macos">Uses Right Option as scrcpy\'s own shortcut key so Cmd, Ctrl, and Left Option go to macOS. If scrcpy reports multiple ADB devices (e.g. USB + wireless), add -d (USB) or -e (wireless).</string>
+    <string name="mac_desktop_launch_tip_pc">Uses Right Ctrl as scrcpy\'s own shortcut key so Ctrl, Alt, and Super/Win go to macOS. If scrcpy reports multiple ADB devices (e.g. USB + wireless), add -d (USB) or -e (wireless).</string>
+    <string name="mac_desktop_launch_external_note">Connect your USB-C HDMI/DP monitor or enable DeX / desktop mode, then tap Start. macOS switches automatically to the external display and turns this phone screen into a trackpad.</string>
+    <string name="mac_desktop_copy">Copy</string>
+    <string name="mac_desktop_copied">Copied</string>
+    <string name="mac_desktop_share">Share</string>
+    <string name="mac_desktop_share_title">Share scrcpy command</string>
+    <string name="mac_desktop_start">Start</string>
+    <string name="mac_desktop_restarting">Restarting macOS…</string>
+
+    <string name="mac_desktop_options_heading">Display &amp; input</string>
+    <string name="mac_desktop_enable">Enable Desktop on a computer</string>
+    <string name="mac_desktop_enable_on">Uses the resolution and input preferences below when macOS boots</string>
+    <string name="mac_desktop_enable_off">Off: uses the default screen or external display geometry</string>
+    <string name="mac_desktop_resolution">Resolution &amp; aspect ratio</string>
+    <string name="mac_desktop_resolution_auto_detail">Auto · matches target display (%1$s)</string>
+    <string name="mac_desktop_resolution_custom_detail">Custom · %1$s</string>
+    <string name="mac_desktop_custom_title">Custom resolution</string>
+    <string name="mac_desktop_custom_hint">Landscape pixels (width 640–3840, height 480–2560, rounded to even values)</string>
+    <string name="mac_desktop_custom_width">Width (px)</string>
+    <string name="mac_desktop_custom_height">Height (px)</string>
+
+    <string name="mac_desktop_mode">Connection mode</string>
+    <string name="mac_desktop_mode_virtual_uhid">Virtual Display + UHID</string>
+    <string name="mac_desktop_mode_virtual_uhid_desc">Full-screen computer window at exact aspect ratio with hardware UHID keyboard &amp; mouse (Android 15+)</string>
+    <string name="mac_desktop_mode_mirror_uhid">Mirror + UHID</string>
+    <string name="mac_desktop_mode_mirror_uhid_desc">Full UHID keyboard &amp; mouse on Android 11–14 (turns phone screen off)</string>
+    <string name="mac_desktop_mode_virtual_sdk">Virtual Display (SDK)</string>
+    <string name="mac_desktop_mode_virtual_sdk_desc">Virtual computer window with SDK mouse &amp; keyboard (Android 10–14)</string>
+    <string name="mac_desktop_mode_mirror_sdk">Mirror (SDK)</string>
+    <string name="mac_desktop_mode_mirror_sdk_desc">Compatible screen mirroring with SDK input for Android 8.0–9</string>
+    <string name="mac_desktop_mode_external">External Display / DeX</string>
+    <string name="mac_desktop_mode_external_desc">Direct USB-C HDMI/DP, DeX, or developer desktop display without scrcpy</string>
+
+    <string name="mac_desktop_swap_alt_cmd">Swap Alt ↔ Cmd</string>
+    <string name="mac_desktop_swap_alt_cmd_on">Alt acts as Command (⌘) and Meta/Win acts as Option (⌥) — handy on Windows/Linux keyboards</string>
+    <string name="mac_desktop_swap_alt_cmd_off">Standard mapping: Alt → Option (⌥), Meta/Win/Cmd → Command (⌘)</string>
+    <string name="mac_desktop_natural_scroll">Natural scrolling</string>
+    <string name="mac_desktop_natural_scroll_on">Scroll direction matches trackpad finger movement</string>
+    <string name="mac_desktop_natural_scroll_off">Standard computer mouse-wheel scroll direction</string>
+    <string name="mac_desktop_hide_overlay">Hide on-screen keyboard button</string>
+    <string name="mac_desktop_hide_overlay_on">Hides the floating ⌨ button while a physical keyboard is attached</string>
+    <string name="mac_desktop_hide_overlay_off">Always keeps the floating ⌨ button on screen</string>
+    <string name="mac_desktop_forward_audio">Forward audio to computer</string>
+    <string name="mac_desktop_forward_audio_on">Streams macOS sound through scrcpy to your computer speakers</string>
+    <string name="mac_desktop_forward_audio_off">Keeps sound on the phone (--no-audio)</string>
+    <string name="mac_desktop_turn_screen_off">Turn phone screen off</string>
+    <string name="mac_desktop_turn_screen_off_on">Turns off the phone screen while mirroring (--turn-screen-off)</string>
+    <string name="mac_desktop_turn_screen_off_off">Keeps the phone screen lit during mirroring</string>
+    <string name="mac_desktop_footer">Resolution and aspect ratio apply when macOS starts or restarts.</string>
+
+    <string name="mac_desktop_restart_title">Restart macOS at %1$s?</string>
+    <string name="mac_desktop_restart_body">macOS is currently running at %1$s. Restart it now so the new resolution and aspect ratio take effect?</string>
+    <string name="mac_desktop_restart_body_unknown">macOS is already running from an earlier session. Restart it now so %1$s takes effect?</string>
+    <string name="mac_desktop_restart_now">Restart &amp; Start</string>
+    <string name="mac_desktop_open_without_restart">Open current session</string>
+</resources>

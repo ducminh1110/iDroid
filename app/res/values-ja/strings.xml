@@ -47,7 +47,12 @@
     <string name="gpu_body">iOS は可能な限りこのデバイスの GPU で描画します。利用できない場合はプロセッサで描画するため、動作はしますが遅くなります。</string>
     <string name="gpu_checking">GPU を確認中…</string>
     <string name="gpu_ok">GPU で iOS を描画できます。</string>
+    <string name="gpu_experimental">実験的な GPU サポート（PanVK）：GPU で iOS を描画できます。</string>
+    <string name="gpu_services">iOS は CPU で描画します。内蔵壁紙に加え、カメラコンポーネントがインストールされている場合はカメラのプレビューにも GPU を使用できます。</string>
+    <string name="diag_service_gpu">CPU（一部の機能は GPU）</string>
     <string name="gpu_apps">文字盤とアプリは GPU で描画でき、画面合成はプロセッサで行います。</string>
+    <string name="gpu_camera_unavailable">iPhone のカメラには GPU アクセラレーションが必要なため、使用できません。</string>
+    <string name="gpu_apps_device">アプリは GPU で描画でき、画面合成はプロセッサで行います。</string>
     <string name="gpu_no_host">このビルドには GPU サポートが含まれていないため、iOS はプロセッサで描画します。</string>
     <string name="gpu_old_android">ハードウェア描画には Android 11 以降が必要です。iOS は CPU で描画します。</string>
     <string name="gpu_refused">この GPU では iOS を描画できないため、プロセッサで描画します（低速）。</string>
@@ -135,11 +140,25 @@
     <string name="notification_title">iOS ファームウェアをダウンロード中</string>
     <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">IPA をインストール</string>
-    <string name="ipa_pick_detail">%1$s にインストールするローカルの .ipa ファイルを選択</string>
+    <string name="ipa_pick_detail">%1$s にインストールするローカルの .ipa または .tipa ファイルを選択</string>
+    <string name="share_install">iDroid アシスタント</string>
+    <string name="share_detail">共有された IPA・TIPA ファイルのインストールやクリップボード転送に使う iOS アプリを管理</string>
+    <string name="share_detail_pad">共有された IPA・TIPA ファイルをインストールする iPad アプリを管理</string>
+    <string name="helper_install_pad">iPad で共有された IPA・TIPA ファイルを開くために iDroid アシスタントをインストールしますか？</string>
+    <string name="helper_remove_pad">iDroid アシスタントと iPad 用の共有拡張機能をアンインストールしますか？</string>
+    <string name="helper_unavailable">このビルドには iDroid アシスタントが含まれていません。</string>
+    <string name="helper_install_confirm">iOS に iDroid アシスタントをインストールしますか？従来の iDroid Clip を置き換えます。</string>
+    <string name="helper_remove_confirm">iDroid アシスタントをアンインストールしますか？クリップボード転送と iOS 共有拡張機能も削除されます。</string>
+    <string name="helper_install">インストール</string>
+    <string name="helper_update">アシスタントを更新</string>
+    <string name="helper_remove">アンインストール</string>
+    <string name="helper_offline">アシスタントをアンインストールする前に iOS を起動してください</string>
+    <string name="share_pending">iOS にインストールしています。iDroid アイコンが表示されるまでお待ちください。</string>
+    <string name="share_failed">iDroid アシスタントを読み込めません</string>
     <string name="ipa_no_picker">ファイル選択アプリが利用できません。</string>
     <string name="ipa_invalid_selection">選択したファイルを読み取れません。ローカルの IPA ファイルを選択してください。</string>
     <string name="ipa_target">iOS にインストール</string>
-    <string name="ipa_not_ipa">IPA ファイルではありません：%1$s</string>
+    <string name="ipa_not_ipa">IPA または TIPA ファイルを選択してください：%1$s</string>
     <string name="ipa_not_zip">%1$s は IPA ファイルではありません（ZIP アーカイブではありません）。</string>
     <string name="ipa_no_payload">%1$s にアプリが含まれていません（Payload フォルダがありません）。</string>
     <string name="ipa_no_ios">先に iDroid で iOS のセットアップを完了してください。</string>
@@ -160,6 +179,9 @@
     <string name="settings_title">設定</string>
     <string name="settings_version">バージョン %1$s</string>
     <string name="settings_update">アップデートを確認</string>
+    <string name="settings_beta">ベータ版を受け取る</string>
+    <string name="settings_beta_detail">コードが更新されるたびにビルドされるベータ版も通知します</string>
+    <string name="settings_beta_note">ベータ版はテストされずに公開されます。オフにしても、インストール済みのベータ版は次の正式リリースまでそのまま残ります（Android では新しいバージョンの上に古いバージョンをインストールできません）。</string>
     <string name="settings_device">デバイス</string>
     <string name="settings_device_current">現在実行中</string>
     <string name="settings_device_switch">%1$s に切り替えますか？</string>
@@ -167,6 +189,8 @@
     <string name="settings_nav_bar">Android ナビゲーションバー</string>
     <string name="settings_nav_bar_on">画面下に常時表示し、画面下端からの上スワイプが常に iOS に届くようにします</string>
     <string name="settings_nav_bar_off">非表示。画面下端からのスワイプで再表示されることがあります</string>
+    <string name="settings_camera">iPhone のカメラ</string>
+    <string name="settings_camera_detail">カメラが不要なときはオフにすると、メモリと GPU の使用量を抑えられます。次回の iOS 起動時に反映されます。</string>
     <string name="settings_pip">ピクチャーインピクチャー</string>
     <string name="settings_pip_on">Android のホームに戻ったとき、%1$s を小窓で表示します</string>
     <string name="settings_pip_off">Android のホームに戻ったとき、%1$s をバックグラウンドに移行します</string>
@@ -174,6 +198,19 @@
     <string name="settings_watch_charger_on">この端末に合わせて充電し、放置するとナイトスタンドモードを表示します</string>
     <string name="settings_watch_charger_off">手首に装着中（バッテリー駆動）</string>
     <string name="settings_device_busy">ファームウェアのダウンロードまたはインストールが進行中です。一時停止するか完了をお待ちください。</string>
+    <string name="settings_delete_system">システムを削除</string>
+    <string name="settings_delete_system_detail">インストール済みシステムが使っているストレージを解放します</string>
+    <string name="settings_delete_system_choose">どのシステムを削除しますか？</string>
+    <string name="settings_delete_system_confirm">%2$s の %1$s を削除しますか？</string>
+    <string name="settings_delete_system_confirm_detail">中のアプリとデータも一緒に削除されます。%1$s を再び使うには、ファームウェアをもう一度ダウンロードして準備する必要があります。</string>
+    <string name="settings_delete_system_running">%1$s は先に電源オフになります。</string>
+    <string name="settings_delete_system_delete">削除</string>
+    <string name="settings_delete_system_done">システムを削除しました（%1$s を解放）</string>
+    <string name="settings_delete_system_failed">システムを完全には削除できませんでした。</string>
+    <string name="settings_mac_touch">macOS のタッチ入力</string>
+    <string name="settings_mac_touchscreen">ネイティブタッチスクリーン</string>
+    <string name="settings_mac_trackpad">トラックパッド</string>
+    <string name="settings_mac_touch_external">macOS を外部ディスプレイに表示しているときは、この端末がトラックパッドになります。</string>
     <string name="settings_refresh">リフレッシュレート</string>
     <string name="settings_refresh_auto">自動</string>
     <string name="settings_refresh_auto_detail">自動：この画面のリフレッシュレートに合わせて描画します</string>
@@ -210,6 +247,7 @@
 
     <!-- New versions (UpdateCheck). -->
     <string name="update_title">iDroid %1$s が利用可能です（現在 %2$s）</string>
+    <string name="update_title_beta">ベータ版 %1$s が利用可能です（現在 %2$s）</string>
     <string name="update_no_notes">このリリースにはリリースノートがありません。</string>
     <string name="update_download">ダウンロード</string>
     <string name="update_later">後で</string>

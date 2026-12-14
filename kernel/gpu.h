@@ -31,6 +31,9 @@ bool use_record(const char* host_path);
 bool use_host(const char* socket_path);
 // Whether there is a device: the registry has the accelerator only then.
 bool present();
+// --gpu-only NAME (repeatable): only these programs may see an accelerator.
+void allow_only(const char* program);
+bool restricted();
 // --gpu-not NAME: a program (its file's name) that finds no accelerator, so Metal gives it no
 // device, as in a boot without a GPU. For one whose use of it the host's driver cannot take.
 void keep_from(const char* program);
@@ -110,5 +113,13 @@ bool surface_gone(uint32_t id);
 // past 64 and at most a page, else IOSurface's own 64. It is 64 without a device. Set before the
 // first fork, and so the same in every process.
 uint32_t surface_row_alignment();
+// Has CoreVideo lay out its buffers' rows at surface_row_alignment() too: writes the guest's
+// preference com.apple.corevideo corevideo_minimum_alignment (in /Library/Preferences, every
+// user's) under the root. CoreVideo aligns the bytes per row of the buffers it makes to the least
+// common multiple of that preference (64 where it is not set) and what the creator asks for, and
+// never asks IOSurface for its alignment: at 64 bytes, the surfaces of CVPixelBufferPools (the
+// camera's frames) are copies for the GPU. Called once at boot, before launchd, so that cfprefsd
+// reads it as it starts.
+void write_corevideo_alignment();
 
 }  // namespace idroid::gpu

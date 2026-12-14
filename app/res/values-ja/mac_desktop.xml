@@ -1,0 +1,91 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="mac_desktop_title">Desktop on a computer</string>
+    <string name="mac_desktop_summary_off">scrcpy や外部ディスプレイ経由で macOS を PC にフルスクリーン出力</string>
+    <string name="mac_desktop_summary_on">準備完了 · %1$s</string>
+    <string name="mac_desktop_summary_connected">ディスプレイ接続中 · %1$s</string>
+
+    <string name="mac_desktop_status_heading">環境チェック</string>
+    <string name="mac_desktop_check_android">Android &amp; UHID 入力</string>
+    <string name="mac_desktop_check_android_uhid">Android %1$s（API %2$d）：仮想ディスプレイ + UHID マウス・キーボード対応</string>
+    <string name="mac_desktop_check_android_mirror">Android %1$s（API %2$d）：ミラーリング + UHID または外部ディスプレイ推奨（仮想ディスプレイ上の UHID マウスは Android 15 以降が必要）</string>
+    <string name="mac_desktop_check_android_sdk">Android %1$s（API %2$d）：SDK 仮想ディスプレイまたは外部ディスプレイモード（UHID と音声転送には Android 11 以降が必要）</string>
+    <string name="mac_desktop_check_android_mirror_sdk">Android %1$s（API %2$d）：ミラーリング（SDK）または外部ディスプレイモード（仮想ディスプレイには Android 10 以降、UHID と音声転送には Android 11 以降が必要）</string>
+    <string name="mac_desktop_check_dev">開発者向けオプション</string>
+    <string name="mac_desktop_check_dev_on">有効</string>
+    <string name="mac_desktop_check_dev_off">オフ：ADB と scrcpy を使うには、デバイス情報の「ビルド番号」を 7 回タップして有効にしてください</string>
+    <string name="mac_desktop_check_adb">USB デバッグ</string>
+    <string name="mac_desktop_check_adb_on">有効</string>
+    <string name="mac_desktop_check_adb_off">オフ：PC から scrcpy で接続できるよう、開発者向けオプションで USB デバッグをオンにしてください</string>
+    <string name="mac_desktop_check_display">外部ディスプレイ</string>
+    <string name="mac_desktop_check_display_found">接続済み：%1$s</string>
+    <string name="mac_desktop_check_display_none">未接続 — USB-C HDMI/DP を接続するか、PC で scrcpy を実行してください</string>
+
+    <string name="mac_desktop_setup_heading">PC セットアップ（scrcpy）</string>
+    <string name="mac_desktop_setup_body">PC に scrcpy（v3.3 以降推奨）と ADB をインストールし、USB またはワイヤレス ADB で端末を接続します。カスタム解像度のコマンドを実行する前に「Desktop on a computer を有効にする」をオンにするか「起動」をタップしてください。コマンド枠の右上から PC の OS を切り替えられます：</string>
+    <string name="mac_desktop_setup_install_label">scrcpy をインストール</string>
+    <string name="mac_desktop_setup_linux_note">Linux ディストリビューションのパッケージ版が古い場合（&lt; 3.3）は、GitHub Releases から最新版をダウンロードしてください。</string>
+    <string name="mac_desktop_setup_releases">scrcpy Releases を開く</string>
+    <string name="mac_desktop_setup_done">scrcpy をインストールしました</string>
+    <string name="mac_desktop_setup_reopen">PC セットアップガイド</string>
+    <string name="mac_desktop_setup_reopen_detail">scrcpy のインストールと ADB 接続手順（タップして再表示）</string>
+
+    <string name="mac_desktop_launch_heading">起動 &amp; コマンド</string>
+    <string name="mac_desktop_launch_cmd_label">起動コマンド</string>
+    <string name="mac_desktop_launch_tip_macos">Cmd・Ctrl・左 Option をそのまま macOS に渡すため、scrcpy 自身のショートカットキーには右 Option を使います。複数 ADB デバイスでエラーが出る場合（USB とワイヤレス併用時など）は -d（USB）または -e（ワイヤレス）を追加してください。</string>
+    <string name="mac_desktop_launch_tip_pc">Ctrl・Alt・Super/Win をそのまま macOS に渡すため、scrcpy 自身のショートカットキーには右 Ctrl を使います。複数 ADB デバイスでエラーが出る場合（USB とワイヤレス併用時など）は -d（USB）または -e（ワイヤレス）を追加してください。</string>
+    <string name="mac_desktop_launch_external_note">USB-C HDMI/DP モニターを接続するか DeX / デスクトップモードを有効にしてから「起動」をタップしてください。macOS は自動で外部ディスプレイに切り替わり、端末画面がトラックパッドになります。</string>
+    <string name="mac_desktop_copy">コピー</string>
+    <string name="mac_desktop_copied">コピー済み</string>
+    <string name="mac_desktop_share">共有</string>
+    <string name="mac_desktop_share_title">scrcpy コマンドを共有</string>
+    <string name="mac_desktop_start">起動</string>
+    <string name="mac_desktop_restarting">macOS を再起動中…</string>
+
+    <string name="mac_desktop_options_heading">ディスプレイ &amp; 入力</string>
+    <string name="mac_desktop_enable">Desktop on a computer を有効にする</string>
+    <string name="mac_desktop_enable_on">macOS 起動時に下の解像度と入力設定を使用します</string>
+    <string name="mac_desktop_enable_off">オフ：既定の画面または外部ディスプレイの解像度を使用します</string>
+    <string name="mac_desktop_resolution">解像度と画面比率</string>
+    <string name="mac_desktop_resolution_auto_detail">自動 · 出力先ディスプレイに合わせる（%1$s）</string>
+    <string name="mac_desktop_resolution_custom_detail">カスタム · %1$s</string>
+    <string name="mac_desktop_custom_title">カスタム解像度</string>
+    <string name="mac_desktop_custom_hint">横向きピクセル（幅 640–3840、高さ 480–2560、偶数に丸められます）</string>
+    <string name="mac_desktop_custom_width">幅（px）</string>
+    <string name="mac_desktop_custom_height">高さ（px）</string>
+
+    <string name="mac_desktop_mode">接続モード</string>
+    <string name="mac_desktop_mode_virtual_uhid">仮想ディスプレイ + UHID</string>
+    <string name="mac_desktop_mode_virtual_uhid_desc">正確な画面比率の全画面ウィンドウとハードウェア UHID キーボード・マウス（Android 15 以降）</string>
+    <string name="mac_desktop_mode_mirror_uhid">ミラーリング + UHID</string>
+    <string name="mac_desktop_mode_mirror_uhid_desc">Android 11–14 向けのフル UHID キーボード・マウス対応（端末画面を消灯）</string>
+    <string name="mac_desktop_mode_virtual_sdk">仮想ディスプレイ（SDK）</string>
+    <string name="mac_desktop_mode_virtual_sdk_desc">SDK マウス・キーボードを使う仮想 PC ウィンドウ（Android 10–14）</string>
+    <string name="mac_desktop_mode_mirror_sdk">ミラーリング（SDK）</string>
+    <string name="mac_desktop_mode_mirror_sdk_desc">Android 8.0–9 向けの互換画面ミラーリングと SDK 入力</string>
+    <string name="mac_desktop_mode_external">外部ディスプレイ / DeX</string>
+    <string name="mac_desktop_mode_external_desc">scrcpy を使わず USB-C HDMI/DP・DeX・開発者デスクトップ出力を直接使用</string>
+
+    <string name="mac_desktop_swap_alt_cmd">Alt ↔ Cmd を入れ替え</string>
+    <string name="mac_desktop_swap_alt_cmd_on">Alt を Command（⌘）、Meta/Win を Option（⌥）として扱います — Windows/Linux キーボード向け</string>
+    <string name="mac_desktop_swap_alt_cmd_off">標準配列：Alt → Option（⌥）、Meta/Win/Cmd → Command（⌘）</string>
+    <string name="mac_desktop_natural_scroll">ナチュラルスクロール</string>
+    <string name="mac_desktop_natural_scroll_on">スクロール方向をトラックパッドの指の動きに合わせます</string>
+    <string name="mac_desktop_natural_scroll_off">PC マウスホイール標準のスクロール方向</string>
+    <string name="mac_desktop_hide_overlay">画面上のキーボードボタンを隠す</string>
+    <string name="mac_desktop_hide_overlay_on">物理キーボード接続中はフローティング ⌨ ボタンを非表示にします</string>
+    <string name="mac_desktop_hide_overlay_off">フローティング ⌨ ボタンを常に表示します</string>
+    <string name="mac_desktop_forward_audio">PC へ音声を転送</string>
+    <string name="mac_desktop_forward_audio_on">scrcpy 経由で macOS の音声を PC のスピーカーへ出力します</string>
+    <string name="mac_desktop_forward_audio_off">音声をスマホ側で再生します（--no-audio）</string>
+    <string name="mac_desktop_turn_screen_off">端末の画面をオフにする</string>
+    <string name="mac_desktop_turn_screen_off_on">ミラーリング中にスマホの画面を消灯します（--turn-screen-off）</string>
+    <string name="mac_desktop_turn_screen_off_off">ミラーリング中もスマホの画面を点灯したままにします</string>
+    <string name="mac_desktop_footer">解像度と画面比率は macOS の起動時または再起動時に適用されます。</string>
+
+    <string name="mac_desktop_restart_title">%1$s で macOS を再起動しますか？</string>
+    <string name="mac_desktop_restart_body">現在 macOS は %1$s で動作中です。新しい解像度と画面比率を反映するため、今すぐ再起動しますか？</string>
+    <string name="mac_desktop_restart_body_unknown">以前のセッションから macOS がすでに起動しています。%1$s を反映するため、今すぐ再起動しますか？</string>
+    <string name="mac_desktop_restart_now">再起動して開始</string>
+    <string name="mac_desktop_open_without_restart">現在のセッションを開く</string>
+</resources>

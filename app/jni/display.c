@@ -9,6 +9,7 @@
 // is copied: not into this process, not into a bitmap.
 //
 // Java (DisplayLink) says what the layer lies on and where; a thread here serves the link.
+#include <android/data_space.h>
 #include <android/hardware_buffer.h>
 #include <android/log.h>
 #include <android/native_window_jni.h>
@@ -65,12 +66,14 @@ static ASurfaceControl* g_parent;    // what the layer lies on
 static int g_parent_owned;           // g_parent is ours (a window host layer), not the view's
 static struct Layer* g_layer;
 static int g_left, g_top, g_width, g_height;  // the panel's rectangle on the surface
+static int32_t g_transform = ANATIVEWINDOW_TRANSFORM_IDENTITY;
 static int g_shown = 1;                       // the panel is on
 static float g_alpha = 0;                     // how much the layer shows (Java's boot animation is under it)
 static int64_t g_frames;                      // frames the host has sent, all told
 static int g_client = -1;                     // the host's connection
 static uint32_t g_generation;                 // of g_client
 static int g_on_screen;                       // a frame of this client's is the layer's buffer
+static int g_layer_shown;                     // the layer's buffer has completed its first transaction
 static uint32_t g_on_screen_seq;
 static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
 static int g_size_changed;                     // the frames' size is not the one last told
@@ -87,7 +90,20 @@ static float g_rate_set;  // what the layer was last told
 static JavaVM* g_vm;
 static jclass g_display_link;
 static jmethodID g_on_frame_size;
+static jmethodID g_on_layer_shown;
 
+static int32_t transform_for_quarter_turns(int q) {
+  switch (q & 3) {
+    case 1:
+      return ANATIVEWINDOW_TRANSFORM_ROTATE_270;
+    case 2:
+      return ANATIVEWINDOW_TRANSFORM_ROTATE_180;
+    case 3:
+      return ANATIVEWINDOW_TRANSFORM_ROTATE_90;
+    default:
+      return ANATIVEWINDOW_TRANSFORM_IDENTITY;
+  }
+}
 
 // Android ADPF (API 33+ / 35+): resolved dynamically so this library still loads on Android 10+.
 typedef struct APerformanceHintManager APerformanceHintManager;
@@ -301,6 +317,22 @@ static void release_frame(uint32_t generation, uint32_t seq, int fence, int forw
   on_buffer_release(frame, fence);
 }
 
+// The app's end of a link notification: invokes a static void DisplayLink method from a
+// thread of its own (this one may not be the main one).
+static void tell_java(jmethodID method) {
+  JNIEnv* env = NULL;
+  if (!g_vm || !g_display_link || !method) return;
+  if ((*g_vm)->GetEnv(g_vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK) {
+    if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != JNI_OK) return;
+    (*env)->CallStaticVoidMethod(env, g_display_link, method);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*g_vm)->DetachCurrentThread(g_vm);
+    return;
+  }
+  (*env)->CallStaticVoidMethod(env, g_display_link, method);
+  if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}
+
 // A transaction's end: the frame it replaced is off the screen once its release fence
 // signals. The context is the frame replaced.
 struct Shown {
@@ -316,28 +348,46 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
     int fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, shown->layer->control);
     release_frame(shown->generation, shown->replaced_seq, fence, 0);
   }
+  int notify_shown = 0;
   pthread_mutex_lock(&g_lock);
+  if (shown->layer == g_layer && shown->generation == g_generation && g_on_screen && !g_layer_shown) {
+    g_layer_shown = 1;
+    notify_shown = 1;
+  }
   layer_drop(shown->layer);
   pthread_mutex_unlock(&g_lock);
   free(shown);
+  if (notify_shown) tell_java(g_on_layer_shown);
 }
 
-// After a flick, a burst of two frames followed by an empty refresh looks like a
-// stop. Give the compositor half a refresh to latch the previous buffer, without
-// enabling its FIFO: a faster guest (144 on a 120 Hz screen) would fill that queue.
+// Two frames in one refresh followed by an empty refresh look like a stop. During a
+// drag at matched high rates allow one refresh for a commit, through the flick at
+// the same rate. Other flicks get half a refresh. Keep the compositor's default
+// queue policy: a faster guest (144 on a 120 Hz screen) would fill a FIFO.
 static pthread_mutex_t g_pace = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_committed = PTHREAD_COND_INITIALIZER;
-static int64_t g_fling_end, g_wait_ns;
+static int64_t g_pace_end, g_wait_ns;
+static int g_drag, g_matched;
 static uintptr_t g_ticket, g_pending;  // late commits must not unblock a newer transaction
 static void (*g_on_commit)(ASurfaceTransaction*, void*, ASurfaceTransaction_OnCommit);
 
-static void fling(int64_t wait_ns) {
+static void pace(int64_t period_ns, int64_t duration_ns, int drag) {
   pthread_mutex_lock(&g_pace);
+  const int64_t now = mono_ns();
+  // A flick at the same rate continues the live drag, including its pending commit.
+  const int lift = !drag && g_drag && now < g_pace_end && period_ns == g_wait_ns;
+  const int matched = (drag && period_ns) || lift;
+  const int64_t wait_ns = matched ? period_ns : period_ns / 2;
+  // Each MOVE extends the drag. Keep the previous frame's ticket and the listener's
+  // original deadline across those renewals. A stop or a new pace cancels the wait.
+  if (!wait_ns || matched != g_matched || wait_ns != g_wait_ns || now >= g_pace_end) {
+    g_pending = 0;
+    pthread_cond_signal(&g_committed);
+  }
+  g_drag = drag && period_ns;
+  g_matched = matched;
   g_wait_ns = wait_ns;
-  // There is no end-of-scroll event on the link. Cover the fast part, not later animations.
-  g_fling_end = wait_ns ? mono_ns() + 1250000000LL : 0;
-  g_pending = 0;
-  pthread_cond_signal(&g_committed);
+  g_pace_end = wait_ns ? now + duration_ns : 0;
   pthread_mutex_unlock(&g_pace);
 }
 
@@ -351,17 +401,28 @@ static void on_commit(void* context, ASurfaceTransactionStats* stats) {
   pthread_mutex_unlock(&g_pace);
 }
 
+// Leave buffer handles and acquire fences to recvmsg. Never discard the last frame.
+static int next_is_frame(int fd) {
+  struct DisplayPacket next;
+  return recv(fd, &next, sizeof next, MSG_PEEK | MSG_DONTWAIT) == sizeof next &&
+         next.magic == kDisplayFrame;
+}
+
 // Listener only. Neither the UI nor the release callbacks need to wait for a commit.
 static int superseded(int fd) {
   pthread_mutex_lock(&g_pace);
-  if (!g_fling_end) {
+  if (!g_pace_end) {
     pthread_mutex_unlock(&g_pace);
     return 0;
   }
   const int64_t now = mono_ns();
-  if (g_pending && now < g_fling_end) {
+  // At matching rates a frame that arrives during the wait is the next tick,
+  // not backlog. Coalesce only frames already queued before the wait.
+  const int matched = g_matched;
+  const int queued = matched && next_is_frame(fd);
+  if (g_pending && now < g_pace_end) {
     int64_t limit = now + g_wait_ns;
-    if (limit > g_fling_end) limit = g_fling_end;
+    if (limit > g_pace_end) limit = g_pace_end;
     struct timespec until = {limit / 1000000000, limit % 1000000000};
     while (g_pending) {
       if (pthread_cond_timedwait_monotonic_np(&g_committed, &g_pace, &until) != 0) {
@@ -370,14 +431,10 @@ static int superseded(int fd) {
       }
     }
   }
-  if (mono_ns() >= g_fling_end) g_fling_end = 0;
-  int pacing = g_fling_end != 0;
+  if (mono_ns() >= g_pace_end) g_pace_end = 0;
+  int pacing = g_pace_end != 0;
   pthread_mutex_unlock(&g_pace);
-  // If the next packet is another frame, take the fresher one instead. Never discard
-  // the last frame, and leave buffer handles and acquire fences to recvmsg below.
-  struct DisplayPacket next;
-  return pacing && recv(fd, &next, sizeof next, MSG_PEEK | MSG_DONTWAIT) == sizeof next &&
-         next.magic == kDisplayFrame;
+  return pacing && (matched ? queued : next_is_frame(fd));
 }
 
 // Shows or hides the layer, and how much (g_lock held, g_layer there).
@@ -395,7 +452,7 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
   ASurfaceTransaction* t = ASurfaceTransaction_create();
   if (buffer) {
     pthread_mutex_lock(&g_pace);
-    uintptr_t ticket = g_fling_end && mono_ns() < g_fling_end ? ++g_ticket : 0;
+    uintptr_t ticket = g_pace_end && mono_ns() < g_pace_end ? ++g_ticket : 0;
     g_pending = ticket;
     pthread_mutex_unlock(&g_pace);
     if (ticket) g_on_commit(t, (void*)ticket, on_commit);
@@ -405,6 +462,15 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
       *frame = (struct FrameRelease){.generation = g_generation, .seq = seq,
                                      .forward_fence = (flags & kDisplayReleaseFences) != 0};
       set(t, g_layer->control, buffer, fence, frame, on_buffer_release);
+      if (!g_on_screen) {
+        struct Shown* shown = calloc(1, sizeof *shown);
+        if (shown) {
+          shown->generation = g_generation;
+          shown->layer = g_layer;
+          ++g_layer->holds;
+          ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+        }
+      }
     } else {
       ASurfaceTransaction_setBuffer(t, g_layer->control, buffer, fence);
       struct Shown* shown = calloc(1, sizeof *shown);
@@ -416,10 +482,11 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
       ASurfaceTransaction_setOnComplete(t, shown, on_complete);
     }
     ASurfaceTransaction_setBufferTransparency(t, g_layer->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+    ASurfaceTransaction_setBufferDataSpace(t, g_layer->control, ADATASPACE_SRGB);
     ARect source = {0, 0, (int32_t)width, (int32_t)height};
     ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
     if (g_width > 0 && g_height > 0)
-      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, g_transform);
     g_on_screen = 1;
     g_on_screen_seq = seq;
     if (width != g_frame_width || height != g_frame_height) g_size_changed = 1;
@@ -439,20 +506,6 @@ static void forget_buffers(void) {
   }
 }
 
-// The app's end of a size change: DisplayLink.onFrameSize, on a thread of its own (this one
-// may not be the main one, and the panel's layout is the main one's business).
-static void tell_frame_size(void) {
-  JNIEnv* env = NULL;
-  if (!g_vm || !g_display_link || !g_on_frame_size) return;
-  if ((*g_vm)->GetEnv(g_vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK) {
-    if ((*g_vm)->AttachCurrentThread(g_vm, (void**)&env, NULL) != JNI_OK) return;
-    (*env)->CallStaticVoidMethod(env, g_display_link, g_on_frame_size);
-    (*g_vm)->DetachCurrentThread(g_vm);
-    return;
-  }
-  (*env)->CallStaticVoidMethod(env, g_display_link, g_on_frame_size);
-}
-
 static void serve(int fd) {
   pthread_mutex_lock(&g_lock);
   pthread_mutex_lock(&g_client_lock);
@@ -460,6 +513,7 @@ static void serve(int fd) {
   ++g_generation;
   pthread_mutex_unlock(&g_client_lock);
   g_on_screen = 0;
+  g_layer_shown = 0;
   send_showing();
   pthread_mutex_unlock(&g_lock);
   LOGI("display link: the host is here");
@@ -554,7 +608,7 @@ static void serve(int fd) {
         int64_t dt = mono_ns() - t0;
         if (dt > 0) g_hint_report_work(g_hint_session, dt);
       }
-      if (resized) tell_frame_size();
+      if (resized) tell_java(g_on_frame_size);
     } else {
       if (fence >= 0) close(fence);
       break;
@@ -567,7 +621,7 @@ static void serve(int fd) {
   // Wake workers holding a duplicate of this socket before we close the connection.
   shutdown(fd, SHUT_RDWR);
   pthread_mutex_unlock(&g_client_lock);
-  fling(0);
+  pace(0, 0, 0);
   if (g_layer && g_on_screen) {
     SetBufferWithRelease set = buffer_release_api();
     if (set) {
@@ -578,6 +632,7 @@ static void serve(int fd) {
     }
   }
   g_on_screen = 0;
+  g_layer_shown = 0;
   // The size stays: it is the guest's panel, which a new host draws the same, and a panel laid
   // out while no frame is coming (the app coming back to the front) reads it. The next frame is
   // news either way.
@@ -686,6 +741,10 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     g_on_frame_size = (*env)->GetStaticMethodID(env, cls, "onFrameSize", "()V");
     if (g_on_frame_size == NULL) (*env)->ExceptionClear(env);  // no such method: the panel stays as it is
   }
+  if (g_on_layer_shown == NULL) {
+    g_on_layer_shown = (*env)->GetStaticMethodID(env, cls, "onLayerShown", "()V");
+    if (g_on_layer_shown == NULL) (*env)->ExceptionClear(env);
+  }
   pthread_mutex_lock(&g_lock);
   // The parent the layer lies on: the view's own control (Android 14's bridge from
   // SurfaceView.getSurfaceControl()), else a host layer of ours on the window.
@@ -758,6 +817,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     }
     g_parent_owned = 0;
     g_on_screen = 0;
+    g_layer_shown = 0;
     if (new_parent) {
       ASurfaceControl* control = ASurfaceControl_create(new_parent, "iDroid panel");
       if (control) {
@@ -783,7 +843,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     }
     g_rate_set = 0;  // a new layer has no rate yet
   }
-  fling(0);
+  pace(0, 0, 0);
   send_showing();
   if (!g_started) {
     g_on_commit = dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setOnCommit");
@@ -798,10 +858,11 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
   pthread_mutex_unlock(&g_lock);
 }
 
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFling(JNIEnv* env, jclass cls, jlong wait_ns) {
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPacing(JNIEnv* env, jclass cls, jlong period_ns,
+                                                                   jlong duration_ns, jboolean drag) {
   (void)env;
   (void)cls;
-  if (g_on_commit) fling(wait_ns);
+  if (g_on_commit) pace(period_ns, duration_ns, drag);
 }
 
 // How many pictures a second the host sends at most.
@@ -824,19 +885,21 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* en
 
 // The panel's rectangle on the surface, in its pixels, and whether the panel is on.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, jclass cls, jint left, jint top,
-                                                                   jint width, jint height, jboolean on) {
+                                                                   jint width, jint height, jint quarter_turns,
+                                                                   jboolean on) {
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_lock);
   g_left = left, g_top = top, g_width = width, g_height = height;
+  g_transform = transform_for_quarter_turns(quarter_turns);
   g_shown = on;
-  if (!on) fling(0);
+  if (!on) pace(0, 0, 0);
   if (g_layer) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     if (g_on_screen && g_width > 0 && g_height > 0) {
       ARect source = {0, 0, (int32_t)g_frame_width, (int32_t)g_frame_height};
       ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
-      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, g_transform);
     }
     set_shown(t);
     ASurfaceTransaction_apply(t);
@@ -884,4 +947,14 @@ JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameSizeNative(JNIEnv
   jlong size = (jlong)g_frame_width << 32 | (jlong)g_frame_height;
   pthread_mutex_unlock(&g_lock);
   return size;
+}
+
+// Whether the layer's first transaction has completed on SurfaceFlinger.
+JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_onScreenNative(JNIEnv* env, jclass cls) {
+  (void)env;
+  (void)cls;
+  pthread_mutex_lock(&g_lock);
+  jboolean shown = g_layer_shown ? JNI_TRUE : JNI_FALSE;
+  pthread_mutex_unlock(&g_lock);
+  return shown;
 }

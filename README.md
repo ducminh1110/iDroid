@@ -56,7 +56,10 @@ emulation and no hypervisor: a small program, `ikernel`, stands in for Apple's X
   while internal listening services stay confined to loopback.
 - **Install `.ipa` apps.** Share an `.ipa` file to iDroid or open it with *"Install in
   iOS"* to install unencrypted builds onto the Home Screen. (App Store downloads are
-  encrypted and will not run.)
+  encrypted and will not run.) The same installer accepts IPA-format `.tipa` files.
+  For downloads inside iOS, install **iDroid Assistant** in Android settings
+  within iDroid, then share a file from Files to iDroid and confirm in iOS.
+  This does not provide TrollStore privileges.
 
 ## How it works
 
@@ -94,6 +97,9 @@ The in-app setup guide checks your device automatically. See
 
 1. Download the latest `iDroid-*.apk` from
    [Releases](https://github.com/tiann/iDroid/releases/latest), install it, and open it.
+   Untested builds of the latest code, made at every change, are the
+   [beta](https://github.com/tiann/iDroid/releases/tag/beta) pre-release; turn on
+   **Settings → Beta builds** to be offered them in the app.
 2. Follow the first-run setup guide:
    - **Check device:** checks processor, kernel, memory, storage, and GPU.
    - **Allow processes:** lifts Android's child-process ("phantom process") limit

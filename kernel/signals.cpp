@@ -3,6 +3,8 @@
 #include "signals.h"
 
 #include <asm/sigcontext.h>
+#include <climits>
+#include <cstdio>
 #include <cstdint>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -13,6 +15,7 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -569,9 +572,11 @@ int thread_resume_port(uint32_t port) {
 int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count) {
   ThreadHost* th = live_find(port);
   if (!th) return 4;
-  constexpr uint32_t kWords = 68;  // ARM_THREAD_STATE64_COUNT
+  constexpr uint32_t kWords = 68;   // ARM_THREAD_STATE64_COUNT
+  constexpr uint32_t kNeonWords = 132;  // ARM_NEON_STATE64_COUNT
   uint32_t head = flavor == 1 ? 2 : 0;
-  if ((flavor != 6 && flavor != 1) || *count < head + kWords) {
+  if (flavor == 17 ? *count < kNeonWords
+                   : ((flavor != 6 && flavor != 1) || *count < head + kWords)) {
     logf("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
     return 4;
   }
@@ -587,6 +592,25 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   }
   if (!uc) return 5;
   auto& m = uc->uc_mcontext;
+  if (flavor == 17) {  // ARM_NEON_STATE64: v0..v31, fpsr, fpcr, two zero pad words
+    fpsimd_context* fp = find_fpsimd(m);
+    if (!fp && uc == &th->fast_uc) {
+      // A fast svc's frame carries no fpsimd record: entry.S saved the registers in fast_q
+      // and the status/control pair beside it.
+      memcpy(out, th->fast_q, sizeof th->fast_q);
+      out[128] = th->fast_fpsr;
+      out[129] = th->fast_fpcr;
+    } else if (!fp) {
+      return 5;
+    } else {
+      memcpy(out, fp->vregs, sizeof fp->vregs);
+      out[128] = fp->fpsr;
+      out[129] = fp->fpcr;
+    }
+    out[130] = out[131] = 0;
+    *count = 132;
+    return 0;
+  }
   // arm_thread_state64: x0..x28, fp, lr, sp, pc, cpsr, flags (NO_PTRAUTH: plain pointers)
   uint64_t st[34];
   for (int i = 0; i < 29; ++i) st[i] = m.regs[i];
@@ -605,9 +629,176 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   return 0;
 }
 
+namespace {
+
+enum class ProcStat { kOk, kGone, kError };
+
+ProcStat read_proc_thread_stat(int32_t host_tid, uint64_t* user_us, uint64_t* sys_us, char* state) {
+  char path[64];
+  snprintf(path, sizeof path, "/proc/self/task/%d/stat", host_tid);
+  int fd;
+  do {
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+  } while (fd < 0 && errno == EINTR);
+  if (fd < 0) return (errno == ENOENT || errno == ESRCH) ? ProcStat::kGone : ProcStat::kError;
+  char buf[1024];
+  size_t total = 0;
+  int rerr = 0;
+  while (total < sizeof buf - 1) {
+    ssize_t n = read(fd, buf + total, sizeof buf - 1 - total);
+    if (n > 0) {
+      total += static_cast<size_t>(n);
+      continue;
+    }
+    if (n == 0) break;
+    if (errno == EINTR) continue;
+    rerr = errno;
+    break;
+  }
+  close(fd);
+  if (rerr != 0) return (rerr == ENOENT || rerr == ESRCH) ? ProcStat::kGone : ProcStat::kError;
+  if (total == 0) return ProcStat::kError;
+  buf[total] = 0;
+  // comm in (...) may contain spaces or ')': locate the last ')' before field 3 (state).
+  const char* rp = strrchr(buf, ')');
+  if (!rp) return ProcStat::kError;
+  char st = 0;
+  unsigned long long ut = 0, kt = 0;
+  if (sscanf(rp + 1, " %c %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu %llu", &st, &ut, &kt) != 3)
+    return ProcStat::kError;
+  long hz = sysconf(_SC_CLK_TCK);
+  if (hz <= 0) hz = 100;
+  const uint64_t h = static_cast<uint64_t>(hz);
+  auto ticks_to_us = [h](unsigned long long ticks) -> uint64_t {
+    return (ticks / h) * 1000000ull + ((ticks % h) * 1000000ull) / h;
+  };
+  *user_us = ticks_to_us(ut);
+  *sys_us = ticks_to_us(kt);
+  *state = st;
+  return ProcStat::kOk;
+}
+
+void read_proc_thread_comm(int32_t host_tid, char out[64]) {
+  memset(out, 0, 64);
+  char path[64];
+  snprintf(path, sizeof path, "/proc/self/task/%d/comm", host_tid);
+  int fd;
+  do {
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+  } while (fd < 0 && errno == EINTR);
+  if (fd < 0) return;
+  ssize_t n;
+  do {
+    n = read(fd, out, 63);
+  } while (n < 0 && errno == EINTR);
+  close(fd);
+  if (n <= 0) {
+    out[0] = 0;
+    return;
+  }
+  out[n] = 0;
+  while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) out[--n] = 0;
+}
+
+}  // namespace
+
+int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count) {
+  if (!out || !count) return 4;
+  ThreadHost* th = (port && g_tls_th &&
+                    __atomic_load_n(&g_tls_th->thread_port, __ATOMIC_ACQUIRE) == port)
+                       ? g_tls_th
+                       : live_find(port);
+  if (!th) return 4;  // KERN_INVALID_ARGUMENT
+
+  const bool self = (th == g_tls_th);
+  const int32_t host_tid = th->host_tid;
+  const uint64_t tsd = __atomic_load_n(&th->tsd, __ATOMIC_RELAXED);
+  const int32_t susp = load(&th->suspend_count);
+
+  if (flavor == 4) {  // THREAD_IDENTIFIER_INFO (6 words)
+    constexpr uint32_t kWords = 6;
+    if (*count < kWords) return 4;
+    if (!self && thread_gone(host_tid)) return 4;
+    uint64_t v[3] = {static_cast<uint64_t>(host_tid), tsd, 0};
+    memcpy(out, v, sizeof v);
+    // XNU's THREAD_IDENTIFIER_INFO does not overwrite *thread_info_outCnt on return.
+    return 0;
+  }
+
+  if (flavor != 3 && flavor != 5) {
+    ILOG(kMissing, "thread_info: flavor %d count %u", flavor, *count);
+    return 4;
+  }
+
+  const uint32_t need = flavor == 3 ? 10u : 28u;
+  if (*count < need) return 4;
+
+  uint64_t user_us = 0, sys_us = 0;
+  char st = 'R';
+  if (self) {
+    struct rusage ru{};
+    if (getrusage(RUSAGE_THREAD, &ru) == 0) {
+      auto tv_to_us = [](const struct timeval& tv) -> uint64_t {
+        if (tv.tv_sec < 0) return 0;
+        uint64_t u = tv.tv_usec > 0 ? static_cast<uint64_t>(tv.tv_usec) : 0;
+        return static_cast<uint64_t>(tv.tv_sec) * 1000000ull + u;
+      };
+      user_us = tv_to_us(ru.ru_utime);
+      sys_us = tv_to_us(ru.ru_stime);
+    } else {
+      struct timespec ts{};
+      if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 && ts.tv_sec >= 0) {
+        uint64_t ns = ts.tv_nsec > 0 ? static_cast<uint64_t>(ts.tv_nsec) : 0;
+        user_us = static_cast<uint64_t>(ts.tv_sec) * 1000000ull + ns / 1000ull;
+      }
+    }
+  } else {
+    ProcStat ps = read_proc_thread_stat(host_tid, &user_us, &sys_us, &st);
+    if (ps == ProcStat::kGone) return 4;  // KERN_INVALID_ARGUMENT
+    if (ps != ProcStat::kOk) return thread_gone(host_tid) ? 4 : 5;  // KERN_INVALID_ARGUMENT / KERN_FAILURE
+  }
+
+  int32_t run_state = 1;  // TH_STATE_RUNNING
+  if (susp > 0 || st == 'T' || st == 't') run_state = 2;       // TH_STATE_STOPPED
+  else if (!self && (st == 'S' || st == 'D')) run_state = 3;   // TH_STATE_WAITING
+
+  if (flavor == 3) {  // THREAD_BASIC_INFO (10 words)
+    auto split_tv = [](uint64_t us, int32_t* sec, int32_t* usec) {
+      uint64_t s = us / 1000000ull;
+      *sec = s > static_cast<uint64_t>(INT32_MAX) ? INT32_MAX : static_cast<int32_t>(s);
+      *usec = static_cast<int32_t>(us % 1000000ull);
+    };
+    int32_t info[10] = {};
+    split_tv(user_us, &info[0], &info[1]);
+    split_tv(sys_us, &info[2], &info[3]);
+    info[4] = 0;          // cpu_usage (placeholder)
+    info[5] = 1;          // POLICY_TIMESHARE
+    info[6] = run_state;  // run_state
+    info[7] = 0;          // flags
+    info[8] = susp;       // suspend_count
+    info[9] = 0;          // sleep_time (placeholder)
+    memcpy(out, info, sizeof info);
+    *count = 10;
+    return 0;
+  }
+
+  // THREAD_EXTENDED_INFO (28 words, 112 bytes): measured CPU times plus placeholder
+  // cpu_usage/sleep_time (0) and default Mach timeshare priorities (31/31/63).
+  uint8_t ext[112] = {};
+  uint64_t times_ns[2] = {user_us * 1000ull, sys_us * 1000ull};
+  int32_t meta[8] = {0, 1 /*POLICY_TIMESHARE*/, run_state, 0, 0, 31, 31, 63};
+  memcpy(ext, times_ns, 16);
+  memcpy(ext + 16, meta, 32);
+  read_proc_thread_comm(host_tid, reinterpret_cast<char*>(ext + 48));
+  memcpy(out, ext, sizeof ext);
+  *count = 28;
+  return 0;
+}
+
 void thread_retire() {
-  ThreadHost* th = current_thread();
+  ThreadHost* th = g_tls_th ? g_tls_th : current_thread();
   if (!th) return;
+  g_tls_th = nullptr;
   dump_signal_mask(SIG_BLOCK);
   live_remove(th);
   RetiredHold h;
@@ -671,6 +862,7 @@ ThreadHost* thread_prepare() {
   th->altstack_size = 0;
   th->altstack_flags = kDarwinSsDisable;
   th->can_restart = 0;
+  th->thread_port_key = 0;
   g_tls_th = th;
   live_add(th);
   stack_t ss{};
@@ -1045,6 +1237,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     signal(sig, SIG_DFL);
     return;
   }
+  proc::stay_if_ending();  // (nor does a fault of such a thread count)
   switch (sig) {
     case SIGSYS: {
       ThreadHost* th = current_thread();
@@ -1398,6 +1591,7 @@ void guest_signals_on_fork(ThreadHost* th) {
     th->pending_sigs = 0;
     th->has_sigsuspend_restore = 0;
     th->can_restart = 0;
+    th->thread_port_key = 0;
   }
 }
 
@@ -1429,6 +1623,7 @@ void guest_signals_on_exec(ThreadHost* th) {
     th->altstack_sp = 0;
     th->altstack_size = 0;
     th->altstack_flags = kDarwinSsDisable;
+    th->thread_port_key = 0;
   }
 }
 

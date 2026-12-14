@@ -39,6 +39,35 @@ class MapsReader {
     return false;
   }
 
+  // Streams every non-PROT_NONE mapping in [guest_lo, guest_hi) ending above `at` to `fn()`,
+  // returning true once a line at or past `guest_hi` is reached so reading can stop early.
+  template <typename Fn>
+  bool take_all(const char* text, size_t n, Fn&& fn) {
+    const char* end = text + n;
+    if (kept_) {
+      const char* nl = static_cast<const char*>(memchr(text, '\n', n));
+      const size_t more = nl ? static_cast<size_t>(nl - text) : n;
+      keep(text, more);
+      if (!nl) return false;
+      const size_t len = kept_;
+      kept_ = 0;
+      if (past_hi(line_, line_ + len)) return true;
+      if (line(line_, line_ + len)) fn(lo, hi, offset, prot, shared);
+      text = nl + 1;
+    }
+    while (text < end) {
+      const char* nl = static_cast<const char*>(memchr(text, '\n', static_cast<size_t>(end - text)));
+      if (!nl) {
+        keep(text, static_cast<size_t>(end - text));
+        return false;
+      }
+      if (past_hi(text, nl)) return true;
+      if (line(text, nl)) fn(lo, hi, offset, prot, shared);
+      text = nl + 1;
+    }
+    return false;
+  }
+
   uint64_t lo = 0, hi = 0, offset = 0;
   int prot = 0;  // as PROT_READ 1, PROT_WRITE 2, PROT_EXEC 4
   bool shared = false;
@@ -58,6 +87,10 @@ class MapsReader {
       else break;
     }
     return v;
+  }
+  bool past_hi(const char* p, const char* e) const {
+    const uint64_t a = hex(p, e);
+    return p < e && *p == '-' && a >= ghi_;
   }
   // "LO-HI PERM OFFSET ..."
   bool line(const char* p, const char* e) {

@@ -55,6 +55,8 @@ uint64_t semaphore_destroy(uint32_t name);
 uint64_t semaphore_signal(uint32_t name, bool all);
 // timeout_ns < 0: forever. Returns KERN_SUCCESS or KERN_OPERATION_TIMED_OUT.
 uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns);
+// How many threads are in semaphore_wait on it, asleep or about to be (tests/host); -1: no semaphore.
+int semaphore_waiters(uint32_t name);
 
 // Mach eventlinks: a pair of ends, a send right to each in the caller's space.
 void eventlink_create(uint32_t names[2]);
@@ -76,10 +78,18 @@ uint64_t eventlink_wait(uint32_t name, uint64_t* count, bool signal, int64_t tim
 // A new kernel-object port (thread, semaphore, ...) with a send right in the task's
 // space; returns its name.
 uint32_t kobject_port(mig::Kobj kind, uint64_t data);
+// A send right to the one port of the registry entry `node` (kernel/iokit.cpp's index); returns
+// its name, which a task that has one already keeps.
+uint32_t io_object_port(uint32_t node);
 // Ends the kernel object of this task that `name` stands for (a thread, a semaphore).
 void kobject_destroy(uint32_t name);
 // The kernel object behind a name (kNone if it is not one).
 mig::Kobj kobject_of(uint32_t name, uint64_t* data = nullptr);
+// Stable identity of an alive `kind` kernel object owned by this task behind `name` (0 if not).
+uint64_t kobject_key(uint32_t name, mig::Kobj kind);
+// Inserts a send right in this task's space to the alive `kind` kernel object identified
+// by `key` (returns its name, or 0 if it is no longer alive in this task).
+uint32_t kobject_copyout_send(uint64_t key, mig::Kobj kind);
 
 // mach_msg return codes.
 enum : uint32_t {

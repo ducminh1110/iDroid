@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.text.InputType;
@@ -30,7 +31,7 @@ import java.util.function.Supplier;
  */
 final class MacControls extends FrameLayout {
     // USB HID Keyboard/Keypad usage codes (page 0x07).
-    private static final int HID_RETURN = 0x28;
+    private static final int HID_RETURN = PanelLink.USAGE_RETURN;
     private static final int HID_ESCAPE = 0x29;
     private static final int HID_BACKSPACE = 0x2A;
     private static final int HID_TAB = 0x2B;
@@ -47,10 +48,13 @@ final class MacControls extends FrameLayout {
     private static final int HID_LCTRL = 0xE0;
     private static final int HID_LSHIFT = 0xE1;
     private static final int HID_LALT = 0xE2;
-    private static final int HID_LGUI = 0xE3;
-    private static final int HID_RALT = 0xE6;
-    private static final int HID_RGUI = 0xE7;
-    private static final String PREFS = "mac-controls", PREF_SWAP_ALT_CMD = "swap-alt-cmd";
+    private static final int HID_LGUI = MacKeyMap.HID_LGUI;
+    private static final int HID_RALT = MacKeyMap.HID_RALT;
+    private static final int HID_RGUI = MacKeyMap.HID_RGUI;
+    private static final int ALT_GUI_MASK =
+            (1 << (HID_LALT - HID_LCTRL)) | (1 << (HID_LGUI - HID_LCTRL))
+            | (1 << (HID_RALT - HID_LCTRL)) | (1 << (HID_RGUI - HID_LCTRL));
+    static final String PREFS = "mac-controls", PREF_SWAP_ALT_CMD = "swap-alt-cmd";
 
     private final Supplier<PanelLink> linkSupplier;
     private final InputSink inputSink;
@@ -60,6 +64,8 @@ final class MacControls extends FrameLayout {
     private TextView ctrlBtn, altBtn, cmdBtn, swapAltCmdBtn;
     private boolean ctrlLatched, altLatched, cmdLatched, swapAltCmd;
     private boolean keyboardOpen;
+    private int pressedModifiers;
+    private boolean hideOverlay, hardwareKeyboard;
     private Runnable onExternalToggle;
 
     MacControls(Context context, Supplier<PanelLink> linkSupplier) {
@@ -67,6 +73,7 @@ final class MacControls extends FrameLayout {
         this.linkSupplier = linkSupplier;
         this.swapAltCmd = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getBoolean(PREF_SWAP_ALT_CMD, false);
+        this.hideOverlay = MacDesktop.effectiveHideOverlay(MacDesktopPrefs.load(context));
 
         inputSink = new InputSink(context);
         addView(inputSink, new LayoutParams(1, 1, Gravity.TOP | Gravity.START));
@@ -168,7 +175,7 @@ final class MacControls extends FrameLayout {
     void setKeyboardOpen(boolean open) {
         keyboardOpen = open;
         keyBar.setVisibility(open ? VISIBLE : GONE);
-        toggleBtn.setVisibility(open ? GONE : VISIBLE);
+        updateToggleVisibility();
         InputMethodManager imm = getContext().getSystemService(InputMethodManager.class);
         if (open) {
             inputSink.requestFocus();
@@ -178,6 +185,36 @@ final class MacControls extends FrameLayout {
             if (imm != null) imm.hideSoftInputFromWindow(inputSink.getWindowToken(), 0);
             inputSink.clearFocus();
         }
+    }
+
+    /** Releases all latched and physically held modifier keys (e.g. on focus loss). */
+    void releaseAllModifiers() {
+        releaseLatchedModifiers();
+        int mask = pressedModifiers;
+        pressedModifiers = 0;
+        for (int i = 0; i < 8; i++) {
+            if ((mask & (1 << i)) != 0) sendHid(HID_LCTRL + i, false);
+        }
+    }
+
+    void reloadPrefs() {
+        swapAltCmd = getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(PREF_SWAP_ALT_CMD, false);
+        hideOverlay = MacDesktop.effectiveHideOverlay(MacDesktopPrefs.load(getContext()));
+        styleChip(swapAltCmdBtn, swapAltCmd);
+        updateToggleVisibility();
+    }
+
+    void updateHardwareKeyboard(Configuration cfg) {
+        hardwareKeyboard = cfg != null
+                && cfg.keyboard == Configuration.KEYBOARD_QWERTY
+                && cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO;
+        updateToggleVisibility();
+    }
+
+    private void updateToggleVisibility() {
+        boolean hide = keyboardOpen || (hideOverlay && hardwareKeyboard);
+        toggleBtn.setVisibility(hide ? GONE : VISIBLE);
     }
 
     /** Handles physical USB/Bluetooth keyboard KeyEvents. Returns true if consumed. */
@@ -198,12 +235,19 @@ final class MacControls extends FrameLayout {
         }
         if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) return false;
         boolean down = action == KeyEvent.ACTION_DOWN;
-        int usage = androidKeyToHid(code);
+        int usage = MacKeyMap.androidKeyCodeToHid(code);
+        if (usage == 0) usage = MacKeyMap.scanCodeToHid(e.getScanCode());
         if (usage != 0) {
-            if (swapAltCmd) usage = swapAltCmdUsage(usage);
-            if (down && e.getRepeatCount() > 0 && isModifier(usage)) return true;
+            if (swapAltCmd) usage = MacKeyMap.swapAltCmdUsage(usage);
+            boolean mod = MacKeyMap.isModifier(usage);
+            if (down && e.getRepeatCount() > 0 && mod) return true;
+            if (mod) {
+                int bit = 1 << (usage - HID_LCTRL);
+                if (down) pressedModifiers |= bit;
+                else pressedModifiers &= ~bit;
+            }
             sendHid(usage, down);
-            if (!down && !isModifier(usage)) releaseLatchedModifiers();
+            if (!down && !mod) releaseLatchedModifiers();
             return true;
         }
         if (down) {
@@ -234,6 +278,7 @@ final class MacControls extends FrameLayout {
 
     private void toggleSwapAltCmd() {
         releaseLatchedModifiers();
+        pressedModifiers &= ~ALT_GUI_MASK;
         sendHid(HID_LALT, false);
         sendHid(HID_LGUI, false);
         sendHid(HID_RALT, false);
@@ -242,16 +287,6 @@ final class MacControls extends FrameLayout {
         getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit().putBoolean(PREF_SWAP_ALT_CMD, swapAltCmd).apply();
         styleChip(swapAltCmdBtn, swapAltCmd);
-    }
-
-    private static int swapAltCmdUsage(int usage) {
-        switch (usage) {
-            case HID_LALT: return HID_LGUI;
-            case HID_LGUI: return HID_LALT;
-            case HID_RALT: return HID_RGUI;
-            case HID_RGUI: return HID_RALT;
-            default: return usage;
-        }
     }
 
     private void releaseLatchedModifiers() {
@@ -270,7 +305,7 @@ final class MacControls extends FrameLayout {
         sendHid(usage, true);
         sendHid(usage, false);
         if (shift) sendHid(HID_LSHIFT, false);
-        if (!isModifier(usage)) releaseLatchedModifiers();
+        if (!MacKeyMap.isModifier(usage)) releaseLatchedModifiers();
     }
 
     private void typeText(CharSequence text) {
@@ -319,63 +354,6 @@ final class MacControls extends FrameLayout {
             case '/': tapHid(0x38, false); break;
             case '?': tapHid(0x38, true); break;
             default: break;
-        }
-    }
-
-    private static boolean isModifier(int usage) {
-        return usage >= 0xE0 && usage <= 0xE7;
-    }
-
-    private static int androidKeyToHid(int code) {
-        if (code >= KeyEvent.KEYCODE_A && code <= KeyEvent.KEYCODE_Z) return 0x04 + (code - KeyEvent.KEYCODE_A);
-        if (code >= KeyEvent.KEYCODE_1 && code <= KeyEvent.KEYCODE_9) return 0x1E + (code - KeyEvent.KEYCODE_1);
-        if (code >= KeyEvent.KEYCODE_F1 && code <= KeyEvent.KEYCODE_F12) return 0x3A + (code - KeyEvent.KEYCODE_F1);
-        switch (code) {
-            case KeyEvent.KEYCODE_0: return 0x27;
-            case KeyEvent.KEYCODE_ENTER:
-            case KeyEvent.KEYCODE_NUMPAD_ENTER: return HID_RETURN;
-            case KeyEvent.KEYCODE_ESCAPE: return HID_ESCAPE;
-            case KeyEvent.KEYCODE_DEL: return HID_BACKSPACE;
-            case KeyEvent.KEYCODE_FORWARD_DEL: return HID_DELETE;
-            case KeyEvent.KEYCODE_TAB: return HID_TAB;
-            case KeyEvent.KEYCODE_SPACE: return HID_SPACE;
-            case KeyEvent.KEYCODE_MINUS: return 0x2D;
-            case KeyEvent.KEYCODE_EQUALS: return 0x2E;
-            case KeyEvent.KEYCODE_LEFT_BRACKET: return 0x2F;
-            case KeyEvent.KEYCODE_RIGHT_BRACKET: return 0x30;
-            case KeyEvent.KEYCODE_BACKSLASH: return 0x31;
-            case KeyEvent.KEYCODE_SEMICOLON: return 0x33;
-            case KeyEvent.KEYCODE_APOSTROPHE: return 0x34;
-            case KeyEvent.KEYCODE_GRAVE: return 0x35;
-            case KeyEvent.KEYCODE_COMMA: return 0x36;
-            case KeyEvent.KEYCODE_PERIOD: return 0x37;
-            case KeyEvent.KEYCODE_SLASH: return 0x38;
-            case KeyEvent.KEYCODE_CAPS_LOCK: return 0x39;
-            case KeyEvent.KEYCODE_DPAD_RIGHT: return HID_RIGHT;
-            case KeyEvent.KEYCODE_DPAD_LEFT: return HID_LEFT;
-            case KeyEvent.KEYCODE_DPAD_DOWN: return HID_DOWN;
-            case KeyEvent.KEYCODE_DPAD_UP: return HID_UP;
-            case KeyEvent.KEYCODE_MOVE_HOME: return HID_HOME;
-            case KeyEvent.KEYCODE_PAGE_UP: return HID_PGUP;
-            case KeyEvent.KEYCODE_MOVE_END: return HID_END;
-            case KeyEvent.KEYCODE_PAGE_DOWN: return HID_PGDN;
-            case KeyEvent.KEYCODE_CTRL_LEFT: return HID_LCTRL;
-            case KeyEvent.KEYCODE_SHIFT_LEFT: return HID_LSHIFT;
-            case KeyEvent.KEYCODE_ALT_LEFT: return HID_LALT;
-            case KeyEvent.KEYCODE_META_LEFT: return HID_LGUI;
-            case KeyEvent.KEYCODE_CTRL_RIGHT: return 0xE4;
-            case KeyEvent.KEYCODE_SHIFT_RIGHT: return 0xE5;
-            case KeyEvent.KEYCODE_ALT_RIGHT: return HID_RALT;
-            case KeyEvent.KEYCODE_META_RIGHT: return HID_RGUI;
-            case KeyEvent.KEYCODE_RO: return 0x87;
-            case KeyEvent.KEYCODE_KATAKANA_HIRAGANA: return 0x88;
-            case KeyEvent.KEYCODE_YEN: return 0x89;
-            case KeyEvent.KEYCODE_HENKAN:
-            case KeyEvent.KEYCODE_KANA: return 0x90;
-            case KeyEvent.KEYCODE_MUHENKAN:
-            case KeyEvent.KEYCODE_EISU: return 0x91;
-            case KeyEvent.KEYCODE_ZENKAKU_HANKAKU: return 0x35;
-            default: return 0;
         }
     }
 

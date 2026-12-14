@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Builds the GPU path's three parts into build/gpu (the sources: scripts/gpu-sources.sh).
-#   scripts/build-gpu.sh [lib] [bundle] [host] [record]     (default: lib bundle host)
+#   scripts/build-gpu.sh [lib] [bundle] [host] [record] [driver | shim]     (default: lib bundle host)
 #
 #   lib     reims-vgpu's host library for Android arm64, laid out as `cargo xtask dist` lays
 #           one out on Linux: build/gpu/dist/lib/libreims_vgpu.so, bin/reims-vgpu-compile (the
@@ -18,6 +18,8 @@
 #           ../lib, and beside the host, where an app's package has it).
 #   record  record-device (gpu/record), which writes the record of a device's answers that
 #           ikernel --gpu-record reads: build/gpu/host/bin/record-device.
+#   shim    libidroid_vulkan.so alone (with libadrenotools' hooks), in build/gpu/driver: what
+#           gpu-host --adapt loads, without Turnip (the driver part builds it too).
 #   driver  what gpu-host --driver takes, where the device's own driver is below metal2vulkan's
 #           floor (Qualcomm's for the Adreno 740: no shaderInt64): Mesa's Turnip built for Android
 #           on KGSL, libidroid_vulkan.so (gpu/host/vulkan_shim.c) and libadrenotools' hooks, in
@@ -177,7 +179,14 @@ logged() {
     }
 }
 
-build_driver() {
+shim_notices() {
+    echo "== libadrenotools"; cat "$GPU_SRC/libadrenotools/LICENSE"; echo
+    echo "== linkernsbypass (libadrenotools)"; cat "$GPU_SRC/libadrenotools/lib/linkernsbypass/LICENSE"; echo
+}
+
+# libidroid_vulkan.so (vulkan_shim.c, with vulkan_adapt.c) and libadrenotools' hooks, in
+# build/gpu/driver: what gpu-host --driver and --adapt load.
+build_shim() {
     local D=$GPU_OUT/driver A=$GPU_OUT/adrenotools
     mkdir -p "$D"
     logged "$A-cmake.log" cmake -S "$GPU_SRC/libadrenotools" -B "$A" -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -191,11 +200,22 @@ build_driver() {
     # libvulkan.so.1: gpu-host.cpp (use_driver) says why.
     "$CC_aarch64_linux_android" -std=c11 -O2 -Wall -Wextra -Werror -fPIC \
         -I "$GPU_SRC/libadrenotools/include" -c "$REPO/gpu/host/vulkan_shim.c" -o "$A/vulkan_shim.o"
-    "$CXX_aarch64_linux_android" -shared -o "$A/libidroid_vulkan.so" "$A/vulkan_shim.o" \
+    "$CC_aarch64_linux_android" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -fPIC \
+        -c "$REPO/gpu/host/vulkan_adapt.c" -o "$A/vulkan_adapt.o"
+    "$CXX_aarch64_linux_android" -shared -o "$A/libidroid_vulkan.so" "$A/vulkan_shim.o" "$A/vulkan_adapt.o" \
         -Wl,-soname,libvulkan.so.1 -Wl,--version-script,"$REPO/gpu/host/vulkan_shim.map" \
         -Wl,--exclude-libs,ALL "$A/libadrenotools.a" "$A/lib/linkernsbypass/liblinkernsbypass.a" \
         -landroid -ldl -llog -static-libstdc++
     "$NDK_BIN/llvm-strip" -o "$D/libidroid_vulkan.so" "$A/libidroid_vulkan.so"
+    # Rebuilding just the shim must keep the licenses of an existing Mesa build.
+    if [ ! -f "$D/libvulkan_freedreno.so" ] && [ ! -f "$D/libvulkan_panfrost.so" ]; then
+        shim_notices > "$D/LICENSES.txt"
+    fi
+}
+
+build_driver() {
+    local D=$GPU_OUT/driver
+    build_shim
     if [ -n "${TURNIP:-}" ]; then
         if [ ! -s "${TURNIP_NOTICES:-}" ]; then
             echo "TURNIP=$TURNIP needs TURNIP_NOTICES=FILE: its Mesa, and the copyright notices and terms of what is built into it" >&2
@@ -204,6 +224,15 @@ build_driver() {
         cp "$TURNIP" "$D/libvulkan_freedreno.so"
     else
         build_turnip "$D"
+    fi
+    if [ -n "${PANVK:-}" ]; then
+        if [ ! -s "${PANVK_NOTICES:-}" ]; then
+            echo "PANVK=$PANVK needs PANVK_NOTICES=FILE: its Mesa, and the copyright notices and terms of what is built into it" >&2
+            exit 1
+        fi
+        cp "$PANVK" "$D/libvulkan_panfrost.so"
+    else
+        rm -f "$D/libvulkan_panfrost.so"
     fi
     {
         if [ -n "${TURNIP:-}" ]; then
@@ -214,8 +243,11 @@ build_driver() {
             cat "$GPU_SRC/mesa/docs/license.rst"; echo
             turnip_notices
         fi
-        echo "== libadrenotools"; cat "$GPU_SRC/libadrenotools/LICENSE"; echo
-        echo "== linkernsbypass (libadrenotools)"; cat "$GPU_SRC/libadrenotools/lib/linkernsbypass/LICENSE"; echo
+        if [ -n "${PANVK:-}" ]; then
+            echo "== PanVK (libvulkan_panfrost.so), built elsewhere"
+            cat "$PANVK_NOTICES"; echo
+        fi
+        shim_notices
     } > "$D/LICENSES.txt"
     echo "built $D"
 }
@@ -299,7 +331,8 @@ for part in "$@"; do
         host) build_host ;;
         record) build_record ;;
         driver) build_driver ;;
-        *) echo "build-gpu.sh: no part '$part' (lib, bundle, bundle-mac, host, record, driver)" >&2; exit 2 ;;
+        shim) build_shim ;;
+        *) echo "build-gpu.sh: no part '$part' (lib, bundle, bundle-mac, host, record, driver, shim)" >&2; exit 2 ;;
     esac
 done
 

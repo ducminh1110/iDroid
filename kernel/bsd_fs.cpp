@@ -235,6 +235,17 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
     }
     closedir(dir);
     if (e) return e;
+  } else if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode) || S_ISCHR(st.st_mode) ||
+             S_ISBLK(st.st_mode)) {
+    // Not a file to read: the entry itself is what is copied. A folder that holds one - the
+    // installer's FIFO sits in the guest's /dev, and an app's temporary folder holds sockets -
+    // used to make the whole copy fail as "not supported", which is what a folder compressed
+    // in the Files app then reported. A device node needs the host's permission to make;
+    // without it the entry is left out rather than failing the copy of everything else.
+    if (S_ISFIFO(st.st_mode) ? mkfifo(dst, (st.st_mode & 07777) | 0600)
+                             : mknod(dst, (st.st_mode & (S_IFMT | 07777)) | 0600, st.st_rdev)) {
+      if (errno != EPERM) return d::err(errno);
+    }
   } else if (S_ISREG(st.st_mode)) {
     int in = open(src, O_RDONLY | O_CLOEXEC);
     if (in < 0) return d::err(errno);
@@ -244,8 +255,11 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
     static std::atomic<bool> g_ficlone_unsupported{false};
     bool cloned = false;
     if (!g_ficlone_unsupported.load(std::memory_order_relaxed)) {
+      // Android SELinux denies FICLONE on app_data_file / shell data mounts with EACCES
+      // (and seccomp filters may return EPERM), whereas bad fd modes return EBADF in VFS.
       if (ioctl(out, 0x40049409 /*FICLONE*/, in) == 0) cloned = true;
-      else if (errno == EOPNOTSUPP || errno == ENOTTY || errno == EINVAL || errno == ENOSYS)
+      else if (errno == EOPNOTSUPP || errno == ENOTTY || errno == EINVAL || errno == ENOSYS ||
+               errno == EACCES || errno == EPERM)
         g_ficlone_unsupported.store(true, std::memory_order_relaxed);
     }
     if (!cloned) {
@@ -772,6 +786,82 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
 }
 
 }  // namespace
+
+// The cache above, for the calls that learn of a file without asking for its attributes:
+// a directory read returns the inodes of a whole folder, and openbyid_np is what asks for
+// one of them by number afterwards (Foundation replaces a file in place that way, and the
+// Files app's zip of a folder is written that way).
+void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
+  record_inode_path(fsid, ino, guest_path);
+}
+
+// A last resort for fsgetpath: walk the volume's tree for the inode. The file it is asked
+// about is nearly always one an app is working in, so the walk starts at the containers and
+// the user's own folder rather than at the root of a volume that holds the whole system -
+// and it stops at a depth: a path that is deeper than this is not one a caller is naming.
+const char* mount_point(int32_t fsid);
+
+namespace {
+bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, uint64_t ino,
+                   char* out, size_t cap, int depth, int* budget) {
+  if (depth > 8 || *budget <= 0) return false;
+  // One volume's tree only: an object number names a file within the volume it was given for,
+  // and the same number names another file on another volume. A mount met below a root is
+  // another volume's, and neither what is found in it nor what is kept from it may be named
+  // with this fsid.
+  if (volume_dev(host_dir) != fsid) return false;
+  DIR* d = opendir(host_dir);
+  if (!d) return false;
+  bool found = false;
+  while (dirent* de = readdir(d)) {
+    // The budget is what the walk may look at, and a folder is looked into for each of its
+    // entries: taken once per folder it was counting folders, and a wide one went past it.
+    if (--*budget <= 0) break;
+    if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+    char h[path::kMax], g[path::kMax];
+    if (snprintf(h, sizeof h, "%s/%s", host_dir, de->d_name) >= static_cast<int>(sizeof h) ||
+        snprintf(g, sizeof g, "%s/%s", strcmp(guest_dir, "/") ? guest_dir : "", de->d_name) >= static_cast<int>(sizeof g))
+      continue;
+    struct stat st;
+    if (lstat(h, &st) != 0) continue;
+    record_inode_path(fsid, st.st_ino, g);
+    if (static_cast<uint64_t>(st.st_ino) == ino) {
+      snprintf(out, cap, "%s", g);
+      found = true;
+      break;
+    }
+    if (S_ISDIR(st.st_mode) && find_inode_at(h, g, fsid, ino, out, cap, depth + 1, budget)) {
+      found = true;
+      break;
+    }
+  }
+  closedir(d);
+  return found;
+}
+}  // namespace
+
+bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
+  // A caller names the volume with the fsid it was given, and only that volume's tree is
+  // searched: an answer from another volume is a path to a different file that happens to
+  // carry the same number, which is worse than no answer at all. A number that names no mount
+  // here names nothing to search - and cannot be one a caller was given, since every call that
+  // answers with an fsid (stat's st_dev, getattrlist's ATTR_CMN_FSID, statfs's f_fsid) answers
+  // with one of the mounts below.
+  if (ino <= 2) return false;
+  if (!mount_point(fsid)) return false;
+  // The places a caller's own files are: an app's containers, the user's folder. (Not
+  // /System, whose files no one replaces.)
+  static const char* const kRoots[] = {"/private/var/mobile", "/private/var/containers",
+                                       "/private/var/db", "/private/var/tmp", "/private/tmp"};
+  int budget = 4096;  // entries looked at, so that a miss is not a stall
+  for (const char* r : kRoots) {
+    char h[path::kMax];
+    if (path::resolve(r, true, h) != 0) continue;
+    if (find_inode_at(h, r, fsid, ino, out, cap, 0, &budget)) return true;
+    if (budget <= 0) break;
+  }
+  return false;
+}
 
 // Returns true if n is one of the calls here, with its result in *out.
 // The mount point of the volume with this fsid (nullptr: none).

@@ -9,6 +9,7 @@ import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.RouteInfo;
+import android.os.Build;
 import android.util.Log;
 
 import java.io.DataOutputStream;
@@ -88,6 +89,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             }
             if (!tmp.renameTo(file)) throw new IOException("Cannot publish IPv4 routes");
             writeDns(properties);
+            WifiLink.refresh();
         } catch (IOException e) {
             tmp.delete();
             file.delete();
@@ -102,11 +104,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     // fallback on devices where Android's dnsproxyd socket is not connectable from an
     // app UID (and there is no /etc/resolv.conf to fall back on).
     //
-    // Never published while Private DNS is active on the default network: the guest
-    // would query these servers in plaintext, bypassing the user's resolver policy
-    // (strict mode must fail rather than fall back to plaintext). The public API
-    // reports active-vs-not, not strict-vs-opportunistic, so active Private DNS
-    // withholds the list entirely.
+    // Publish an empty list on a network with strict or active opportunistic
+    // Private DNS so the guest cannot use a plaintext fallback there.
     private void writeDns(LinkProperties properties) {
         File dns = new File(file.getParentFile(), "network-dns");
         File tmp = new File(file.getParentFile(), "network-dns.tmp");
@@ -126,9 +125,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         }
     }
 
-    // isPrivateDnsActive arrived with Private DNS in API 28; below API 28 there is
-    // no Private DNS policy to respect.
     private static boolean privateDnsActive(LinkProperties properties) {
-        return Build.VERSION.SDK_INT >= 28 && properties.isPrivateDnsActive();
+        return Build.VERSION.SDK_INT >= 28
+                && (properties.getPrivateDnsServerName() != null || properties.isPrivateDnsActive());
     }
 }

@@ -39,6 +39,7 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -56,6 +57,7 @@ enum { kSpeaker, kActuator, kDeviceCount };  // the devices, as the arrays below
 #endif
 #define kSampleRate 48000.0
 #define kChannels 2
+#define kMaxSpeakerChannels 4
 #define kBytesPerFrame (kChannels * 2)
 // The device's clock: a time stamp every kPeriodFrames, counted from when IO started.
 #define kPeriodFrames 4800
@@ -103,7 +105,11 @@ static const AudioStreamBasicDescription kFormat = {
     .mBitsPerChannel = 32,
 };
 #else
-static const AudioStreamBasicDescription kFormat = {
+// iPad speaker DSP graphs (speaker_general) output 4 channels (two stereo pairs); iPhone uses 2.
+// The host audio link always carries 2-channel stereo PCM, so 4-channel output is downmixed
+// to stereo in DoIOOperation.
+static UInt32 gSpeakerChannels = kChannels;
+static AudioStreamBasicDescription gSpeakerFormat = {
     .mSampleRate = kSampleRate,
     .mFormatID = kAudioFormatLinearPCM,
     .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked,
@@ -113,6 +119,24 @@ static const AudioStreamBasicDescription kFormat = {
     .mChannelsPerFrame = kChannels,
     .mBitsPerChannel = 16,
 };
+
+static pthread_once_t gSpeakerFormatOnce = PTHREAD_ONCE_INIT;
+
+static void init_speaker_format(void) {
+  char machine[64] = {0};
+  size_t len = sizeof machine - 1;
+  if (sysctlbyname("hw.machine", machine, &len, NULL, 0) == 0 && strncmp(machine, "iPad", 4) == 0) {
+    gSpeakerChannels = 4;
+    gSpeakerFormat.mChannelsPerFrame = 4;
+    gSpeakerFormat.mBytesPerFrame = 4 * 2;
+    gSpeakerFormat.mBytesPerPacket = 4 * 2;
+  }
+}
+
+static const AudioStreamBasicDescription* speaker_format(void) {
+  pthread_once(&gSpeakerFormatOnce, init_speaker_format);
+  return &gSpeakerFormat;
+}
 
 // The actuator's: the same but for its one channel.
 static const AudioStreamBasicDescription kActuatorFormat = {
@@ -369,7 +393,7 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
   static const AudioObjectID kDevices[kDeviceCount] = {kObjDevice, kObjActuator};
   const int index = object == kObjActuator || object == kObjActuatorStream ? kActuator : kSpeaker;
   const CFStringRef uid = index == kActuator ? kActuatorUID : kDeviceUID;
-  const AudioStreamBasicDescription* format = index == kActuator ? &kActuatorFormat : &kFormat;
+  const AudioStreamBasicDescription* format = index == kActuator ? &kActuatorFormat : speaker_format();
   const UInt32 channels = format->mChannelsPerFrame;
   const AudioObjectID device[1] = {index == kActuator ? kObjActuator : kObjDevice};
   const AudioObjectID stream[1] = {index == kActuator ? kObjActuatorStream : kObjStream};
@@ -460,7 +484,7 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioDevicePropertyIsHidden: PUT(UInt32, 0);
         case kAudioDevicePropertyZeroTimeStampPeriod: PUT(UInt32, kPeriodFrames);
         case kAudioDevicePropertyPreferredChannelsForStereo: {
-          const UInt32 kLeftRight[2] = {1, channels};
+          const UInt32 kLeftRight[2] = {1, channels >= 2 ? 2 : 1};
           *outSize = sizeof kLeftRight;
           if (out) {
             if (inSize < sizeof kLeftRight) return kAudioHardwareBadPropertySizeError;
@@ -477,8 +501,18 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
             memset(layout, 0, size);
             layout->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
             layout->mNumberChannelDescriptions = channels;
-            layout->mChannelDescriptions[0].mChannelLabel = channels == 1 ? kAudioChannelLabel_Mono : kAudioChannelLabel_Left;
-            if (channels == 2) layout->mChannelDescriptions[1].mChannelLabel = kAudioChannelLabel_Right;
+            if (channels == 1) {
+              layout->mChannelDescriptions[0].mChannelLabel = kAudioChannelLabel_Mono;
+            } else {
+              static const AudioChannelLabel kLabels[kMaxSpeakerChannels] = {
+                  kAudioChannelLabel_Left,
+                  kAudioChannelLabel_Right,
+                  kAudioChannelLabel_LeftSurround,
+                  kAudioChannelLabel_RightSurround,
+              };
+              for (UInt32 i = 0; i < channels && i < kMaxSpeakerChannels; ++i)
+                layout->mChannelDescriptions[i].mChannelLabel = kLabels[i];
+            }
           }
           return kAudioHardwareNoError;
         }
@@ -698,7 +732,7 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
 #if IDROID_AUDIO_MAC
       const AudioStreamBasicDescription* own = &kFormat;
 #else
-      const AudioStreamBasicDescription* own = object == kObjActuatorStream ? &kActuatorFormat : &kFormat;
+      const AudioStreamBasicDescription* own = object == kObjActuatorStream ? &kActuatorFormat : speaker_format();
 #endif
       bool same = f->mSampleRate == own->mSampleRate && f->mFormatID == own->mFormatID &&
                   f->mFormatFlags == own->mFormatFlags && f->mChannelsPerFrame == own->mChannelsPerFrame &&
@@ -729,6 +763,9 @@ static ULONG Release(void* driver) {
 
 static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef host) {
   gHost = host;
+#if !IDROID_AUDIO_MAC
+  (void)speaker_format();
+#endif
   mach_timebase_info_data_t tb;
   mach_timebase_info(&tb);
   gHostTicksPerFrame = (1e9 / kSampleRate) * tb.denom / tb.numer;
@@ -749,8 +786,13 @@ static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
     pthread_t t;
     if (pthread_create(&t, NULL, volume_reader, NULL) == 0) pthread_detach(t);
   }
+#if IDROID_AUDIO_MAC
   os_log(gLog, "device '%{public}@', %.0f Hz, %d channels, 16-bit: %{public}s", kDeviceUID, kSampleRate, kChannels,
          gSpeaker >= 0 ? "ready" : "no /dev/idroid-audio, the sound goes nowhere");
+#else
+  os_log(gLog, "device '%{public}@', %.0f Hz, %u channels (-> %d ch out), 16-bit: %{public}s", kDeviceUID, kSampleRate,
+         gSpeakerChannels, kChannels, gSpeaker >= 0 ? "ready" : "no /dev/idroid-audio, the sound goes nowhere");
+#endif
   return kAudioHardwareNoError;
 }
 
@@ -848,6 +890,14 @@ static OSStatus BeginIOOperation(AudioServerPlugInDriverRef driver, AudioObjectI
   return kAudioHardwareNoError;
 }
 
+#if !IDROID_AUDIO_MAC
+static int16_t clamp_s16(int32_t v) {
+  if (v > 32767) return 32767;
+  if (v < -32768) return -32768;
+  return (int16_t)v;
+}
+#endif
+
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID device, AudioObjectID stream,
                               UInt32 client, UInt32 operation, UInt32 frames, const AudioServerPlugInIOCycleInfo* cycle,
                               void* mainBuffer, void* secondaryBuffer) {
@@ -883,9 +933,31 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
     done += chunk;
   }
 #else
-  // The mix, in the stream's format. A write that is not taken (nobody reads fast enough)
-  // is a cycle lost: this thread does not wait.
-  write(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);
+  if (!mainBuffer || frames == 0) return kAudioHardwareNoError;
+  if (gSpeakerChannels == kChannels) {
+    // The mix, in the stream's format. A write that is not taken (nobody reads fast enough)
+    // is a cycle lost: this thread does not wait.
+    write(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);
+  } else {
+    // Downmix 4-channel speaker DSP output to 2-channel stereo for /dev/idroid-audio.
+    // On 2-speaker iPads (e.g. iPad mini 6) the DSP graph writes stereo to channels 0/1
+    // and zeros to 2/3; summing pairs with saturation preserves full amplitude there and
+    // combines woofer/tweeter pairs on 4-speaker iPads without attenuation.
+    const int16_t* src = (const int16_t*)mainBuffer;
+    int16_t stereo[512 * kChannels];
+    UInt32 done = 0;
+    while (done < frames) {
+      UInt32 chunk = frames - done;
+      if (chunk > 512) chunk = 512;
+      const int16_t* in = src + (size_t)done * gSpeakerChannels;
+      for (UInt32 i = 0; i < chunk; ++i) {
+        stereo[i * 2 + 0] = clamp_s16((int32_t)in[i * 4 + 0] + (int32_t)in[i * 4 + 2]);
+        stereo[i * 2 + 1] = clamp_s16((int32_t)in[i * 4 + 1] + (int32_t)in[i * 4 + 3]);
+      }
+      if (write(gSpeaker, stereo, (size_t)chunk * kBytesPerFrame) < 0) break;
+      done += chunk;
+    }
+  }
 #endif
   return kAudioHardwareNoError;
 }

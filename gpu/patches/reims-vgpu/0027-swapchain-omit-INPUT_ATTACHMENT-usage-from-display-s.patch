@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cris <114834266+crisazas@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 01:23:00 -0600
+Subject: [PATCH] swapchain: omit INPUT_ATTACHMENT usage from display swapchain
+ images
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Host display swapchain drawables are only rendered by graphics::sink's own
+display shaders (present, cursor, overlay, display color), none of which
+reads the drawable as a framebuffer-fetch input attachment.
+
+Requesting VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT causes metal2vulkan's
+new_drawable_texture() on devices without VK_EXT_attachment_feedback_loop_layout
+to place swapchain images in VK_IMAGE_LAYOUT_GENERAL and route every display
+present pass through the own-inputs render pass form — which on Qualcomm
+Adreno activates adreno_two_subpasses (empty subpass 0 + BY_REGION dependency
++ subpass 1), forcing GMEM binning and doubling present pass GPU time
+(measured on Galaxy S25 / Adreno 830 at 2340x1080 RGBA8Unorm: 615.3 us ->
+296.7 us, -51.8%, 2.07x faster).
+
+Upstream-Status: Pending
+Signed-off-by: Cris <114834266+crisazas@users.noreply.github.com>
+---
+ crates/reims-vgpu-vulkan/src/swapchain.rs | 29 +++++++++++------------
+ 1 file changed, 14 insertions(+), 15 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/swapchain.rs b/crates/reims-vgpu-vulkan/src/swapchain.rs
+index d09a6de9270118971ef45ac74a9205735d30283e..4043d45da796ae970e17797cc81f2262ef82a508 100644
+--- a/crates/reims-vgpu-vulkan/src/swapchain.rs
++++ b/crates/reims-vgpu-vulkan/src/swapchain.rs
+@@ -17,9 +17,10 @@
+ //! take the usages of [`USAGE`] that the surface
+ //! lists (`supportedUsageFlags`), and no other ([`image_usage`]): Vulkan's create takes no usage
+ //! the surface does not list (`VUID-VkSwapchainCreateInfoKHR-presentMode-01427`). The input
+-//! attachment usage is one of them, taken on every surface that lists it, whatever the device:
+-//! with it rt can read a drawable as an input attachment of the pass that renders it, where the
+-//! device has no attachment feedback loop, rather than through an image of its own.
++//! attachment usage is deliberately omitted: only the host display's own shaders draw into a
++//! swapchain drawable (`graphics::sink`), and none reads it as an input attachment; requesting it
++//! would put the drawable in `VK_IMAGE_LAYOUT_GENERAL` and force the own-inputs (two-subpass on
++//! Adreno) render pass path on every display present.
+ //!
+ //! **Present mode.** Never one that tears, and never one that makes the guest wait: MAILBOX
+ //! where the surface offers it, with at least four images, so that taking an image rarely waits
+@@ -168,14 +169,12 @@ pub(crate) fn format_name(format: vk::Format) -> &'static str {
+     }
+ }
+ /// The usages a swapchain asks its images for, of those the surface supports ([`image_usage`]):
+-/// a colour attachment, transfers both ways, sampling, and an input attachment (the module doc,
+-/// "Making it").
++/// a colour attachment, transfers both ways, and sampling (the module doc, "Making it").
+ pub(crate) const USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+     vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw()
+         | vk::ImageUsageFlags::TRANSFER_SRC.as_raw()
+         | vk::ImageUsageFlags::TRANSFER_DST.as_raw()
+-        | vk::ImageUsageFlags::SAMPLED.as_raw()
+-        | vk::ImageUsageFlags::INPUT_ATTACHMENT.as_raw(),
++        | vk::ImageUsageFlags::SAMPLED.as_raw(),
+ );
+ 
+ /// The lock every call into the window system runs under (the module doc).
+@@ -451,8 +450,7 @@ pub(crate) fn present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
+ }
+ 
+ /// The usage of the images of a swapchain over a surface of `caps`: those of [`USAGE`] the
+-/// surface lists, the input attachment usage among them where it does (the module doc, "Making
+-/// it").
++/// surface lists (the module doc, "Making it").
+ pub(crate) fn image_usage(caps: &vk::SurfaceCapabilitiesKHR) -> vk::ImageUsageFlags {
+     caps.supported_usage_flags & USAGE
+ }
+@@ -560,10 +558,11 @@ mod tests {
+         assert_eq!(taken(&[]), None);
+     }
+ 
+-    /// The images take the input attachment usage where the surface lists it, and not where it
+-    /// does not; never a usage the surface does not list, nor one the swapchain does not ask
++    /// The images take only the usages in [`USAGE`] that the surface lists — never
++    /// `INPUT_ATTACHMENT`, never a usage the surface does not list, nor one the swapchain does not
++    /// ask for.
+     #[test]
+-    fn the_images_take_the_input_attachment_usage_where_the_surface_lists_it() {
++    fn the_images_omit_input_attachment_usage_even_when_listed() {
+         use vk::ImageUsageFlags as U;
+         // The usage taken of a surface listing `listed`, as bits: ash builds its flags without
+         // `Debug`.
+@@ -577,11 +576,11 @@ mod tests {
+         let plain = U::COLOR_ATTACHMENT | U::TRANSFER_SRC | U::TRANSFER_DST | U::SAMPLED;
+         let input = U::INPUT_ATTACHMENT;
+         assert_eq!(taken(plain), plain.as_raw());
+-        assert_eq!(taken(plain | input), (plain | input).as_raw());
+-        assert_eq!(taken(plain | input | U::STORAGE), (plain | input).as_raw());
++        assert_eq!(taken(plain | input), plain.as_raw());
++        assert_eq!(taken(plain | input | U::STORAGE), plain.as_raw());
+         let least = U::COLOR_ATTACHMENT;
+         assert_eq!(taken(least), least.as_raw());
+-        assert_eq!(taken(least | input), (least | input).as_raw());
++        assert_eq!(taken(least | input), least.as_raw());
+     }
+ 
+     /// A present is known complete once an image presented at it or after it is taken again, and
