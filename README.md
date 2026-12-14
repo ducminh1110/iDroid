@@ -159,14 +159,24 @@ the host's log is `/data/mac/gpu-host.log`. An image built locally with `docker 
 bundle: mount one built with `scripts/build-gpu.sh bundle-mac` on a Mac at
 `/opt/idroid/guest/reims-graphics.bundle`.
 
-**Not yet verified end to end:** the Linux GPU host starts and creates its device on llvmpipe
-here, but a macOS guest drawing through it in a container has not been run.
+**Verified on an 8-core arm64 Linux VM with no GPU** (Vulkan is Mesa's llvmpipe; the VM's
+virtio-gpu has no 3D, so there is no driver to pass in): the macOS install completes, the
+login window appears and the desktop draws at 1280x720 in the web viewer. The account is
+`darwin`, password `darwin` (the login window shows the hint). Run it with a terminal
+(`-t`, as above): with `docker run -d` and no `-t` the guest stops early in boot. In Compose
+set `tty: true`.
+
+Speed is the limit. With a still wallpaper the desktop moved at about 8 to 9 frames a second
+while something was animating (`frames` in `/api/status`, 1280x720). With a video wallpaper
+(the *Landscape* and *Dynamic* ones in Settings, such as Golden Gate Sunset) it fell to about
+1 frame a second, because macOS decodes the 4K HEVC video on the CPU: choose a still picture.
+`LP_NUM_THREADS` made no clear difference.
 
 (With Compose: `IDROID_DEVICE=MacBookAir10,1 docker compose up --build`.) The web viewer
 then shows a landscape desktop: the mouse (left, right and middle buttons), the scroll
 wheel and your keyboard (⌘ is the browser's Meta key) go to macOS; click the screen first
 so it has the keyboard focus. `IDROID_MAC_PANEL=WxH[@PPI]` changes the desktop's size
-(default `1920x1080@166`). macOS is young: expect daemons and apps that do not run.
+(default `1920x1080@166` with a `/dev/dri` render node, `1280x720@166` without). macOS is young: expect daemons and apps that do not run.
 Local IPSWs work too: put the *universal macOS* `*.ipsw` in `/data/mac/firmware`.
 
 ### Troubleshooting & bug reports

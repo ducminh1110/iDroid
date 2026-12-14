@@ -6,6 +6,7 @@ services:
       dockerfile: Dockerfile
     platform: linux/arm64
     init: true
+    tty: true   # observed: with no TTY the macOS guest stalls early in boot (cause not found)
     security_opt:
       - seccomp=unconfined
     ports:
