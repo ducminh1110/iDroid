@@ -169,6 +169,17 @@ notice.
    registers, plus the probe registering only `__TEXT`. Plan (M.md section 5): register the
    right code, switch the probe to `SYSTEM_MODE`, add a host Dispatcher in the shim, run dyld's
    entry blocks, route `svc #0x80` to `trap::dispatch`, stop at the first unimplemented call.
+3g. **Done, opt-in, measured:** the probe now registers the loader's trampoline page (address
+   computed like `kernel/loader.cpp:1016-1019`) and runs the translator with Stela's
+   `SYSTEM_MODE` profile (`0x79`: pointer authentication, AMX, system, system registers, full
+   system; accepted by the public API). Result on the real dyld: 4963 of 5000 blocks translate
+   at budget 5000 (was 4903) with 415 of them carrying a host-callback system exit; at
+   budgets 30000 and 200000 the reachable set is exhausted at 18804 blocks (113871 instructions),
+   18700 translated, 104 failed, 1425 with a system exit. Every previous failure group is
+   gone. Two words remain undecoded, `0xd5900040` and `0xd5940000` (debug-class
+   `msr`s, probably data decoded as code or never executed; not investigated). Nothing was
+   executed: a translated system instruction only means the block exits to a host callback
+   that does not exist yet.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

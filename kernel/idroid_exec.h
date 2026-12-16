@@ -65,6 +65,12 @@ int idroid_exec_runtime_create(const char* cache_dir, IdroidExecRuntime** out_ru
 #define IDROID_EXEC_FEATURE_RESIDENT_LOOPS         (1u << 7)
 #define IDROID_EXEC_FEATURE_CONTEXT                (1u << 8)
 #define IDROID_EXEC_FEATURE_LEAF                   (1u << 9)
+// Stela's Features::SYSTEM_MODE: FULL_SYSTEM | SYSTEM | SYSTEM_REGISTERS |
+// POINTER_AUTHENTICATION | AMX (stela-compiler/src/block/features.rs:50-54).
+#define IDROID_EXEC_FEATURE_SYSTEM_MODE                                            \
+  (IDROID_EXEC_FEATURE_POINTER_AUTHENTICATION | IDROID_EXEC_FEATURE_AMX |          \
+   IDROID_EXEC_FEATURE_SYSTEM | IDROID_EXEC_FEATURE_SYSTEM_REGISTERS |             \
+   IDROID_EXEC_FEATURE_FULL_SYSTEM)
 int idroid_exec_runtime_create_with_features(const char* cache_dir, uint32_t features,
                                              IdroidExecRuntime** out_runtime);
 void idroid_exec_runtime_destroy(IdroidExecRuntime* runtime);
@@ -118,7 +124,10 @@ typedef struct IdroidExecBlockInfo {
   uint32_t error_word;
   uint32_t has_error_word;
   uint32_t successor_count;
-  uint32_t reserved;
+  // Nonzero when the translated block ends in a System-class host-callback
+  // exit (Stela ExitKind::System, value 11) whose terminal instruction is a
+  // system-register/maintenance/trap operation rather than inline code.
+  uint32_t system_exit;
   uint64_t successors[16];
 } IdroidExecBlockInfo;
 

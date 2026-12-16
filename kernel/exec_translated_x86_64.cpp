@@ -333,7 +333,7 @@ struct DyldSegment {
 };
 
 bool parse_dyld_segments(const idroid::loader::Image& img, std::vector<DyldSegment>* segments,
-                         uint64_t* slide_out) {
+                         uint64_t* slide_out, uint64_t* tramp_out) {
   const uint8_t* hdr = reinterpret_cast<const uint8_t*>(img.mh);
   const idroid::macho::Header header = idroid::macho::parse_header(hdr);
   if (header.magic != idroid::macho::kMagic64 ||
@@ -384,6 +384,16 @@ bool parse_dyld_segments(const idroid::loader::Image& img, std::vector<DyldSegme
                  static_cast<unsigned long long>(img.mh));
     return false;
   }
+  // loader::map_macho computes aligned_total = vm::round_up(max(vmaddr+vmsize))
+  // over all LC_SEGMENT_64 entries and reserves slide+aligned_total through
+  // slide+aligned_total+kPage for the fast-svc trampoline page; emit_svc_trampoline
+  // writes kPage bytes there (kernel/loader.cpp:1003-1019,1064-1076).
+  uint64_t total = 0;
+  for (const DyldSegment& s : raw) {
+    const uint64_t seg_end = s.vmaddr + s.vmsize;
+    if (seg_end > total) total = seg_end;
+  }
+  *tramp_out = *slide_out + idroid::vm::round_up(total);
   for (const DyldSegment& s : raw) {
     if (!s.vmsize) continue;
     const uint64_t vmaddr = s.vmaddr + *slide_out;
@@ -409,6 +419,53 @@ bool parse_budget(const char* text, size_t* out) {
   return true;
 }
 
+const char* feature_names(uint32_t mask, char* buffer, size_t size) {
+  // Order and names match stela_compiler::block::Features::NAMES
+  // (stela-compiler/src/block/features.rs:60-71).
+  static const struct {
+    uint32_t bit;
+    const char* name;
+  } kNames[] = {
+      {IDROID_EXEC_FEATURE_CONTEXT, "context"},
+      {IDROID_EXEC_FEATURE_POINTER_AUTHENTICATION, "pointer-authentication"},
+      {IDROID_EXEC_FEATURE_CLOCK, "clock"},
+      {IDROID_EXEC_FEATURE_THREAD_REGISTERS, "thread-registers"},
+      {IDROID_EXEC_FEATURE_AMX, "amx"},
+      {IDROID_EXEC_FEATURE_SYSTEM, "system"},
+      {IDROID_EXEC_FEATURE_SYSTEM_REGISTERS, "system-registers"},
+      {IDROID_EXEC_FEATURE_FULL_SYSTEM, "full-system"},
+      {IDROID_EXEC_FEATURE_RESIDENT_LOOPS, "resident-loops"},
+      {IDROID_EXEC_FEATURE_LEAF, "leaf"},
+  };
+  buffer[0] = '\0';
+  size_t used = 0;
+  uint32_t left = mask;
+  for (const auto& entry : kNames) {
+    if (!(mask & entry.bit)) continue;
+    left &= ~entry.bit;
+    const size_t need = std::strlen(entry.name) + (used ? 1 : 0);
+    if (used + need + 1 > size) break;
+    if (used) buffer[used++] = '|';
+    std::memcpy(buffer + used, entry.name, std::strlen(entry.name));
+    used += std::strlen(entry.name);
+    buffer[used] = '\0';
+  }
+  if (left != 0) {
+    const size_t need = 8 + (used ? 1 : 0);
+    if (used + need + 1 <= size) {
+      if (used) buffer[used++] = '|';
+      std::memcpy(buffer + used, "unknown", 7);
+      used += 7;
+      buffer[used] = '\0';
+    }
+  }
+  if (used == 0) {
+    std::strncpy(buffer, "ordinary", size - 1);
+    buffer[size - 1] = '\0';
+  }
+  return buffer;
+}
+
 int run_dyld_probe(const char* root, size_t budget) {
   const auto probe_start = std::chrono::steady_clock::now();
   idroid::log_init();
@@ -421,8 +478,8 @@ int run_dyld_probe(const char* root, size_t budget) {
     return 1;
   }
   std::vector<DyldSegment> segments;
-  uint64_t slide = 0;
-  if (!parse_dyld_segments(dyld, &segments, &slide)) return 1;
+  uint64_t slide = 0, tramp = 0;
+  if (!parse_dyld_segments(dyld, &segments, &slide, &tramp)) return 1;
   if (segments.empty()) {
     std::fprintf(stderr, "dyld probe: mapped dyld has no segments\n");
     return 1;
@@ -436,16 +493,38 @@ int run_dyld_probe(const char* root, size_t budget) {
               static_cast<unsigned long long>(base),
               static_cast<unsigned long long>(end - base),
               static_cast<unsigned long long>(dyld.entry), segments.size());
+  // Count the loader's rewritten branches whose targets land in the trampoline
+  // page, to confirm the loader actually wrote it for this image.
+  size_t tramp_refs = 0;
+  for (const DyldSegment& s : segments) {
+    if (!(s.initprot & 4) || !s.filesize) continue;
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(s.vmaddr);
+    for (uint64_t off = 0; off + 4 <= s.filesize; off += 4) {
+      const uint32_t word = probe_read32(bytes + off);
+      if ((word & 0xfc000000u) != 0x14000000u) continue;
+      const int32_t imm26 =
+          static_cast<int32_t>(((word & 0x03ffffffu) << 6)) >> 6;
+      const int64_t delta = static_cast<int64_t>(imm26) * 4;
+      const uint64_t insn = s.vmaddr + off;
+      const uint64_t target = insn + static_cast<uint64_t>(delta);
+      if (target >= tramp && target < tramp + idroid::vm::kPage) ++tramp_refs;
+    }
+  }
+  std::printf("dyld_trampoline: base=0x%llx size=0x%llx branch_targets=%zu\n",
+              static_cast<unsigned long long>(tramp),
+              static_cast<unsigned long long>(idroid::vm::kPage), tramp_refs);
 
   IdroidExecRuntime* rt = nullptr;
-  constexpr uint32_t kProbeFeatures = IDROID_EXEC_FEATURE_POINTER_AUTHENTICATION;
+  constexpr uint32_t kProbeFeatures = IDROID_EXEC_FEATURE_SYSTEM_MODE;
   int rc = idroid_exec_runtime_create_with_features(nullptr, kProbeFeatures, &rt);
   if (rc != IDROID_EXEC_OK || rt == nullptr) {
     std::fprintf(stderr, "dyld probe: runtime create failed: rc=%d (%s)\n", rc,
                  idroid_exec_last_error());
     return 1;
   }
-  std::printf("translator_features: 0x%x (pointer-authentication)\n", kProbeFeatures);
+  char names[256];
+  std::printf("translator_features: 0x%x (%s)\n", kProbeFeatures,
+              feature_names(kProbeFeatures, names, sizeof names));
   int registered = 0;
   for (const DyldSegment& s : segments) {
     if (!(s.initprot & 4) || !s.filesize) continue;
@@ -461,8 +540,21 @@ int run_dyld_probe(const char* root, size_t budget) {
     }
     ++registered;
   }
+  if (tramp_refs != 0) {
+    rc = idroid_exec_register_code(rt, tramp, reinterpret_cast<const uint8_t*>(tramp),
+                                   static_cast<size_t>(idroid::vm::kPage));
+    if (rc != IDROID_EXEC_OK) {
+      std::fprintf(stderr, "dyld probe: register_code at trampoline %#llx+%#llx failed: rc=%d (%s)\n",
+                   static_cast<unsigned long long>(tramp),
+                   static_cast<unsigned long long>(idroid::vm::kPage), rc,
+                   idroid_exec_last_error());
+      idroid_exec_runtime_destroy(rt);
+      return 1;
+    }
+    ++registered;
+  }
   if (registered == 0) {
-    std::fprintf(stderr, "dyld probe: no executable segments to register\n");
+    std::fprintf(stderr, "dyld probe: no executable ranges to register\n");
     idroid_exec_runtime_destroy(rt);
     return 1;
   }
@@ -482,7 +574,7 @@ int run_dyld_probe(const char* root, size_t budget) {
   std::set<uint64_t> seen;
   queue.push_back(dyld.entry);
   seen.insert(dyld.entry);
-  size_t attempted = 0, translated = 0, failed = 0;
+  size_t attempted = 0, translated = 0, failed = 0, system_exits = 0;
   uint64_t total_instructions = 0;
   while (!queue.empty() && attempted < budget) {
     const uint64_t pc = queue.front();
@@ -493,6 +585,7 @@ int run_dyld_probe(const char* root, size_t budget) {
     if (rc == IDROID_EXEC_OK) {
       ++translated;
       total_instructions += info.source_bytes / 4;
+      if (info.system_exit != 0) ++system_exits;
       // Stela's static_successors include direct/conditional targets, the
       // conditional fallthrough, call targets and (return-address) call
       // continuations; follow every one of them in the BFS.
@@ -528,6 +621,7 @@ int run_dyld_probe(const char* root, size_t budget) {
   std::printf("blocks_translated: %zu\n", translated);
   std::printf("blocks_failed: %zu\n", failed);
   std::printf("arm64_instructions: %llu\n", static_cast<unsigned long long>(total_instructions));
+  std::printf("translated_blocks_with_system_exit: %zu\n", system_exits);
   std::printf("failure_groups:\n");
   for (const GroupRow& row : rows) {
     std::printf("  %zu  %s\n", row.stat.count, row.group.c_str());

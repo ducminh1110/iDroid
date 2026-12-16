@@ -662,7 +662,7 @@ pub struct IdroidExecBlockInfo {
     pub error_word: u32,
     pub has_error_word: u32,
     pub successor_count: u32,
-    pub reserved: u32,
+    pub system_exit: u32,
     pub successors: [u64; 16],
 }
 
@@ -675,7 +675,7 @@ fn empty_block_info() -> IdroidExecBlockInfo {
         error_word: 0,
         has_error_word: 0,
         successor_count: 0,
-        reserved: 0,
+        system_exit: 0,
         successors: [0; 16],
     }
 }
@@ -870,6 +870,7 @@ pub extern "C" fn idroid_exec_translate_block(
         }
         let mut info = empty_block_info();
         info.source_bytes = block.source_bytes as u64;
+        info.system_exit = u32::from(analysis.system_instruction.is_some());
         info.successor_count = successors.len() as u32;
         for (index, successor) in successors.iter().enumerate() {
             info.successors[index] = successor.target.0;
