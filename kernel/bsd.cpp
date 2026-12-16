@@ -2492,7 +2492,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       logf("ikernel: %s (pid %d %s) namespace %llu code %#llx: %s", bsd_name(n), proc::self_pid(), g_exe_path,
            (unsigned long long)a[n == B_abort_with_payload ? 0 : 1],
            (unsigned long long)a[n == B_abort_with_payload ? 1 : 2], str ? gstr(str) : "");
-      log_guest_frames(c.x()[29]);
+      log_guest_frames(guest::gpr(*c.uc, 29));
       log_crash_messages();
       proc::on_exit(6);
       _exit(134);

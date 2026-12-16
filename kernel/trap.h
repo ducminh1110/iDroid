@@ -15,6 +15,8 @@
 #include <sys/types.h>  // ssize_t; the arm64 build gets it through <ucontext.h>
 #endif
 
+#include "guest_ctx.h"
+
 namespace idroid {
 struct ThreadHost;
 }
@@ -24,11 +26,7 @@ namespace idroid::trap {
 struct Ctx {
   ucontext_t* uc;
   ThreadHost* th;
-#if defined(__aarch64__)
-  uint64_t* x() { return reinterpret_cast<uint64_t*>(uc->uc_mcontext.regs); }
-#else
-  uint64_t* x();
-#endif
+  uint64_t* x() { return guest::gpr_ptr(*uc); }
 };
 
 // A BSD result: err == 0 -> v0 (and v1 for the calls that return two values).

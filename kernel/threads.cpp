@@ -381,14 +381,11 @@ bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
 }
 
 void restart(trap::Ctx& c, const GuestRegs& r) {
-  auto& m = c.uc->uc_mcontext;
-#if defined(__aarch64__)
-  for (int i = 0; i < 31; ++i) m.regs[i] = 0;
-  for (int i = 0; i < 8; ++i) m.regs[i] = r.x[i];
-  m.regs[18] = r.x18;
-  m.sp = r.sp;
-  m.pc = r.pc;
-#endif
+  for (int i = 0; i < 31; ++i) guest::set_gpr(*c.uc, i, 0);
+  for (int i = 0; i < 8; ++i) guest::set_gpr(*c.uc, i, r.x[i]);
+  guest::set_gpr(*c.uc, 18, r.x18);
+  guest::set_sp(*c.uc, r.sp);
+  guest::set_pc(*c.uc, r.pc);
   c.th->tsd = r.x18;
   *reinterpret_cast<uint32_t*>(r.x18 + g_reg.mach_thread_self_offset) = c.th->thread_port;
 }
@@ -568,15 +565,15 @@ trap::Sys workq_kernreturn(trap::Ctx& c, const uint64_t* a) {
     }
     case 0x004:  // WQOPS_THREAD_RETURN: park; never returns to the caller
       if (!park_worker(c, 0, 0, false)) return trap::Sys::fail(darwin::EINVAL_);
-      return trap::Sys::ok(c.x()[0], c.x()[1]);  // keeps the new x0/x1
+      return trap::Sys::ok(guest::gpr(*c.uc, 0), guest::gpr(*c.uc, 1));  // keeps the new x0/x1
     case 0x100:  // WQOPS_THREAD_WORKLOOP_RETURN(eventlist, nevents)
       if (!park_worker(c, a[1], static_cast<int>(a[2]), false, true))
         return trap::Sys::fail(darwin::EINVAL_);
-      return trap::Sys::ok(c.x()[0], c.x()[1]);
+      return trap::Sys::ok(guest::gpr(*c.uc, 0), guest::gpr(*c.uc, 1));
     case 0x040:  // WQOPS_THREAD_KEVENT_RETURN(eventlist, nevents)
       if (!park_worker(c, a[1], static_cast<int>(a[2]), true))
         return trap::Sys::fail(darwin::EINVAL_);
-      return trap::Sys::ok(c.x()[0], c.x()[1]);
+      return trap::Sys::ok(guest::gpr(*c.uc, 0), guest::gpr(*c.uc, 1));
     case 0x010:  // QUEUE_NEWSPISUPP
     case 0x080:  // SET_EVENT_MANAGER_PRIORITY
     case 0x400:  // SETUP_DISPATCH

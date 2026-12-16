@@ -88,6 +88,12 @@ notice.
    preprocessed output of all 45 `.cpp` files is identical and `ikernel` links. Object
    compilation on x86_64 still fails on AArch64 inline asm in `commpage.cpp`, `counter.cpp`
    and `shm.cpp`, and the x86_64 tree does not link yet.
+2a. **Done:** `kernel/guest_ctx.h` puts accessors between the trap dispatcher and the host
+   `ucontext_t`; `trap.cpp`, `threads.cpp`, `loader.cpp` and `bsd.cpp` no longer touch
+   `uc_mcontext` directly, so `trap.cpp` now passes the x86_64 syntax check too. On arm64
+   the instructions of `threads.o`, `loader.o` and `bsd.o` are identical; `trap.o` has the
+   same size but different register allocation, so equivalence there was checked by booting
+   macOS and loading google.com, not by identical code.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

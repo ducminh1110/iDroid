@@ -24,9 +24,9 @@ namespace {
 // memory, which is this process's memory).
 void log_frames(int tid, const ucontext_t* uc) {
   char buf[1024];
-  int n = snprintf(buf, sizeof buf, "[%d]   from %#llx lr %#llx", tid, (unsigned long long)uc->uc_mcontext.pc,
-                   (unsigned long long)uc->uc_mcontext.regs[30]);
-  uint64_t fp = uc->uc_mcontext.regs[29];
+  int n = snprintf(buf, sizeof buf, "[%d]   from %#llx lr %#llx", tid,
+                   (unsigned long long)guest::pc(*uc), (unsigned long long)guest::gpr(*uc, 30));
+  uint64_t fp = guest::gpr(*uc, 29);
   for (int i = 0; i < 24 && !(fp & 7) && vm::range_in_guest(fp, 16); ++i) {
     uint64_t f[2];
     memcpy(f, reinterpret_cast<void*>(fp), 16);
@@ -58,26 +58,25 @@ static void call(ucontext_t* uc) {
   // Looking at the clock costs a third of the shortest traps: each thread does it at its first
   // one and then at every 16th.
   if (c.th && (c.th->traps++ & 15) == 0) commpage::quiescent_tick();
-  uint64_t* x = c.x();
-  uint64_t num = x[16];
+  uint64_t num = guest::gpr(*uc, 16);
   // The ARM time traps use a 32-bit call number in w16. The guest never sleeps.
   // XNU osfmk/mach/arm/traps.h: MACH_ARM_TRAP_ABSTIME and MACH_ARM_TRAP_CONTTIME.
   constexpr int32_t kArmAbsTime = -3, kArmContTime = -4;
   if (static_cast<int32_t>(num) == kArmAbsTime || static_cast<int32_t>(num) == kArmContTime) {
-    x[0] = commpage::absolute_time();
+    guest::set_gpr(*uc, 0, commpage::absolute_time());
     return;
   }
   if (num == 0x80000000ull) {  // platform call
-    switch (static_cast<uint32_t>(x[3])) {
+    switch (static_cast<uint32_t>(guest::gpr(*uc, 3))) {
       case 2:  // set cthread: the guest's TPIDRRO_EL0, which its code reads from x18
-        if (c.th) c.th->tsd = x[0];
-        x[18] = x[0];
+        if (c.th) c.th->tsd = guest::gpr(*uc, 0);
+        guest::set_gpr(*uc, 18, guest::gpr(*uc, 0));
         break;
       case 3:
-        x[0] = c.th ? c.th->tsd : x[18];
+        guest::set_gpr(*uc, 0, c.th ? c.th->tsd : guest::gpr(*uc, 18));
         break;
       default:
-        ILOG(kMissing, "platform call %llu", (unsigned long long)x[3]);
+        ILOG(kMissing, "platform call %llu", (unsigned long long)guest::gpr(*uc, 3));
         break;
     }
     return;
@@ -85,29 +84,29 @@ static void call(ucontext_t* uc) {
   if (static_cast<int64_t>(num) < 0) {
     int n = static_cast<int>(-static_cast<int64_t>(num));
     uint64_t a[9];
-    for (int i = 0; i < 9; ++i) a[i] = x[i];
+    for (int i = 0; i < 9; ++i) a[i] = guest::gpr(*uc, i);
     ILOG(kEnter, "[%d] > mach %s(%#llx, %#llx, %#llx, %#llx, %#llx, %#llx)", c.th ? c.th->host_tid : 0, mach_name(n),
-         (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)x[2],
-         (unsigned long long)x[3], (unsigned long long)x[4], (unsigned long long)x[5]);
+         (unsigned long long)guest::gpr(*uc, 0), (unsigned long long)guest::gpr(*uc, 1), (unsigned long long)guest::gpr(*uc, 2),
+         (unsigned long long)guest::gpr(*uc, 3), (unsigned long long)guest::gpr(*uc, 4), (unsigned long long)guest::gpr(*uc, 5));
     if (log_on(Log::kTrap) && log_on(Log::kCaller)) log_frames(c.th ? c.th->host_tid : 0, uc);
     uint64_t kr = mach(c, n, a);
     ILOG(kTrap, "[%d] mach %s(%#llx, %#llx, %#llx, %#llx) = %#llx", c.th ? c.th->host_tid : 0,
          mach_name(n), (unsigned long long)a[0], (unsigned long long)a[1],
          (unsigned long long)a[2], (unsigned long long)a[3], (unsigned long long)kr);
-    x[0] = kr;
+    guest::set_gpr(*uc, 0, kr);
     return;
   }
   int n = static_cast<int>(num);
-  const uint64_t orig_x0 = x[0];
-  const uint64_t orig_x16 = x[16];
-  const uint64_t orig_pstate = uc->uc_mcontext.pstate;
+  const uint64_t orig_x0 = guest::gpr(*uc, 0);
+  const uint64_t orig_x16 = guest::gpr(*uc, 16);
+  const uint64_t orig_pstate = guest::pstate(*uc);
   uint64_t a[9];
   if (n == 0) {
-    n = static_cast<int>(x[0]);
-    for (int i = 0; i < 8; ++i) a[i] = x[i + 1];
+    n = static_cast<int>(guest::gpr(*uc, 0));
+    for (int i = 0; i < 8; ++i) a[i] = guest::gpr(*uc, i + 1);
     a[8] = 0;
   } else {
-    for (int i = 0; i < 9; ++i) a[i] = x[i];
+    for (int i = 0; i < 9; ++i) a[i] = guest::gpr(*uc, i);
   }
   ILOG(kEnter, "[%d] > %s(%#llx, %#llx, %#llx, %#llx)", c.th ? c.th->host_tid : 0, bsd_name(n),
        (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3]);
@@ -117,17 +116,17 @@ static void call(ucontext_t* uc) {
     if (guest_sigreturn(c.th, uc, a[0], static_cast<int>(a[1]), &err)) {
       ILOG(kTrap, "[%d] sigreturn(%#llx, %#llx) -> pc %#llx", c.th ? c.th->host_tid : 0,
            (unsigned long long)a[0], (unsigned long long)a[1],
-           (unsigned long long)uc->uc_mcontext.pc);
+           (unsigned long long)guest::pc(*uc));
       return;
     }
     constexpr uint64_t kCarry = 1ull << 29;
     if (err) {
-      x[0] = static_cast<uint64_t>(err);
-      uc->uc_mcontext.pstate |= kCarry;
+      guest::set_gpr(*uc, 0, static_cast<uint64_t>(err));
+      guest::set_pstate(*uc, guest::pstate(*uc) | kCarry);
     } else {
-      x[0] = 0;
-      x[1] = 0;
-      uc->uc_mcontext.pstate &= ~kCarry;
+      guest::set_gpr(*uc, 0, 0);
+      guest::set_gpr(*uc, 1, 0);
+      guest::set_pstate(*uc, guest::pstate(*uc) & ~kCarry);
     }
     return;
   }
@@ -153,7 +152,7 @@ static void call(ucontext_t* uc) {
         case gen::B_sendto: case gen::B_sendto_nocancel:
         case gen::B_sendmsg: case gen::B_sendmsg_nocancel:
         case gen::B_flock:
-          c.th->restart_pc = uc->uc_mcontext.pc - 4;
+          c.th->restart_pc = guest::pc(*uc) - 4;
           c.th->restart_x0 = orig_x0;
           c.th->restart_x16 = orig_x16;
           c.th->restart_pstate = orig_pstate;
@@ -163,12 +162,12 @@ static void call(ucontext_t* uc) {
           break;
       }
     }
-    x[0] = static_cast<uint64_t>(r.err);
-    uc->uc_mcontext.pstate |= kCarry;
+    guest::set_gpr(*uc, 0, static_cast<uint64_t>(r.err));
+    guest::set_pstate(*uc, guest::pstate(*uc) | kCarry);
   } else {
-    x[0] = r.v0;
-    x[1] = r.v1;
-    uc->uc_mcontext.pstate &= ~kCarry;
+    guest::set_gpr(*uc, 0, r.v0);
+    guest::set_gpr(*uc, 1, r.v1);
+    guest::set_pstate(*uc, guest::pstate(*uc) & ~kCarry);
   }
 }
 
