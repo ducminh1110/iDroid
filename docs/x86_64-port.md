@@ -94,6 +94,14 @@ notice.
    the instructions of `threads.o`, `loader.o` and `bsd.o` are identical; `trap.o` has the
    same size but different register allocation, so equivalence there was checked by booting
    macOS and loading google.com, not by identical code.
+2b. **Done:** the full CMake build links an x86_64 `ikernel` (statically linked ELF). The arm64
+   asm in `commpage.cpp`, `counter.cpp` and `shm.cpp` has `clock_gettime` fallbacks off arm64
+   (stand-in counters only, not meant for guest use), and `kernel/exec_stub_x86_64.cpp`
+   supplies aborting stubs for the 52 symbols the skipped native-backend files used to
+   define. With no arguments it prints its usage line and exits 2. Against a root with a
+   dummy `/sbin/launchd` it stops at the first stub, `idroid::create_host_thread`: that is
+   where guest execution would start, and where the translated backend plugs in. On arm64
+   all 45 preprocessed sources are identical and the stub file is not compiled.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

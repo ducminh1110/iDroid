@@ -10,13 +10,24 @@ namespace {
 
 uint64_t cntfrq() {
   uint64_t f;
+#if defined(__aarch64__)
   asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
+#else
+  // The x86_64 counter is CLOCK_MONOTONIC in nanoseconds.
+  f = 1000000000ull;
+#endif
   return f;
 }
 
 uint64_t cntvct() {
   uint64_t v;
+#if defined(__aarch64__)
   asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+#else
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  v = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+#endif
   return v;
 }
 

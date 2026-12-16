@@ -34,7 +34,13 @@ void put(uint8_t* page, uint32_t off, T v) {
 
 uint64_t cntvct() {
   uint64_t v;
+#if defined(__aarch64__)
   asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+#else
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  v = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+#endif
   return v;
 }
 
@@ -123,7 +129,13 @@ void update_fast_time(bool allow) {
 void quiescent_tick() {
   const auto now = [] {
     uint64_t v;
+#if defined(__aarch64__)
     asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    v = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+#endif
     return v;
   };
   auto& counter = *reinterpret_cast<std::atomic<uint64_t>*>(g_shared->page + kQuiescentCounter);

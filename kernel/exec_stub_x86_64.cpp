@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// x86_64 is not a native-execution host yet: the arm64 execution backend
+// (entry.S, signals.cpp, isa_compat.cpp, avc.cpp, trap.cpp) is not built.
+// This file supplies aborting stubs for the symbols the portable kernel still
+// references, so the tree can compile, link and report its CLI errors.
+// Each stub prints "x86_64 host: <name> not implemented" and aborts.
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <pthread.h>
+#include <sys/types.h>
+#include <ucontext.h>
+
+#include "avc.h"
+#include "guest_ctx.h"
+#include "isa_compat.h"
+#include "signals.h"
+#include "trap.h"
+
+namespace {
+
+[[noreturn]] void not_implemented(const char* name) {
+  std::fprintf(stderr, "x86_64 host: %s not implemented\n", name);
+  std::fflush(stderr);
+  std::abort();
+}
+
+}  // namespace
+
+namespace idroid {
+namespace guest {
+
+uint64_t gpr(const ucontext_t&, int) { not_implemented("idroid::guest::gpr"); }
+void set_gpr(ucontext_t&, int, uint64_t) { not_implemented("idroid::guest::set_gpr"); }
+void set_pc(ucontext_t&, uint64_t) { not_implemented("idroid::guest::set_pc"); }
+void set_sp(ucontext_t&, uint64_t) { not_implemented("idroid::guest::set_sp"); }
+
+}  // namespace guest
+
+// Diagnostic knobs normally defined by signals.cpp; the CLI writes them before
+// reaching any guest execution.
+uint32_t g_probe_after = 2000;
+
+ThreadHost* current_thread() { not_implemented("idroid::current_thread"); }
+ThreadHost* thread_prepare() { not_implemented("idroid::thread_prepare"); }
+bool thread_registered(const ThreadHost*) { not_implemented("idroid::thread_registered"); }
+void thread_retire() { not_implemented("idroid::thread_retire"); }
+void threads_retired_reset() { not_implemented("idroid::threads_retired_reset"); }
+int thread_suspend_port(uint32_t) { not_implemented("idroid::thread_suspend_port"); }
+int thread_resume_port(uint32_t) { not_implemented("idroid::thread_resume_port"); }
+int thread_get_state_port(uint32_t, uint32_t, uint32_t*, uint32_t*) {
+  not_implemented("idroid::thread_get_state_port");
+}
+int thread_info_port(uint32_t, int32_t, uint32_t*, uint32_t*) {
+  not_implemented("idroid::thread_info_port");
+}
+void set_dispatchqueue_offset(uint64_t) { not_implemented("idroid::set_dispatchqueue_offset"); }
+
+int guest_sigaction(int, uint64_t, uint64_t) { not_implemented("idroid::guest_sigaction"); }
+int guest_sigprocmask(ThreadHost*, int, uint64_t, uint64_t) {
+  not_implemented("idroid::guest_sigprocmask");
+}
+int guest_sigsuspend(ThreadHost*, uint32_t) { not_implemented("idroid::guest_sigsuspend"); }
+int guest_sigaltstack(ThreadHost*, uint64_t, uint64_t) {
+  not_implemented("idroid::guest_sigaltstack");
+}
+bool guest_signal_is_caught(int) { not_implemented("idroid::guest_signal_is_caught"); }
+bool guest_signal_has_pending(ThreadHost*) { not_implemented("idroid::guest_signal_has_pending"); }
+bool guest_sigchld_autoreap() { not_implemented("idroid::guest_sigchld_autoreap"); }
+void guest_signals_set_mask(ThreadHost*, uint32_t) {
+  not_implemented("idroid::guest_signals_set_mask");
+}
+void guest_signals_reset_default(uint32_t) { not_implemented("idroid::guest_signals_reset_default"); }
+void guest_signals_on_fork(ThreadHost*) { not_implemented("idroid::guest_signals_on_fork"); }
+void guest_signals_on_exec(ThreadHost*) { not_implemented("idroid::guest_signals_on_exec"); }
+
+int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) {
+  not_implemented("idroid::create_host_thread");
+}
+
+void install_signal_handlers() { not_implemented("idroid::install_signal_handlers"); }
+void install_seccomp() { not_implemented("idroid::install_seccomp"); }
+void log_guest_frames(uint64_t) { not_implemented("idroid::log_guest_frames"); }
+void log_crash_messages() { not_implemented("idroid::log_crash_messages"); }
+void probe_add(uint64_t, int, int, int64_t, int64_t) { not_implemented("idroid::probe_add"); }
+void poke_add(uint64_t, uint32_t) { not_implemented("idroid::poke_add"); }
+void probes_enable(bool) { not_implemented("idroid::probes_enable"); }
+bool probes_configured() { not_implemented("idroid::probes_configured"); }
+void probes_before_fork() { not_implemented("idroid::probes_before_fork"); }
+void probes_after_fork() { not_implemented("idroid::probes_after_fork"); }
+
+namespace isa_compat {
+
+void note_image(uint64_t, uint64_t) { not_implemented("idroid::isa_compat::note_image"); }
+void note_copy(uint64_t, uint64_t, uint64_t) { not_implemented("idroid::isa_compat::note_copy"); }
+void forget(uint64_t, uint64_t) { not_implemented("idroid::isa_compat::forget"); }
+void forget_all() { not_implemented("idroid::isa_compat::forget_all"); }
+void reset_after_fork() { not_implemented("idroid::isa_compat::reset_after_fork"); }
+const uint64_t* generic_key() { not_implemented("idroid::isa_compat::generic_key"); }
+void set_pacga_stubs(bool) { not_implemented("idroid::isa_compat::set_pacga_stubs"); }
+bool pacga_stubs() { not_implemented("idroid::isa_compat::pacga_stubs"); }
+
+}  // namespace isa_compat
+
+namespace trap {
+
+const char* bsd_name(int) { not_implemented("idroid::trap::bsd_name"); }
+const char* mach_name(int) { not_implemented("idroid::trap::mach_name"); }
+[[noreturn]] void guest_crashed(int) { not_implemented("idroid::trap::guest_crashed"); }
+
+}  // namespace trap
+
+}  // namespace idroid
+
+// avc.cpp is skipped on x86_64; no portable file references these yet, but keep
+// them as aborting stubs for completeness of the backend surface.
+namespace idroid::avc {
+
+int create(unsigned, void*, void**) { not_implemented("idroid::avc::create"); }
+int create_hevc(unsigned, void*, void**) { not_implemented("idroid::avc::create_hevc"); }
+int mac_create_session(void*, void*, void*, void*, void*, void*, void*) {
+  not_implemented("idroid::avc::mac_create_session");
+}
+
+}  // namespace idroid::avc
+
+extern "C" {
+
+void idroid_enter_guest_regs(const uint64_t*) {
+  not_implemented("idroid_enter_guest_regs");
+}
+void idroid_fast_svc_entry() { not_implemented("idroid_fast_svc_entry"); }
+int idroid_guest_store32(void*, uint32_t) { not_implemented("idroid_guest_store32"); }
+int idroid_guest_cas32(uint32_t*, uint32_t*, uint32_t) {
+  not_implemented("idroid_guest_cas32");
+}
+
+}  // extern "C"

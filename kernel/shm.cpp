@@ -15,6 +15,9 @@
 #include <cstring>
 #include <new>
 #include <ctime>
+#if defined(__x86_64__)
+#include <thread>
+#endif
 
 #include "commpage.h"
 #include "log.h"
@@ -123,7 +126,13 @@ bool leave_outer_lock() {
 
 inline uint64_t ticks() {
   uint64_t t;
+#if defined(__aarch64__)
   asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+#else
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  t = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+#endif
   return t;
 }
 inline uint64_t tick_rate() { return commpage::host_frequency(); }
@@ -168,7 +177,11 @@ void Lock::lock() {
       }();
       uint64_t t0 = ticks();
       do {
+#if defined(__aarch64__)
         asm volatile("yield");
+#else
+        std::this_thread::yield();
+#endif
         v = s_.load(std::memory_order_relaxed);
       } while ((v & kTid) != 0 && ticks() - t0 < kLimit);
       continue;
