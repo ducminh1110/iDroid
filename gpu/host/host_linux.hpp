@@ -23,4 +23,5 @@ class DisplayOut {
   uint32_t height() const { return 0; }
   bool showing() { return false; }
   void note_presented() {}
+  void hide() {}
 };
