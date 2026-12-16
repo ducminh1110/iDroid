@@ -155,6 +155,20 @@ notice.
    a barrier-class word `0xd5033fdf`, and words that look like Memory Tagging Extension
    instructions (`0x9ac81008`-style, `0xd9200800`-style). ikernel's native backend handles
    some of these in `kernel/isa_compat.cpp`; the translated backend has no equivalent yet.
+3f. **Analysis (agent M, spot-checked; nothing run):** the 19 words dyld's probe could not
+   decode are `mrs`/`msr` of `CNTVCTSS_EL0` and of three Apple implementation-defined registers
+   (`S3_3_C4_C0_3`, `S3_6_C15_C1_5`, `S3_4_C15_C10_6`), `isb`, `msr TCO`, `dc zva`, and Memory
+   Tagging `irg`/`stg`/`ldg`. Natively, `kernel/signals.cpp` `emulate_sysreg` (:1176-1194) fakes
+   the two Apple registers on SIGILL and `S3_3_C4_C0_3` is not handled at all. Stela has a
+   public host-callback route: `Features::SYSTEM`/`SYSTEM_REGISTERS` (or `SYSTEM_MODE`, which
+   also includes pointer authentication) with `BlockRuntime::run_with_system` and a
+   `system::execution::Dispatcher`; the public API has no run method that supplies both a
+   pointer-authentication context and a Dispatcher, so SYSTEM_MODE is the candidate profile.
+   The 'pc is not inside registered code' failures are the loader's rewritten `svc #0x80`
+   sites (167 of them) branching to a thunk page at `0x10416c000`, which the probe never
+   registers, plus the probe registering only `__TEXT`. Plan (M.md section 5): register the
+   right code, switch the probe to `SYSTEM_MODE`, add a host Dispatcher in the shim, run dyld's
+   entry blocks, route `svc #0x80` to `trap::dispatch`, stop at the first unimplemented call.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
