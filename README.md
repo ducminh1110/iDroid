@@ -172,11 +172,43 @@ login window appears and the desktop draws at 1280x720 in the web viewer. The ac
 (`-t`, as above): with `docker run -d` and no `-t` the guest stops early in boot. In Compose
 set `tty: true`.
 
-Speed is the limit. With a still wallpaper the desktop moved at about 8 to 9 frames a second
-while something was animating (`frames` in `/api/status`, 1280x720). With a video wallpaper
-(the *Landscape* and *Dynamic* ones in Settings, such as Golden Gate Sunset) it fell to about
-1 frame a second, because macOS decodes the 4K HEVC video on the CPU: choose a still picture.
-`LP_NUM_THREADS` made no clear difference.
+Safari opens google.com: macOS reaches the internet through the host, because the guest's
+sockets are the host's. For that macOS needs a network service, which the `idroid-dns` helper
+publishes (`guest/dns/idroid-dns.c`; Xcode builds it, so the Docker workflow takes the one
+in tiann/iDroid's v0.9 release APK, checks its SHA-256 and puts it in the image). Without it
+Safari says "You Are Not Connected to the Internet".
+
+Speed is the limit (8 arm64 cores, Mesa llvmpipe, 1280x720; `frames` in `/api/status`, counted
+for 8 to 10 s while a script scrolled Safari or dragged its window with the button down):
+
+| | frames a second |
+| --- | --- |
+| video wallpaper (Golden Gate Sunset), animating | about 1 |
+| still wallpaper, animating | 8 to 9 |
+| Safari open, window drag, Reduce Transparency off | 2 |
+| Safari open, window drag, Reduce Transparency on | 5 to 11 |
+| no window open, drag, Reduce Transparency on | 24 |
+| Safari scroll | 8 |
+
+Choose a still picture for the wallpaper (the *Landscape* and *Dynamic* ones in Settings
+decode 4K HEVC video on the CPU). `fwprep` turns Reduce Transparency on once per root, which
+makes the menu bar and Dock opaque and cuts WindowServer's blurs (about 45 render passes per
+composite before, about 10 after the upstream changes); a later choice in System Settings is
+kept. `LP_NUM_THREADS` (0, 4, 8), pinning `gpu-host` to 2 or 4 cores and keeping every core
+busy made no clear difference. While it ran, the GPU was nearly idle and the CPU was not
+saturated; most of `gpu-host`'s time was in futex wake-ups (a profile of the symbolized build:
+kernel 31 %, libc 27 %, the Vulkan driver 14 %, `libreims_vgpu` 10 %), so the limit may be
+per-render-pass latency in this VM. That is a guess, not shown. A boot to the login window
+takes about 22 s on a clean start.
+
+Guest code that needs an Armv8.5 instruction the host lacks is emulated by `ikernel`
+(`kernel/isa_compat.cpp`): on a Neoverse-N1 host macOS 27's WebKit WebContent executes
+FRINT32Z and its relatives (FEAT_FRINTTS) and died with SIGILL without it.
+
+**Without Docker.** `scripts/linux-native.sh extract IMAGE` copies the executables out of
+the image and `scripts/linux-native.sh start` runs `docker/entrypoint.sh` straight on the
+host (as root, with the volume in `~/idroid-native/data`); `stop` ends it. The web viewer
+listens on every address and has no authentication.
 
 (With Compose: `IDROID_DEVICE=MacBookAir10,1 docker compose up --build`.) The web viewer
 then shows a landscape desktop: the mouse (left, right and middle buttons), the scroll
