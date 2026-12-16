@@ -14,7 +14,7 @@ use std::ptr;
 use std::slice;
 
 use stela_compiler::block::{
-    MAX_BLOCK_INSTRUCTIONS, SynchronousTrap, TrapKind, analyze_and_plan,
+    BlockProfile, Features, MAX_BLOCK_INSTRUCTIONS, SynchronousTrap, TrapKind, analyze_and_plan,
 };
 use stela_compiler::{
     CompileErrorKind, GuestAddress, GuestState, Options, UnsupportedReason,
@@ -41,6 +41,36 @@ pub const IDROID_EXEC_TRAP_BRK: u32 = 2;
 pub const IDROID_EXEC_MEM_READ: u32 = 1;
 pub const IDROID_EXEC_MEM_WRITE: u32 = 2;
 pub const IDROID_EXEC_MEM_EXEC: u32 = 4;
+
+// Bit positions match stela_compiler::block::Features constants.
+const FEATURE_TABLE: [(u32, Features); 10] = [
+    (1 << 0, Features::POINTER_AUTHENTICATION),
+    (1 << 1, Features::CLOCK),
+    (1 << 2, Features::THREAD_REGISTERS),
+    (1 << 3, Features::AMX),
+    (1 << 4, Features::SYSTEM),
+    (1 << 5, Features::SYSTEM_REGISTERS),
+    (1 << 6, Features::FULL_SYSTEM),
+    (1 << 7, Features::RESIDENT_LOOPS),
+    (1 << 8, Features::CONTEXT),
+    (1 << 9, Features::LEAF),
+];
+
+fn features_from_mask(mask: u32) -> Result<Features, &'static str> {
+    let known = FEATURE_TABLE
+        .iter()
+        .fold(0u32, |bits, (bit, _)| bits | *bit);
+    if mask & !known != 0 {
+        return Err("features has unknown bits");
+    }
+    let mut features = Features::NONE;
+    for (bit, feature) in FEATURE_TABLE {
+        if mask & bit != 0 {
+            features = features.union(feature);
+        }
+    }
+    Ok(features)
+}
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("").expect("empty CString"));
@@ -162,63 +192,88 @@ fn fill_trap_stop(stop: &mut IdroidExecStop, trap: &SynchronousTrap, blocks: usi
     reason
 }
 
+fn runtime_create_impl(
+    cache_dir: *const c_char,
+    feature_mask: u32,
+    out_runtime: *mut *mut IdroidExecRuntime,
+) -> i32 {
+    if out_runtime.is_null() {
+        return invalid("out_runtime is null");
+    }
+    // SAFETY: out_runtime was checked non-null and points to caller storage.
+    unsafe { *out_runtime = ptr::null_mut() };
+
+    let features = match features_from_mask(feature_mask) {
+        Ok(features) => features,
+        Err(message) => return invalid(message),
+    };
+    let profile = BlockProfile::new(features);
+    let target = stela_compiler::TargetCpu::detect();
+    if let Err(error) = Options::new(profile, target).validate() {
+        return engine_error(format_args!("unsupported runtime profile: {error}"));
+    }
+
+    let explicit = if cache_dir.is_null() {
+        None
+    } else {
+        // SAFETY: caller passes a NUL-terminated string for the duration of the call.
+        let text = match unsafe { CStr::from_ptr(cache_dir) }.to_str() {
+            Ok(text) => text,
+            Err(_) => return invalid("cache_dir is not valid UTF-8"),
+        };
+        if text.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(text))
+        }
+    };
+
+    let (path, owned) = match explicit {
+        Some(path) => (path, false),
+        None => {
+            let id = NEXT_CACHE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (
+                PathBuf::from(format!(
+                    ".idroid-exec-cache-{}-{}",
+                    std::process::id(),
+                    id
+                )),
+                true,
+            )
+        }
+    };
+    if let Err(error) = std::fs::create_dir_all(&path) {
+        return engine_error(format_args!("create cache directory {:?}: {error}", path));
+    }
+
+    let runtime = BlockRuntime::new_with_profile(1, path.clone(), profile);
+    let handle = Box::new(IdroidExecRuntime {
+        runtime,
+        memory: Vec::new(),
+        cache_dir: path,
+        cache_owned: owned,
+        codes: Vec::new(),
+    });
+    // SAFETY: handle is a fresh heap allocation whose ownership moves to the caller.
+    unsafe { *out_runtime = Box::into_raw(handle) };
+    IDROID_EXEC_OK
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn idroid_exec_runtime_create(
     cache_dir: *const c_char,
     out_runtime: *mut *mut IdroidExecRuntime,
 ) -> i32 {
-    ffi(|| {
-        if out_runtime.is_null() {
-            return invalid("out_runtime is null");
-        }
-        // SAFETY: out_runtime was checked non-null and points to caller storage.
-        unsafe { *out_runtime = ptr::null_mut() };
+    ffi(|| runtime_create_impl(cache_dir, 0, out_runtime))
+}
 
-        let explicit = if cache_dir.is_null() {
-            None
-        } else {
-            // SAFETY: caller passes a NUL-terminated string for the duration of the call.
-            let text = match unsafe { CStr::from_ptr(cache_dir) }.to_str() {
-                Ok(text) => text,
-                Err(_) => return invalid("cache_dir is not valid UTF-8"),
-            };
-            if text.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(text))
-            }
-        };
-
-        let (path, owned) = match explicit {
-            Some(path) => (path, false),
-            None => {
-                let id = NEXT_CACHE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                (
-                    PathBuf::from(format!(
-                        ".idroid-exec-cache-{}-{}",
-                        std::process::id(),
-                        id
-                    )),
-                    true,
-                )
-            }
-        };
-        if let Err(error) = std::fs::create_dir_all(&path) {
-            return engine_error(format_args!("create cache directory {:?}: {error}", path));
-        }
-
-        let runtime = BlockRuntime::new(1, path.clone());
-        let handle = Box::new(IdroidExecRuntime {
-            runtime,
-            memory: Vec::new(),
-            cache_dir: path,
-            cache_owned: owned,
-            codes: Vec::new(),
-        });
-        // SAFETY: handle is a fresh heap allocation whose ownership moves to the caller.
-        unsafe { *out_runtime = Box::into_raw(handle) };
-        IDROID_EXEC_OK
-    })
+#[unsafe(no_mangle)]
+pub extern "C" fn idroid_exec_runtime_create_with_features(
+    cache_dir: *const c_char,
+    features: u32,
+    out_runtime: *mut *mut IdroidExecRuntime,
+) -> i32 {
+    ffi(|| runtime_create_impl(cache_dir, features, out_runtime))
 }
 
 #[unsafe(no_mangle)]
@@ -639,7 +694,7 @@ fn read_code_word(bytes: &[u8], base: u64, addr: u64) -> Option<u32> {
     ]))
 }
 
-fn error_group(kind: &CompileErrorKind) -> String {
+fn error_group(kind: &CompileErrorKind, word: Option<u32>) -> String {
     if let CompileErrorKind::Unsupported(reason) = kind {
         let name = match reason {
             UnsupportedReason::HostCapabilityRequired { .. } => "HostCapabilityRequired",
@@ -651,6 +706,11 @@ fn error_group(kind: &CompileErrorKind) -> String {
             UnsupportedReason::UnresolvedDirectTarget { .. } => "UnresolvedDirectTarget",
             UnsupportedReason::RuntimeGeneratedCode => "RuntimeGeneratedCode",
         };
+        if matches!(reason, UnsupportedReason::Instruction { .. })
+            && let Some(encoding) = word
+        {
+            return format!("unsupported ARM64 semantics: {name} word=0x{encoding:08x}");
+        }
         return format!("unsupported ARM64 semantics: {name}");
     }
     kind.to_string()
@@ -681,7 +741,7 @@ fn fill_block_error(
     }
     *info = out;
     set_last_error(detail);
-    set_last_group(&error_group(kind));
+    set_last_group(&error_group(kind, word));
 }
 
 /// Translate (compile) the basic block at `pc` from a registered code snapshot without

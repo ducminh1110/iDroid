@@ -143,6 +143,18 @@ notice.
    profile has pointer authentication off. Next: switch the shim to a profile with
    `Features::POINTER_AUTHENTICATION` (software QARMA5) and re-run the probe to see the next
    unsupported instruction. Nothing from the firmware root is in the repository.
+3e. **Done, opt-in, measured:** the shim can create its runtime with Stela's pointer
+   authentication feature (`idroid_exec_runtime_create_with_features`; Stela's public API, no
+   Stela source change; the self-test still uses the default profile). With it,
+   `--dyld-probe ROOT [--budget N]` translated 4903 of 5000 blocks (20543 arm64 instructions,
+   about 40 ms) of the real dyld, and 23539 of 23770 blocks (99600 instructions) at budget
+   30000. Nothing was executed. The failures are of two kinds: blocks whose pc is outside the
+   registered code (about 35 percent; the probe only registers dyld's own segments), and
+   instructions Stela does not decode: system-register accesses (`mrs`/`msr` of Apple
+   implementation-defined registers, such as `0xd53b4068`, `0xd51ef1a0`, `0xd53ef1a8`),
+   a barrier-class word `0xd5033fdf`, and words that look like Memory Tagging Extension
+   instructions (`0x9ac81008`-style, `0xd9200800`-style). ikernel's native backend handles
+   some of these in `kernel/isa_compat.cpp`; the translated backend has no equivalent yet.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

@@ -4,10 +4,13 @@
 // ARM64 cases from reports/G.md are run through the idroid-exec C shim, so
 // ikernel itself links and executes translated guest code.
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -392,7 +395,22 @@ bool parse_dyld_segments(const idroid::loader::Image& img, std::vector<DyldSegme
   return true;
 }
 
-int run_dyld_probe(const char* root) {
+bool parse_budget(const char* text, size_t* out) {
+  if (text == nullptr || *text == '\0') return false;
+  size_t value = 0;
+  for (const char* p = text; *p != '\0'; ++p) {
+    if (*p < '0' || *p > '9') return false;
+    const size_t digit = static_cast<size_t>(*p - '0');
+    const size_t limit = std::numeric_limits<size_t>::max();
+    if (value > (limit - digit) / 10) return false;
+    value = value * 10 + digit;
+  }
+  *out = value;
+  return true;
+}
+
+int run_dyld_probe(const char* root, size_t budget) {
+  const auto probe_start = std::chrono::steady_clock::now();
   idroid::log_init();
   idroid::path::set_root(root);
   idroid::vm::reserve_all();
@@ -420,12 +438,14 @@ int run_dyld_probe(const char* root) {
               static_cast<unsigned long long>(dyld.entry), segments.size());
 
   IdroidExecRuntime* rt = nullptr;
-  int rc = idroid_exec_runtime_create(nullptr, &rt);
+  constexpr uint32_t kProbeFeatures = IDROID_EXEC_FEATURE_POINTER_AUTHENTICATION;
+  int rc = idroid_exec_runtime_create_with_features(nullptr, kProbeFeatures, &rt);
   if (rc != IDROID_EXEC_OK || rt == nullptr) {
     std::fprintf(stderr, "dyld probe: runtime create failed: rc=%d (%s)\n", rc,
                  idroid_exec_last_error());
     return 1;
   }
+  std::printf("translator_features: 0x%x (pointer-authentication)\n", kProbeFeatures);
   int registered = 0;
   for (const DyldSegment& s : segments) {
     if (!(s.initprot & 4) || !s.filesize) continue;
@@ -447,24 +467,24 @@ int run_dyld_probe(const char* root) {
     return 1;
   }
 
-  constexpr size_t kBlockBudget = 200;
-  std::deque<uint64_t> queue;
-  std::set<uint64_t> seen;
-  std::map<std::string, int> groups;
   struct Failure {
     uint64_t block_pc;
     uint64_t insn_pc;
     uint32_t word;
     bool has_word;
-    std::string error;
-    std::string group;
   };
-  std::vector<Failure> failures;
+  struct GroupStat {
+    size_t count = 0;
+    Failure example{};
+  };
+  std::map<std::string, GroupStat> groups;
+  std::deque<uint64_t> queue;
+  std::set<uint64_t> seen;
   queue.push_back(dyld.entry);
   seen.insert(dyld.entry);
   size_t attempted = 0, translated = 0, failed = 0;
   uint64_t total_instructions = 0;
-  while (!queue.empty() && attempted < kBlockBudget) {
+  while (!queue.empty() && attempted < budget) {
     const uint64_t pc = queue.front();
     queue.pop_front();
     ++attempted;
@@ -473,6 +493,9 @@ int run_dyld_probe(const char* root) {
     if (rc == IDROID_EXEC_OK) {
       ++translated;
       total_instructions += info.source_bytes / 4;
+      // Stela's static_successors include direct/conditional targets, the
+      // conditional fallthrough, call targets and (return-address) call
+      // continuations; follow every one of them in the BFS.
       for (uint32_t i = 0; i < info.successor_count; ++i) {
         const uint64_t target = info.successors[i];
         if (seen.insert(target).second) queue.push_back(target);
@@ -484,32 +507,50 @@ int run_dyld_probe(const char* root) {
       f.insn_pc = info.error_pc;
       f.word = info.error_word;
       f.has_word = info.has_error_word != 0;
-      f.error = idroid_exec_last_error();
-      f.group = idroid_exec_last_error_group();
-      groups[f.group]++;
-      failures.push_back(f);
+      const char* group = idroid_exec_last_error_group();
+      GroupStat& stat = groups[group ? group : ""];
+      if (stat.count == 0) stat.example = f;
+      ++stat.count;
     }
   }
+  struct GroupRow {
+    std::string group;
+    GroupStat stat;
+  };
+  std::vector<GroupRow> rows;
+  rows.reserve(groups.size());
+  for (const auto& entry : groups) rows.push_back(GroupRow{entry.first, entry.second});
+  std::sort(rows.begin(), rows.end(), [](const GroupRow& a, const GroupRow& b) {
+    if (a.stat.count != b.stat.count) return a.stat.count > b.stat.count;
+    return a.group < b.group;
+  });
   std::printf("blocks_attempted: %zu\n", attempted);
   std::printf("blocks_translated: %zu\n", translated);
   std::printf("blocks_failed: %zu\n", failed);
   std::printf("arm64_instructions: %llu\n", static_cast<unsigned long long>(total_instructions));
-  for (size_t i = 0; i < failures.size(); ++i) {
-    const Failure& f = failures[i];
-    std::printf("FAIL %zu: block_pc=0x%llx insn_pc=0x%llx word=", i + 1,
+  std::printf("failure_groups:\n");
+  for (const GroupRow& row : rows) {
+    std::printf("  %zu  %s\n", row.stat.count, row.group.c_str());
+  }
+  const size_t top = std::min<size_t>(15, rows.size());
+  std::printf("top_failure_groups:\n");
+  for (size_t i = 0; i < top; ++i) {
+    const GroupRow& row = rows[i];
+    const Failure& f = row.stat.example;
+    std::printf("  %zu. count=%zu group=%s example_block_pc=0x%llx example_insn_pc=0x%llx word=",
+                i + 1, row.stat.count, row.group.c_str(),
                 static_cast<unsigned long long>(f.block_pc),
                 static_cast<unsigned long long>(f.insn_pc));
     if (f.has_word) {
-      std::printf("0x%08x", f.word);
+      std::printf("0x%08x\n", f.word);
     } else {
-      std::printf("n/a");
+      std::printf("n/a\n");
     }
-    std::printf(" error=%s\n", f.error.c_str());
   }
-  std::printf("failure_groups:\n");
-  for (const auto& entry : groups) {
-    std::printf("  %d  %s\n", entry.second, entry.first.c_str());
-  }
+  const double elapsed_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probe_start)
+          .count();
+  std::printf("probe_elapsed_ms: %.3f\n", elapsed_ms);
   idroid_exec_runtime_destroy(rt);
   return 0;
 }
@@ -518,22 +559,26 @@ int run_dyld_probe(const char* root) {
 
 int idroid_exec_selftest_main(int argc, char** argv) {
   bool requested = false;
-  int probe_root = -1;
+  const char* probe_root = nullptr;
+  size_t dyld_budget = 5000;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--exec-selftest") == 0) {
       requested = true;
-      break;
-    }
-    if (std::strcmp(argv[i], "--dyld-probe") == 0) {
+    } else if (std::strcmp(argv[i], "--dyld-probe") == 0) {
       if (i + 1 >= argc) {
         std::fprintf(stderr, "ikernel: --dyld-probe needs a firmware root directory\n");
         return 2;
       }
-      probe_root = i + 1;
-      break;
+      probe_root = argv[++i];
+    } else if (std::strcmp(argv[i], "--budget") == 0) {
+      if (i + 1 >= argc || !parse_budget(argv[i + 1], &dyld_budget)) {
+        std::fprintf(stderr, "ikernel: --budget needs a non-negative integer block count\n");
+        return 2;
+      }
+      ++i;
     }
   }
-  if (probe_root >= 0) return run_dyld_probe(argv[probe_root]);
+  if (probe_root != nullptr) return run_dyld_probe(probe_root, dyld_budget);
   if (!requested) return -1;
 
   IdroidExecRuntime* rt = nullptr;

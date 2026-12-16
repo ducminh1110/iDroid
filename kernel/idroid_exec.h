@@ -52,6 +52,21 @@ typedef struct IdroidExecStop {
 // Create a translator runtime. cache_dir may be NULL to create and remove a
 // private cache directory in the current working directory.
 int idroid_exec_runtime_create(const char* cache_dir, IdroidExecRuntime** out_runtime);
+// Create a translator runtime whose Stela block profile enables the selected
+// services (stela_compiler::block::Features bits). features == 0 is the same
+// ordinary profile as idroid_exec_runtime_create.
+#define IDROID_EXEC_FEATURE_POINTER_AUTHENTICATION (1u << 0)
+#define IDROID_EXEC_FEATURE_CLOCK                  (1u << 1)
+#define IDROID_EXEC_FEATURE_THREAD_REGISTERS       (1u << 2)
+#define IDROID_EXEC_FEATURE_AMX                    (1u << 3)
+#define IDROID_EXEC_FEATURE_SYSTEM                 (1u << 4)
+#define IDROID_EXEC_FEATURE_SYSTEM_REGISTERS       (1u << 5)
+#define IDROID_EXEC_FEATURE_FULL_SYSTEM            (1u << 6)
+#define IDROID_EXEC_FEATURE_RESIDENT_LOOPS         (1u << 7)
+#define IDROID_EXEC_FEATURE_CONTEXT                (1u << 8)
+#define IDROID_EXEC_FEATURE_LEAF                   (1u << 9)
+int idroid_exec_runtime_create_with_features(const char* cache_dir, uint32_t features,
+                                             IdroidExecRuntime** out_runtime);
 void idroid_exec_runtime_destroy(IdroidExecRuntime* runtime);
 
 // Copy an immutable ARM64 code snapshot into the runtime at guest address base.
