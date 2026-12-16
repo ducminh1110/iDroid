@@ -60,6 +60,10 @@ on:
         description: 'Xcode folder suffix on that runner (default 27.2; e.g. 26.6)'
         required: false
         default: '27.2'
+      bundle_run:
+        description: 'Run id to take reims-graphics-mac from, instead of building it on a Mac runner; empty to build'
+        required: false
+        default: ''
 
 concurrency:
   group: docker-${{ github.ref }}
@@ -74,6 +78,7 @@ jobs:
   # The image carries it beside gpu-host, so that macOS finds a Metal device in a container.
   # The image is still made without it (iOS needs none) where this job fails.
   mac-bundle:
+    if: ${{ inputs.bundle_run == '' || inputs.bundle_run == null }}
     runs-on: ${{ inputs.mac_runner || 'xcode-27' }}
     timeout-minutes: 45
     permissions:
@@ -104,6 +109,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      actions: read
     steps:
       - uses: actions/checkout@v7
 
@@ -114,8 +120,18 @@ jobs:
           name: reims-graphics-mac
           path: ${{ runner.temp }}/mac-bundle
 
+      # A manual run can name an earlier run whose bundle to reuse (input bundle_run).
+      - name: Download the macOS Metal bundle of an earlier run
+        if: inputs.bundle_run != '' && inputs.bundle_run != null
+        uses: actions/download-artifact@v8
+        with:
+          name: reims-graphics-mac
+          path: ${{ runner.temp }}/mac-bundle
+          run-id: ${{ inputs.bundle_run }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Put the bundle in the build context
-        if: needs.mac-bundle.result == 'success'
+        if: needs.mac-bundle.result == 'success' || (inputs.bundle_run != '' && inputs.bundle_run != null)
         run: |
           mkdir -p docker/gpu-bundle-mac
           tar -C docker/gpu-bundle-mac -xzf "$RUNNER_TEMP/mac-bundle/reims-graphics-mac.tar.gz"
