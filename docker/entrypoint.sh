@@ -137,10 +137,11 @@ if [ "$DEVICE" = "$MAC_DEVICE" ]; then
     rm -rf "$EXT/reims-graphics.bundle"
     cp -a "$BUNDLE" "$EXT/reims-graphics.bundle"
     chmod -R a+rX "$EXT/reims-graphics.bundle"
+    # IDROID_GPU_ARGS: extra gpu-host flags, such as --trace-draws (docs/development.md).
     GPU_SOCKET="@idroid.gpu"
     GPU_LOG="$STATE/gpu-host.log"
     : > "$GPU_LOG"
-    HOME="$STATE/gpu" TMPDIR="$STATE/gpu/tmp" "$GPU_HOST" -v --mode "${MAC_PANEL%@*}" "$GPU_SOCKET" >> "$GPU_LOG" 2>&1 &
+    HOME="$STATE/gpu" TMPDIR="$STATE/gpu/tmp" "$GPU_HOST" -v ${IDROID_GPU_ARGS:-} --mode "${MAC_PANEL%@*}" "$GPU_SOCKET" >> "$GPU_LOG" 2>&1 &
     GPU_PID=$!
     for _ in $(seq 1 150); do
       if grep -q "gpu-host: listening on $GPU_SOCKET" "$GPU_LOG" 2>/dev/null; then break; fi

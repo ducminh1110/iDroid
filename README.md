@@ -178,33 +178,41 @@ publishes (`guest/dns/idroid-dns.c`; Xcode builds it, so the Docker workflow tak
 in tiann/iDroid's v0.9 release APK, checks its SHA-256 and puts it in the image). Without it
 Safari says "You Are Not Connected to the Internet".
 
-Speed is the limit (8 arm64 cores, Mesa llvmpipe, 1280x720; `frames` in `/api/status`, counted
-for 8 to 10 s while a script scrolled Safari or dragged its window with the button down):
+Speed is the limit (8 arm64 cores, Mesa llvmpipe, 1280x720; `frames` in `/api/status`). The
+numbers are from a script that moves the pointer round a closed loop for 10 s with the button
+down, so the window it holds ends where it began (a loop that does not close walks the window
+off the pointer's starting point, and the later runs then drag the desktop instead):
 
 | | frames a second |
 | --- | --- |
 | video wallpaper (Golden Gate Sunset), animating | about 1 |
 | still wallpaper, animating | 8 to 9 |
-| Safari open, window drag, Reduce Transparency off | 2 |
-| Safari open, window drag, Reduce Transparency on | 5 to 11 |
-| no window open, drag, Reduce Transparency on | 24 |
-| Safari scroll | 8 |
+| dragging Safari's window, Reduce Transparency off | 2 |
+| dragging Safari's window, Reduce Transparency on | 4 to 6 |
+| dragging the desktop (nothing under the pointer) | 24 to 25 |
+| scrolling a page in Safari | 8 |
 
 Choose a still picture for the wallpaper (the *Landscape* and *Dynamic* ones in Settings
 decode 4K HEVC video on the CPU). `fwprep` turns Reduce Transparency on once per root, which
-makes the menu bar and Dock opaque and cuts WindowServer's blurs (about 45 render passes per
-composite before, about 10 after the upstream changes); a later choice in System Settings is
-kept. `LP_NUM_THREADS` (0, 4, 8), pinning `gpu-host` to 2 or 4 cores and keeping every core
-busy made no clear difference. While it ran, the GPU was nearly idle and the CPU was not
-saturated; most of `gpu-host`'s time was in futex wake-ups (a profile of the symbolized build:
-kernel 31 %, libc 27 %, the Vulkan driver 14 %, `libreims_vgpu` 10 %), so the limit may be
-per-render-pass latency in this VM. That is a guess, not shown. What `--log frames` showed
-while dragging the Safari window: a swap every 50 to 150 ms with the GPU host never behind,
-`gpu-host` at 0.2 of a core, WindowServer's calls into the GPU host taking 30 to 300 ms of
-each second (a command-buffer submit, selector 0x105, 10 to 15 ms on average, over 100 ms at
-times), and a swap rate that did not move with `IDROID_REFRESH` 60 or 120. A 960x540 panel
-gave 6.8 against 4.5 to 5.8 (one run each). A boot to the login window
-takes about 22 s on a clean start.
+makes the menu bar and Dock opaque and cuts WindowServer's blurs; a later choice in System
+Settings is kept.
+
+Why it is slow: the GPU is the CPU. While Safari's window is dragged WindowServer posts about
+13 command buffers a second, each of 30 to 35 render passes and 80 to 100 draws, and
+`gpu-host`'s completions say the GPU ran 700 to 870 ms of every second. A profile puts three
+quarters of `gpu-host`'s samples in llvmpipe's generated shader code. A frame costs about 0.33
+core-seconds with `LP_NUM_THREADS=0` or `1`, and the 8 threads of the default do not divide
+that: 5.4 frames a second with 2.7 cores busy (0.5 core-seconds a frame) against 5.1 with
+`LP_NUM_THREADS=2` and 1.9 cores, and 3.6 to 3.8 with 0 or 1. So `LP_NUM_THREADS=2` gives the
+same speed for far less of the host's CPU. Pinning `gpu-host` or the guest's processes to
+fewer cores, keeping every core busy, `IDROID_REFRESH=120` and a symbolized build changed
+nothing; a 960x540 panel gave 7 to 7.7 with a Terminal window dragged (not comparable with the
+Safari numbers). A drag of the desktop at 24 to 25 frames a second shows the guest and the
+panel link can go faster: it is the full-window compositing that costs. Only a real GPU
+(`--device /dev/dri`) or fewer pixels would change that much; this VM has none.
+`IDROID_GPU_ARGS="--trace-draws"` makes `gpu-host` log every command buffer's passes, textures
+and fragment functions (`gpu-host.log`). A boot to the login window takes about 22 s on a clean
+start.
 
 Guest code that needs an Armv8.5 instruction the host lacks is emulated by `ikernel`
 (`kernel/isa_compat.cpp`): on a Neoverse-N1 host macOS 27's WebKit WebContent executes
