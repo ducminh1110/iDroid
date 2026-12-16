@@ -73,8 +73,82 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86)$")
     kernel/trap.cpp)
 endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  option(IDROID_X86_TRANSLATOR "Link the Stela ARM64-to-x86_64 translator into ikernel" OFF)
+  set(IDROID_EXEC_CRATE_DIR_DEFAULT "${CMAKE_CURRENT_SOURCE_DIR}/x86/idroid-exec")
+  set(IDROID_EXEC_CRATE_DIR "${IDROID_EXEC_CRATE_DIR_DEFAULT}"
+      CACHE PATH "Path to the idroid-exec Rust crate (C shim around a Stela-Mods checkout at ../stela-mods)")
   list(APPEND IDROID_SOURCES kernel/exec_stub_x86_64.cpp)
+  if(IDROID_X86_TRANSLATOR)
+    list(APPEND IDROID_SOURCES kernel/exec_translated_x86_64.cpp)
+  endif()
 endif()
 add_executable(ikernel ${IDROID_SOURCES})
 target_include_directories(ikernel PRIVATE kernel)
 target_link_options(ikernel PRIVATE -static)
+
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND IDROID_X86_TRANSLATOR)
+  find_program(IDROID_CARGO cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+  set(IDROID_EXEC_TARGET_DIR "${CMAKE_BINARY_DIR}/idroid-exec-target")
+  set(IDROID_EXEC_LIB "${IDROID_EXEC_TARGET_DIR}/release/libidroid_exec.a")
+  set(IDROID_EXEC_LIBS_FILE "${CMAKE_BINARY_DIR}/idroid_exec_native_libs.rsp")
+  set(IDROID_EXEC_LOG "${CMAKE_BINARY_DIR}/idroid_exec_cargo.log")
+  file(WRITE "${CMAKE_BINARY_DIR}/idroid_exec_cargo.cmake" [=[
+if(NOT DEFINED CARGO OR NOT DEFINED CRATE_DIR OR NOT DEFINED TARGET_DIR OR
+   NOT DEFINED LOG OR NOT DEFINED LIBS_FILE)
+  message(FATAL_ERROR "idroid_exec_cargo.cmake: missing argument")
+endif()
+execute_process(
+  COMMAND "${CARGO}" +1.99.1 rustc
+          --manifest-path "${CRATE_DIR}/Cargo.toml"
+          --release --offline -j2 --lib
+          --target-dir "${TARGET_DIR}"
+          -- --print native-static-libs
+  OUTPUT_VARIABLE cargo_stdout
+  ERROR_VARIABLE cargo_stderr
+  RESULT_VARIABLE cargo_rc)
+file(WRITE "${LOG}" "${cargo_stdout}${cargo_stderr}")
+if(NOT cargo_rc EQUAL 0)
+  message(FATAL_ERROR "cargo rustc failed (${cargo_rc}); see ${LOG}")
+endif()
+if(NOT cargo_stderr MATCHES "native-static-libs: ([^\n]+)")
+  message(FATAL_ERROR "cargo did not report native-static-libs; see ${LOG}")
+endif()
+separate_arguments(native_libs UNIX_COMMAND "${CMAKE_MATCH_1}")
+set(link_libs "")
+foreach(lib IN LISTS native_libs)
+  if(lib STREQUAL "-lgcc_s")
+    # Static glibc has no libgcc_s.so; the g++ driver links libgcc_eh.a instead.
+    list(APPEND link_libs "-lgcc_eh")
+  else()
+    list(APPEND link_libs "${lib}")
+  endif()
+endforeach()
+string(JOIN " " link_line ${link_libs})
+file(WRITE "${LIBS_FILE}" "${link_line}\n")
+message(STATUS "idroid-exec native static libs: ${link_line}")
+]=])
+  file(GLOB_RECURSE IDROID_EXEC_DEPENDS
+    "${IDROID_EXEC_CRATE_DIR}/Cargo.toml"
+    "${IDROID_EXEC_CRATE_DIR}/Cargo.lock"
+    "${IDROID_EXEC_CRATE_DIR}/src/*.rs"
+    "${IDROID_EXEC_CRATE_DIR}/../*/Cargo.toml"
+    "${IDROID_EXEC_CRATE_DIR}/../*/build.rs"
+    "${IDROID_EXEC_CRATE_DIR}/../*/src/*.rs")
+  add_custom_command(
+    OUTPUT "${IDROID_EXEC_LIB}" "${IDROID_EXEC_LIBS_FILE}"
+    COMMAND ${CMAKE_COMMAND} -E env "PATH=$ENV{HOME}/.cargo/bin:$ENV{PATH}"
+            ${CMAKE_COMMAND}
+            "-DCARGO=${IDROID_CARGO}"
+            "-DCRATE_DIR=${IDROID_EXEC_CRATE_DIR}"
+            "-DTARGET_DIR=${IDROID_EXEC_TARGET_DIR}"
+            "-DLOG=${IDROID_EXEC_LOG}"
+            "-DLIBS_FILE=${IDROID_EXEC_LIBS_FILE}"
+            -P "${CMAKE_BINARY_DIR}/idroid_exec_cargo.cmake"
+    DEPENDS ${IDROID_EXEC_DEPENDS}
+    COMMENT "Building idroid-exec Rust staticlib with Stela translator"
+    VERBATIM)
+  add_custom_target(idroid_exec_build DEPENDS "${IDROID_EXEC_LIB}" "${IDROID_EXEC_LIBS_FILE}")
+  add_dependencies(ikernel idroid_exec_build)
+  target_link_libraries(ikernel PRIVATE "${IDROID_EXEC_LIB}")
+  target_link_options(ikernel PRIVATE "@${IDROID_EXEC_LIBS_FILE}")
+endif()

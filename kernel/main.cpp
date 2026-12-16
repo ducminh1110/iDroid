@@ -3,6 +3,9 @@
 // ikernel: runs one iOS program from the firmware root with this process as its kernel.
 //
 //   ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... /guest/path [args...]
+#if defined(__x86_64__)
+#include "idroid_exec.h"
+#endif
 #include <cstdint>
 #include <dirent.h>
 #include <signal.h>
@@ -84,6 +87,14 @@ void host_rejects_syscall(int, siginfo_t* si, void*) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(__x86_64__)
+  // Opt-in translator self-test (see docs/x86_64-port.md); the symbol is weak and only
+  // defined when IDROID_X86_TRANSLATOR is ON.
+  if (idroid_exec_selftest_main != nullptr) {
+    int rc = idroid_exec_selftest_main(argc, argv);
+    if (rc >= 0) return rc;
+  }
+#endif
   {
     struct sigaction sa{};
     sa.sa_sigaction = host_rejects_syscall;

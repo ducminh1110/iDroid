@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#ifndef IDROID_EXEC_H
+#define IDROID_EXEC_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Error codes returned by the translator shim. IDROID_EXEC_OK is zero;
+// every other value is a failure and leaves a message for
+// idroid_exec_last_error().
+#define IDROID_EXEC_OK          0
+#define IDROID_EXEC_ERR_INVALID (-1)
+#define IDROID_EXEC_ERR_ENGINE  (-2)
+#define IDROID_EXEC_ERR_PANIC   (-3)
+
+// idroid_exec_stop.reason values.
+#define IDROID_EXEC_STOP_ADDRESS     0u
+#define IDROID_EXEC_STOP_SVC         1u
+#define IDROID_EXEC_STOP_BRK         2u
+#define IDROID_EXEC_STOP_BUDGET      3u
+#define IDROID_EXEC_STOP_UNSUPPORTED 4u
+#define IDROID_EXEC_STOP_OTHER       5u
+
+// idroid_exec_stop.trap_kind values.
+#define IDROID_EXEC_TRAP_NONE 0u
+#define IDROID_EXEC_TRAP_SVC  1u
+#define IDROID_EXEC_TRAP_BRK  2u
+
+// Guest memory permission bits for idroid_exec_map_memory.
+#define IDROID_EXEC_MEM_READ  1u
+#define IDROID_EXEC_MEM_WRITE 2u
+#define IDROID_EXEC_MEM_EXEC  4u
+
+typedef struct IdroidExecRuntime IdroidExecRuntime;
+typedef struct IdroidExecThread IdroidExecThread;
+
+typedef struct IdroidExecStop {
+  uint32_t reason;
+  uint32_t trap_kind;
+  uint32_t svc_immediate;
+  uint32_t reserved;
+  uint64_t trapping_pc;
+  uint64_t exception_return_pc;
+  uint64_t blocks_executed;
+} IdroidExecStop;
+
+// Create a translator runtime. cache_dir may be NULL to create and remove a
+// private cache directory in the current working directory.
+int idroid_exec_runtime_create(const char* cache_dir, IdroidExecRuntime** out_runtime);
+void idroid_exec_runtime_destroy(IdroidExecRuntime* runtime);
+
+// Copy an immutable ARM64 code snapshot into the runtime at guest address base.
+int idroid_exec_register_code(IdroidExecRuntime* runtime, uint64_t base,
+                              const uint8_t* code, size_t len);
+
+// Map a guest memory region at its exact native address. initial_bytes may be
+// NULL when initial_bytes_len is zero; rwx_flags uses IDROID_EXEC_MEM_*.
+int idroid_exec_map_memory(IdroidExecRuntime* runtime, uint64_t guest_address,
+                           uint64_t size, const uint8_t* initial_bytes,
+                           size_t initial_bytes_len, uint32_t rwx_flags);
+
+int idroid_exec_thread_create(IdroidExecThread** out_thread);
+void idroid_exec_thread_destroy(IdroidExecThread* thread);
+
+// General purpose registers x0..x30.
+int idroid_exec_set_x(IdroidExecThread* thread, uint32_t reg, uint64_t value);
+int idroid_exec_get_x(const IdroidExecThread* thread, uint32_t reg, uint64_t* out_value);
+int idroid_exec_set_sp(IdroidExecThread* thread, uint64_t value);
+int idroid_exec_get_sp(const IdroidExecThread* thread, uint64_t* out_value);
+int idroid_exec_set_pc(IdroidExecThread* thread, uint64_t value);
+int idroid_exec_get_pc(const IdroidExecThread* thread, uint64_t* out_value);
+int idroid_exec_set_nzcv(IdroidExecThread* thread, uint32_t value);
+int idroid_exec_get_nzcv(const IdroidExecThread* thread, uint32_t* out_value);
+
+// Vector registers v0..v31 (128 bits, low 64 bits first).
+int idroid_exec_set_v(IdroidExecThread* thread, uint32_t reg, uint64_t low, uint64_t high);
+int idroid_exec_get_v(const IdroidExecThread* thread, uint32_t reg,
+                      uint64_t* out_low, uint64_t* out_high);
+
+// Run translated code until stop_pc (when has_stop_pc is nonzero), a
+// synchronous trap (svc/brk), the block budget or another runtime stop.
+// The stop report gives the reason, trap immediate and trapping PC.
+int idroid_exec_run(IdroidExecRuntime* runtime, IdroidExecThread* thread,
+                    int has_stop_pc, uint64_t stop_pc, uint64_t block_budget,
+                    IdroidExecStop* out_stop);
+
+// Last error message on this thread; valid until the next shim call.
+const char* idroid_exec_last_error(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#ifdef __cplusplus
+// Runs the x86_64 translator self-test when argv contains --exec-selftest.
+// Returns -1 when the flag is absent, 0 when all cases passed, 1 otherwise.
+// Weak so IDROID_X86_TRANSLATOR=OFF builds link without the translator file.
+#if defined(__GNUC__)
+int idroid_exec_selftest_main(int argc, char** argv) __attribute__((weak));
+#else
+int idroid_exec_selftest_main(int argc, char** argv);
+#endif
+#endif
+
+#endif  // IDROID_EXEC_H

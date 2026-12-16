@@ -1,0 +1,17 @@
+[package]
+name = "idroid-exec"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "C ABI shim for linking Stela's ARM64-to-x86_64 translator into ikernel"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+stela-compiler = { path = "../../../stela-mods/crates/stela-compiler" }
+stela-engine = { path = "../../../stela-mods/crates/stela-engine" }
+
+# Standalone workspace: the shim is not a member of the Stela-Mods workspace (expected at ../stela-mods).
+[workspace]

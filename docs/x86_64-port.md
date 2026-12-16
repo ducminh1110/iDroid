@@ -110,6 +110,16 @@ notice.
    0.1 ms. A register-only loop of 100 million iterations ran 1.3 to 1.4 times slower than
    the same loop in `gcc -O2` C on the same machine. That is the best case (no memory, no
    calls); real guest code such as dyld or WebKit has not been measured.
+3a. **Done, opt-in:** with `-DIDROID_X86_TRANSLATOR=ON` on x86_64, `x86/idroid-exec` (a Rust
+   static library with a C API and no panics across the boundary) is built with cargo
+   (`+1.99.1`, `--offline`) against a Stela-Mods checkout expected at `../stela-mods`, and
+   linked into the static `ikernel`. `ikernel --exec-selftest` then runs the five snippets
+   above through it and prints five `PASS` lines (exit 0). The option is OFF by default, so
+   the default x86_64 build and the arm64 build do not use any of it, and neither the
+   Stela sources nor a Rust toolchain are needed for them. The combined binary has not been
+   checked for licence compatibility: Stela is `GPL-2.0-or-later` (compiler also `MIT`,
+   engine also `BSD-3-Clause`) and the shim is `GPL-3.0-or-later`; do not distribute a
+   binary built with the option ON before that is reviewed. Guest processes still do not run.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
