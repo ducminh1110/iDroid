@@ -160,6 +160,137 @@ int main(void) {
     for (uint32_t i = 0; i < kWords; ++i) bad_words += w[i] != (i * i + 7) * 3 + 1;
     printf("metaltri: compute: %d of %d words wrong; word 1000 is %u\n", bad_words, kWords, w[1000]);
     if (bad || bad_words) return 1;
+
+    // Cross-queue replaceRegion: visibility: repeatedly upload distinct pixels via replaceRegion:
+    // (internal copy queue) and immediately read them back on this separate command queue.
+    MTLTextureDescriptor* up_td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                     width:16
+                                                                                    height:16
+                                                                                 mipmapped:NO];
+    up_td.usage = MTLTextureUsageShaderRead;
+    up_td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> upload_tex = [device newTextureWithDescriptor:up_td];
+    id<MTLBuffer> readback = [device newBufferWithLength:16 * 16 * 4 options:MTLResourceStorageModeShared];
+    if (!upload_tex || !readback) return fail("no upload test texture", nil);
+    uint32_t src_px[16 * 16];
+    int bad_upload = 0;
+    for (uint32_t iter = 0; iter < 32; ++iter) {
+      uint32_t expected = 0xff000000u | ((iter * 7u & 0xffu) << 16) | ((iter * 13u & 0xffu) << 8) | (iter * 29u & 0xffu);
+      for (int k = 0; k < 16 * 16; ++k) src_px[k] = expected;
+      [upload_tex replaceRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0 withBytes:src_px bytesPerRow:16 * 4];
+      id<MTLCommandBuffer> rcb = [queue commandBuffer];
+      id<MTLBlitCommandEncoder> rbe = [rcb blitCommandEncoder];
+      [rbe copyFromTexture:upload_tex
+               sourceSlice:0
+               sourceLevel:0
+              sourceOrigin:MTLOriginMake(0, 0, 0)
+                sourceSize:MTLSizeMake(16, 16, 1)
+                  toBuffer:readback
+         destinationOffset:0
+    destinationBytesPerRow:16 * 4
+  destinationBytesPerImage:16 * 16 * 4];
+      [rbe endEncoding];
+      [rcb commit];
+      [rcb waitUntilCompleted];
+      const uint32_t* got = readback.contents;
+      if (rcb.status != MTLCommandBufferStatusCompleted || got[0] != expected || got[16 * 16 - 1] != expected) {
+        printf("metaltri: replaceRegion iter %u got %#x/%#x expected %#x\n", iter, got[0], got[16 * 16 - 1], expected);
+        ++bad_upload;
+        break;
+      }
+    }
+    printf("metaltri: cross-queue replaceRegion: %s\n", bad_upload ? "FAIL" : "ok");
+    if (bad_upload) return 1;
+
+    // Concurrent multi-threaded replaceRegion: visibility: multiple threads upload concurrently
+    // through the shared copy queue and each immediately reads back on its own command queue.
+    enum { kWorkers = 4, kWorkerIters = 16 };
+    _Atomic int bad_concurrent = 0;
+    _Atomic int* bad_concurrent_p = &bad_concurrent;
+    dispatch_apply(kWorkers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
+      @autoreleasepool {
+        id<MTLCommandQueue> wq = [device newCommandQueue];
+        id<MTLTexture> wtex = [device newTextureWithDescriptor:up_td];
+        id<MTLBuffer> wrb = [device newBufferWithLength:16 * 16 * 4 options:MTLResourceStorageModeShared];
+        if (!wq || !wtex || !wrb) {
+          ++(*bad_concurrent_p);
+          return;
+        }
+        uint32_t wpx[16 * 16];
+        for (uint32_t iter = 0; iter < kWorkerIters; ++iter) {
+          uint32_t expected = 0xff000000u | (((uint32_t)w * 53u + iter * 7u) & 0xffu) << 16 |
+                              ((iter * 19u + (uint32_t)w * 11u) & 0xffu) << 8 |
+                              ((iter * 31u + (uint32_t)w * 3u + 1u) & 0xffu);
+          for (int k = 0; k < 16 * 16; ++k) wpx[k] = expected;
+          [wtex replaceRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0 withBytes:wpx bytesPerRow:16 * 4];
+          id<MTLCommandBuffer> wcb = [wq commandBuffer];
+          id<MTLBlitCommandEncoder> wbe = [wcb blitCommandEncoder];
+          [wbe copyFromTexture:wtex
+                   sourceSlice:0
+                   sourceLevel:0
+                  sourceOrigin:MTLOriginMake(0, 0, 0)
+                    sourceSize:MTLSizeMake(16, 16, 1)
+                      toBuffer:wrb
+             destinationOffset:0
+        destinationBytesPerRow:16 * 4
+      destinationBytesPerImage:16 * 16 * 4];
+          [wbe endEncoding];
+          [wcb commit];
+          [wcb waitUntilCompleted];
+          const uint32_t* got = wrb.contents;
+          if (wcb.status != MTLCommandBufferStatusCompleted || got[0] != expected || got[16 * 16 - 1] != expected) {
+            printf("metaltri: concurrent replaceRegion w=%zu iter=%u got %#x/%#x expected %#x\n",
+                   w, iter, got[0], got[16 * 16 - 1], expected);
+            ++(*bad_concurrent_p);
+            return;
+          }
+        }
+      }
+    });
+    printf("metaltri: concurrent replaceRegion: %s\n", bad_concurrent ? "FAIL" : "ok");
+    if (bad_concurrent) return 1;
+
+    // Overflow consumer (>256 live queues, RgfxCommitOrder::kSlots): a consumer queue created
+    // after the commit-order table is full must still name the already-registered copy queue.
+    NSMutableArray<id<MTLCommandQueue>>* hold_queues = [NSMutableArray arrayWithCapacity:260];
+    for (int qi = 0; qi < 260; ++qi) {
+      id<MTLCommandQueue> q = [device newCommandQueue];
+      if (q) [hold_queues addObject:q];
+    }
+    id<MTLCommandQueue> overflow_q = [device newCommandQueue];
+    if (hold_queues.count < 256 || !overflow_q) return fail("could not exhaust commit-order slots", nil);
+    int bad_overflow = 0;
+    for (uint32_t iter = 0; iter < 16; ++iter) {
+      uint32_t expected = 0xff000000u | ((iter * 41u + 3u) & 0xffu) << 16 |
+                          ((iter * 23u + 9u) & 0xffu) << 8 | ((iter * 17u + 5u) & 0xffu);
+      for (int k = 0; k < 16 * 16; ++k) src_px[k] = expected;
+      [upload_tex replaceRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0 withBytes:src_px bytesPerRow:16 * 4];
+      id<MTLCommandBuffer> ocb = [overflow_q commandBuffer];
+      id<MTLBlitCommandEncoder> obe = [ocb blitCommandEncoder];
+      [obe copyFromTexture:upload_tex
+               sourceSlice:0
+               sourceLevel:0
+              sourceOrigin:MTLOriginMake(0, 0, 0)
+                sourceSize:MTLSizeMake(16, 16, 1)
+                  toBuffer:readback
+         destinationOffset:0
+    destinationBytesPerRow:16 * 4
+  destinationBytesPerImage:16 * 16 * 4];
+      [obe endEncoding];
+      [ocb commit];
+      [ocb waitUntilCompleted];
+      const uint32_t* got = readback.contents;
+      if (ocb.status != MTLCommandBufferStatusCompleted || got[0] != expected || got[16 * 16 - 1] != expected) {
+        printf("metaltri: overflow replaceRegion iter %u got %#x/%#x expected %#x\n",
+               iter, got[0], got[16 * 16 - 1], expected);
+        ++bad_overflow;
+        break;
+      }
+    }
+    [hold_queues removeAllObjects];
+    printf("metaltri: overflow replaceRegion: %s\n", bad_overflow ? "FAIL" : "ok");
+    if (bad_overflow) return 1;
+
   }
   printf("done\n");
   return 0;

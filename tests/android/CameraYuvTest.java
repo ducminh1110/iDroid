@@ -54,15 +54,32 @@ public final class CameraYuvTest {
         reference(expected, HEADER, 1, y, w, h, yRow, 1, rotation);
         reference(expected, HEADER + w * h, 2, u, w / 2, h / 2, uRow, pixel, rotation);
         reference(expected, HEADER + w * h + 1, 2, v, w / 2, h / 2, vRow, pixel, rotation);
-        converter.copy(actual, HEADER, y, yRow, 1, u, uRow, pixel, v, vRow, pixel);
+        converter.copy(actual, HEADER, y.duplicate(), yRow, 1, u.duplicate(), uRow, pixel, v.duplicate(), vRow, pixel);
         if (!Arrays.equals(expected, actual))
             throw new AssertionError(w + "x" + h + " rotation " + rotation + " pad " + pad
                     + " stride " + pixel + " order " + order);
+        if (rotation == 0 && w >= 4 && h >= 4) {
+            boolean detected = CameraYuv.isInterleavedNv12(u.duplicate(), uRow, pixel,
+                    v.duplicate(), vRow, pixel, w, h);
+            boolean expectNv12 = pixel == 2 && order == 1;
+            if (detected != expectNv12)
+                throw new AssertionError("isInterleavedNv12=" + detected + " expected " + expectNv12
+                        + " for " + w + "x" + h + " pad " + pad + " stride " + pixel + " order " + order);
+            if (expectNv12) {
+                byte[] direct = new byte[actual.length];
+                System.arraycopy(expected, 0, direct, 0, HEADER);
+                System.arraycopy(expected, HEADER + w * h * 3 / 2, direct, HEADER + w * h * 3 / 2, 5);
+                converter.copyNv12Direct(direct, HEADER, y.duplicate(), yRow,
+                        u.duplicate(), uRow, v.duplicate(), vRow);
+                if (!Arrays.equals(expected, direct))
+                    throw new AssertionError("copyNv12Direct mismatch for " + w + "x" + h + " pad " + pad);
+            }
+        }
     }
 
     public static void main(String[] args) {
         for (int rotation : new int[]{0, 90, 180, 270}) {
-            for (int[] size : new int[][]{{2, 2}, {18, 14}, {32, 32}, {34, 38}, {640, 480}}) {
+            for (int[] size : new int[][]{{2, 2}, {4, 4}, {18, 14}, {32, 32}, {34, 38}, {640, 480}}) {
                 int w = size[0], h = size[1];
                 CameraYuv converter = new CameraYuv(w, h, rotation);
                 for (int pad : new int[]{0, 7}) {

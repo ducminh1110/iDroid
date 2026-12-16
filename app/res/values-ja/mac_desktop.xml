@@ -74,7 +74,7 @@
     <string name="mac_desktop_natural_scroll_off">PC マウスホイール標準のスクロール方向</string>
     <string name="mac_desktop_hide_overlay">画面上のキーボードボタンを隠す</string>
     <string name="mac_desktop_hide_overlay_on">物理キーボード接続中はフローティング ⌨ ボタンを非表示にします</string>
-    <string name="mac_desktop_hide_overlay_off">フローティング ⌨ ボタンを常に表示します</string>
+    <string name="mac_desktop_hide_overlay_off">設定で有効な場合、物理キーボード接続中もフローティング ⌨ ボタンを表示します</string>
     <string name="mac_desktop_forward_audio">PC へ音声を転送</string>
     <string name="mac_desktop_forward_audio_on">scrcpy 経由で macOS の音声を PC のスピーカーへ出力します</string>
     <string name="mac_desktop_forward_audio_off">音声をスマホ側で再生します（--no-audio）</string>

@@ -1,0 +1,31 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="ipa_history">IPA 安裝記錄</string>
+    <string name="ipa_history_detail">檢視解包進度、註冊結果和回滾記錄</string>
+    <string name="ipa_status_error">無法儲存安裝狀態，請檢查可用空間。</string>
+    <string name="ipa_none">當前環境暫無安裝記錄</string>
+    <string name="ipa_note">註冊完成後請開啟應用驗證。關閉此面板不會中斷安裝。</string>
+    <string name="ipa_queued_job">等待解包</string>
+    <string name="ipa_unpacking">正在解包</string>
+    <string name="ipa_waiting">等待 iOS 啟動或處理</string>
+    <string name="ipa_checking">正在校驗應用</string>
+    <string name="ipa_moving">正在寫入程式包</string>
+    <string name="ipa_registering">正在向 iOS 註冊</string>
+    <string name="ipa_installed">iOS 註冊完成</string>
+    <string name="ipa_restoring">正在恢復舊版</string>
+    <string name="ipa_restored">更新失敗 · 已恢復舊版</string>
+    <string name="ipa_recovery">恢復未完成 · 請重啟 iOS 重試</string>
+    <string name="ipa_invalid">應用校驗失敗</string>
+    <string name="ipa_failed">安裝失敗</string>
+    <string name="ipa_unpack_failed">解包失敗</string>
+    <string name="ipa_interrupted">解包中斷 · 請重新選擇 IPA</string>
+    <string name="ipa_unpacked">已解包 %1$s</string>
+    <string name="ipa_result_unknown">等待安裝結果</string>
+    <string name="ipa_move_reason">無法移動程式包。</string>
+    <string name="ipa_register_reason">iOS 應用註冊失敗。</string>
+    <string name="ipa_interrupted_reason">安裝過程中斷。</string>
+    <string name="ipa_bad_executable">應用的可執行檔案缺失或不完整。</string>
+    <string name="ipa_bad_info">應用的 Info.plist 缺失或格式無效。</string>
+    <string name="ipa_bad_payload">Payload 目錄必須包含且只包含一個應用。</string>
+    <string name="ipa_no_receipt">未收到安裝結果，請在主螢幕確認。</string>
+</resources>

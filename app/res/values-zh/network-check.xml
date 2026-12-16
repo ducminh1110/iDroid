@@ -1,5 +1,8 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
+    <string name="net_lan">局域网</string>
+    <string name="net_lan_on">已允许 · 在 Android 设置中管理权限</string>
+    <string name="net_lan_off">允许客体应用连接局域网内的设备</string>
     <string name="net_check">网络诊断</string>
     <string name="net_check_detail">检查安卓联网状态、客体 DNS 和 HTTPS</string>
     <string name="net_host">安卓 · %s</string>
@@ -21,4 +24,7 @@
     <string name="net_skipped">未测试</string>
     <string name="net_http">已连接，服务器返回非 2xx 状态码</string>
     <string name="net_tls">TLS 或证书错误</string>
+    <string name="net_context">VPN · %1$s\n私人 DNS · %2$s</string>
+    <string name="net_enabled">已开启</string>
+    <string name="net_disabled">已关闭</string>
 </resources>

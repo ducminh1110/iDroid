@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Everett <everettjf@live.com>
+Date: Sun, 13 Dec 2026 20:31:37 -0800
+Subject: [PATCH] Resolve Mercury at 4x where the device lacks 2x MSAA
+
+The Pixel 6 supports four samples but not two. Mercury checks for two before creating its renderer. Its targets are resolved before use, so use the higher count for both the render pipeline and its textures. Keep exact counts for all other clients.
+
+Signed-off-by: Everett <everettjf@live.com>
+Upstream-Status: Inappropriate [iDroid-specific Mercury renderer compatibility]
+---
+ guest/bundle/src/RgfxMetalDevice.mm         | 10 +++++++++-
+ guest/bundle/src/RgfxRenderPipelineState.mm |  4 ++--
+ guest/bundle/src/RgfxTexture.h              | 12 ++++++++++++
+ guest/bundle/src/RgfxTexture.mm             |  2 +-
+ 4 files changed, 24 insertions(+), 4 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
+index 0f51b8345318889d420357af3e93a31ef2896bd6..385b6e2a7bece044468d919a1d472b5005d52e22 100644
+--- a/guest/bundle/src/RgfxMetalDevice.mm
++++ b/guest/bundle/src/RgfxMetalDevice.mm
+@@ -27,6 +27,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <stdlib.h>
+ #include <cstring>
+ #include <mach/mach.h>
+ #include <mach/mach_vm.h>
+@@ -1225,6 +1226,13 @@ - (instancetype)initWithAcceleratorPort:(mach_port_t)port
+ 		             "this process's device has no video codec",
+ 		             (unsigned)blob.video.version, (unsigned)RGFX_VIDEO_CAPS_VERSION);
+ 	}
++#if TARGET_OS_IOS
++	// Limit this to Mercury: applications reading individual samples or
++	// programming sample positions need exactly the count they requested.
++	if (!_caps.supportsSampleCount(2) && _caps.supportsSampleCount(4) &&
++	    strcmp(getprogname(), "MercuryPosterExtension") == 0)
++		rgfxPromotePosterSamples.store(true, std::memory_order_relaxed);
++#endif
+ 	// Where the host orders command buffers of different queues over the surfaces they share,
+ 	// this process names each one's order (rgfxIOSurfaceNameOrder).
+ 	rgfxIOSurfaceSetOrder((_caps.features() & RGFX_FEATURE_SURFACE_ORDER) != 0);
+@@ -2268,7 +2276,7 @@ - (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)layerCount
+ 
+ - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount
+ {
+-	return _caps.valid() && _caps.supportsSampleCount(static_cast<uint32_t>(sampleCount));
++	return _caps.valid() && _caps.supportsSampleCount(rgfxRasterSamples(static_cast<uint32_t>(sampleCount)));
+ }
+ 
+ // --- MTLDeviceSPI (overridden; forward-declared in RgfxMetalPrivate.h) --------
+diff --git a/guest/bundle/src/RgfxRenderPipelineState.mm b/guest/bundle/src/RgfxRenderPipelineState.mm
+index 5d83addb5f2d0b94112b82d6c661a6b55015c258..eb6ec458a5944cc7b12352d96ce8c2d91b2f7754 100644
+--- a/guest/bundle/src/RgfxRenderPipelineState.mm
++++ b/guest/bundle/src/RgfxRenderPipelineState.mm
+@@ -390,7 +390,7 @@ + (instancetype)renderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *
+ 		p.label = label.c_str();
+ 	}
+ 
+-	p.raster_sample_count = static_cast<uint32_t>(descriptor.rasterSampleCount);
++	p.raster_sample_count = rgfxRasterSamples(static_cast<uint32_t>(descriptor.rasterSampleCount));
+ 
+ 	p.color_attachment_count = fillColors(descriptor.colorAttachments, p.colors);
+ 
+@@ -633,7 +633,7 @@ + (instancetype)meshRenderPipelineStateWithDescriptor:(MTLMeshRenderPipelineDesc
+ 		p.label = label.c_str();
+ 	}
+ 
+-	p.raster_sample_count = static_cast<uint32_t>(descriptor.rasterSampleCount);
++	p.raster_sample_count = rgfxRasterSamples(static_cast<uint32_t>(descriptor.rasterSampleCount));
+ 	p.color_attachment_count = fillColors(descriptor.colorAttachments, p.colors);
+ 	p.depth_pixel_format = static_cast<uint32_t>(descriptor.depthAttachmentPixelFormat);
+ 	p.stencil_pixel_format = static_cast<uint32_t>(descriptor.stencilAttachmentPixelFormat);
+diff --git a/guest/bundle/src/RgfxTexture.h b/guest/bundle/src/RgfxTexture.h
+index 85a30ae0693e499bddabd73576ab09f522f9d91d..3a65c94a1bfde7a54a6a85d559c94c43ac0d4270 100644
+--- a/guest/bundle/src/RgfxTexture.h
++++ b/guest/bundle/src/RgfxTexture.h
+@@ -23,6 +23,18 @@
+ #ifndef RGFX_TEXTURE_H_
+ #define RGFX_TEXTURE_H_
+ 
++#include <atomic>
++#include <stdint.h>
++
++// One host device per process. Celosia resolves its 2x targets before
++// sampling them. Where only 4x is available, the pipeline and the
++// multisample attachments must agree on the physical sample count.
++inline std::atomic<bool> rgfxPromotePosterSamples{false};
++inline uint32_t rgfxRasterSamples(uint32_t count)
++{
++	return count == 2 && rgfxPromotePosterSamples.load(std::memory_order_relaxed) ? 4 : count;
++}
++
+ #import <IOSurface/IOSurfaceRef.h>
+ #import <Metal/Metal.h>
+ 
+diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
+index 5c82a17f42a2f0713c134a06e96253067a3e2c25..aac8c6ff2bfaa334b6d49ca7466ec86c99a92b95 100644
+--- a/guest/bundle/src/RgfxTexture.mm
++++ b/guest/bundle/src/RgfxTexture.mm
+@@ -44,7 +44,7 @@ RgfxTextureDescriptor rgfxTextureDescriptorFromMTL(MTLTextureDescriptor *d)
+ 	out.depth = static_cast<uint32_t>(d.depth);
+ 	out.mipmap_level_count = static_cast<uint32_t>(d.mipmapLevelCount);
+ 	out.array_length = static_cast<uint32_t>(d.arrayLength);
+-	out.sample_count = static_cast<uint32_t>(d.sampleCount);
++	out.sample_count = rgfxRasterSamples(static_cast<uint32_t>(d.sampleCount));
+ 	out.usage = static_cast<uint32_t>(d.usage);
+ 	out.options = static_cast<uint32_t>(d.resourceOptions);
+ 	MTLTextureSwizzleChannels sw = d.swizzle;

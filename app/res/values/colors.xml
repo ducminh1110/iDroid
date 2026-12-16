@@ -19,4 +19,8 @@
     <color name="glass_top">#F0434A57</color>
     <color name="glass_bottom">#F51C1E27</color>
     <color name="glass_line">#77FFFFFF</color>
+
+    <!-- Dialog text and filled input fields. -->
+    <color name="dialog_message">#FFD1D1D6</color>
+    <color name="dialog_input_fill">#FF2C2C2E</color>
 </resources>

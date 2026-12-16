@@ -159,6 +159,7 @@ func migrateRegistry(dir string) error {
 		// The children key already exists on the parsed node.
 		platform.set("children", services)
 		singleFramebufferLayer(v)
+		addBacklightControl(v, next)
 		return writeRegistryAndStamp(dir, v, registryVersion)
 	}
 	return fmt.Errorf("registry has no AppleARMPE node")
@@ -202,4 +203,30 @@ func readRegistry(path string) (value, error) {
 		return nil, fmt.Errorf("invalid registry root")
 	}
 	return v, nil
+}
+
+// Old phone roots can lack the separate DeviceTree file. Their registry still
+// holds the panel properties needed by backlightService.
+func addBacklightControl(v value, next *ids) {
+	node, children, ok := registryNodes(v)
+	if !ok {
+		return
+	}
+	if name, _ := node.get("name"); name == vStr("backlight") {
+		for _, child := range children {
+			service, _, _ := registryNodes(child)
+			if class, _ := service.get("class"); class == vStr("AppleARMBacklight") {
+				return
+			}
+		}
+		props, _ := node.get("props")
+		if d, ok := props.(vDict); ok {
+			service := backlightService(&regNode{props: d}, next)
+			node.set("children", append(children, nodeValue(service)))
+		}
+		return
+	}
+	for _, child := range children {
+		addBacklightControl(child, next)
+	}
 }

@@ -40,6 +40,8 @@ function assessment(status = 'pass') {
     };
 }
 
+const SOUND = ['pass', 'needs_evidence'];
+
 function result(requirement = 'pass', approach = 'pass') {
     if (requirement !== 'pass') approach = 'not_reviewed';
     return {
@@ -47,11 +49,12 @@ function result(requirement = 'pass', approach = 'pass') {
         requirement: assessment(requirement),
         approach: assessment(approach),
         code: {
-            status: approach === 'pass' ? 'reviewed' : 'not_reviewed',
-            summary: approach === 'pass' ? 'Reviewed the complete PR diff.' : 'Waiting for the preceding stage.',
+            status: SOUND.includes(approach) ? 'reviewed' : 'not_reviewed',
+            summary: SOUND.includes(approach) ? 'Reviewed the complete PR diff.' : 'Waiting for the preceding stage.',
             findings: [],
         },
-        questions: [requirement, approach].includes('needs_clarification') ? ['Which user-visible behavior is intended?'] : [],
+        questions: [requirement, approach].some(status => ['needs_clarification', 'needs_evidence'].includes(status))
+            ? ['Which user-visible behavior is intended?'] : [],
         testing: ['A dedicated regression test would improve coverage.'],
     };
 }
@@ -450,6 +453,21 @@ test('verdict passes with Minor/Nit findings and blocks on Blocker/Major or a no
     assert.equal(verdict(result('needs_clarification')), 'needs_clarification');
     assert.equal(verdict(result('pass', 'needs_changes')), 'needs_changes');
     assert.equal(verdict(result('pass', 'needs_clarification')), 'needs_clarification');
+    assert.equal(verdict(result('pass', 'needs_evidence')), 'needs_evidence');
+    const evidenceWithMajor = result('pass', 'needs_evidence');
+    evidenceWithMajor.code.findings = [finding({ severity: 'Major' })];
+    assert.equal(verdict(evidenceWithMajor), 'needs_changes');
+});
+
+test('missing evidence is the approach\'s alone, keeps the code reviewed and names what to show', () => {
+    const value = result('pass', 'needs_evidence');
+    assert.doesNotThrow(() => validateResult(JSON.stringify(value)));
+    assert.throws(() => validateResult(JSON.stringify({ ...value, questions: [] })), /concrete request/);
+    const skipped = { ...value, code: { status: 'not_reviewed', summary: 'Skipped.', findings: [] } };
+    assert.throws(() => validateResult(JSON.stringify(skipped)), /approach is sound/);
+    const requirement = result();
+    requirement.requirement.status = 'needs_evidence';
+    assert.throws(() => validateResult(JSON.stringify(requirement)), /requirement.status is invalid/);
 });
 
 test('leads the review with the verdict and finding counts', async t => {
@@ -463,6 +481,41 @@ test('leads the review with the verdict and finding counts', async t => {
     value.language = 'zh';
     assert.ok(renderReview(value, snapshot).body.startsWith('**⚠️ 需要调整**（1 Major，2 Minor，1 Nit）\n\n评审模式'));
     assert.ok(renderReview(result('needs_clarification'), snapshot).body.startsWith('**❓ Needs clarification**\n\n'));
+    const evidence = renderReview(result('pass', 'needs_evidence'), snapshot).body;
+    assert.ok(evidence.startsWith('**📷 Needs a device run or a screenshot**\n\n'));
+    assert.ok(evidence.includes('**Approach — Needs evidence**'));
+});
+
+for (const [severity, key] of [[null, 'needs_clarification'], ['Minor', 'needs_clarification'], ['Major', 'needs_changes']]) {
+    test(`reviews code beside an open approach question (${severity || 'no finding'} -> ${key})`, async t => {
+        const h = harness(t);
+        await h.prepare();
+        const value = result('pass', 'needs_clarification');
+        value.code = {
+            status: 'reviewed',
+            summary: 'Reviewed the complete PR diff.',
+            findings: severity ? [finding({ severity })] : [],
+        };
+        await h.publish(value);
+        assert.equal(h.state.outputs.verdict, key);
+    });
+}
+
+test('rejects code reviewed after a skipped approach', () => {
+    const value = result('needs_clarification');
+    value.code.status = 'reviewed';
+    assert.throws(() => validateResult(JSON.stringify(value)), /rejected or skipped stage/);
+});
+
+test('publishes a request for a screenshot that cites no evidence of its own', async t => {
+    const h = harness(t);
+    await h.prepare();
+    const value = result('pass', 'needs_evidence');
+    value.approach.evidence = [];
+    value.questions = ['Please add a screenshot of the new Settings row on a device.'];
+    await h.publish(value);
+    assert.equal(h.state.outputs.published, 'true');
+    assert.equal(h.state.outputs.verdict, 'needs_evidence');
 });
 
 for (const [requirement, approach, severity, key] of [
@@ -470,6 +523,7 @@ for (const [requirement, approach, severity, key] of [
     ['pass', 'pass', 'Major', 'needs_changes'],
     ['needs_changes', 'not_reviewed', null, 'needs_changes'],
     ['pass', 'needs_clarification', null, 'needs_clarification'],
+    ['pass', 'needs_evidence', 'Minor', 'needs_evidence'],
 ]) {
     test(`labels a published ${key} review (${requirement}/${approach}${severity ? `/${severity}` : ''})`, async t => {
         const h = harness(t);

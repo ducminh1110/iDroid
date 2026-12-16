@@ -1,0 +1,15 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="gpu_required">iOS needs a GPU that can draw for it, and this device\'s cannot. What is installed is kept.</string>
+    <string name="gpu_unsupported">The GPU cannot draw for iOS: this device is not supported.</string>
+    <string name="gpu_required_android">Hardware rendering needs Android 11 or later: this device is not supported.</string>
+    <string name="gpu_required_build">This build of the app has no GPU support.</string>
+    <string name="gpu_required_report">To report this device\'s GPU, copy the details below.</string>
+    <string name="gpu_cpu_anyway">Use CPU rendering anyway</string>
+    <string name="gpu_cpu_title">Use CPU rendering?</string>
+    <string name="gpu_cpu_detail">This device is not supported. Drawn on the processor instead of the GPU, iOS stutters and its frame rate is low, and some screens and apps do not draw correctly.\n\nThat is expected, not a bug: problems of speed or drawing on this device will not be looked into.</string>
+    <string name="gpu_cpu_confirm">Use anyway</string>
+    <string name="gpu_cpu_wait">Use anyway (%1$d)</string>
+    <string name="settings_cpu_rendering">CPU rendering (not supported)</string>
+    <string name="settings_cpu_rendering_detail">iOS starts although this device\'s GPU cannot draw for it. Slow; problems of speed or drawing are expected.</string>
+</resources>

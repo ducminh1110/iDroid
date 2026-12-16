@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ApplicationCoding <76902392+ApplicationCoding@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 01:02:27 +0000
+Subject: [PATCH] Runtime: align narrowed renderArea to at least 64x32
+
+Upstream-Status: Pending
+Signed-off-by: ApplicationCoding <76902392+ApplicationCoding@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/pass.rs       | 74 ++++++++++++++++---
+ .../metal2vulkan-runtime/src/tests/layouts.rs | 20 ++++-
+ 2 files changed, 78 insertions(+), 16 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 243b2a44dfeba35e909caa4a251bdee8e622f17a..fa3e2437f468cb9686892660999558b603c6d713 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -2049,23 +2049,22 @@ pub(crate) fn rendered_in(home: vk::ImageLayout) -> vk::ImageLayout {
+     }
+ }
+ 
+-/// Expands `rect` outward to multiples of `granularity` (at least [`REACH`] where the driver
+-/// reports 1), clamped to `reach`.
++/// Expands `rect` outward to multiples of `granularity`, at least 64x32 for a narrowed area and
++/// [`REACH`] where the driver reports 1, clamped to `reach`.
+ pub(crate) fn align_render_area(
+     rect: vk::Rect2D,
+     granularity: vk::Extent2D,
+     reach: [u32; 2],
+ ) -> vk::Rect2D {
+-    let gx = if granularity.width > 1 {
+-        granularity.width
+-    } else {
+-        REACH
+-    };
+-    let gy = if granularity.height > 1 {
+-        granularity.height
+-    } else {
+-        REACH
+-    };
++    let narrowed = rect.offset.x != 0
++        || rect.offset.y != 0
++        || rect.extent.width != reach[0]
++        || rect.extent.height != reach[1];
++    let minimum = if narrowed { (64, 32) } else { (1, 1) };
++    let gx = granularity.width.max(minimum.0);
++    let gx = if gx > 1 { gx } else { REACH };
++    let gy = granularity.height.max(minimum.1);
++    let gy = if gy > 1 { gy } else { REACH };
+     let x0 = (rect.offset.x.max(0) as u32).min(reach[0]);
+     let y0 = (rect.offset.y.max(0) as u32).min(reach[1]);
+     let x1 = x0.saturating_add(rect.extent.width).min(reach[0]);
+@@ -2225,3 +2224,54 @@ pub(crate) fn clear_color(
+         _ => None,
+     }
+ }
++
++#[cfg(test)]
++mod render_area_tests {
++    use super::*;
++
++    fn rect(x: i32, y: i32, width: u32, height: u32) -> vk::Rect2D {
++        vk::Rect2D {
++            offset: vk::Offset2D { x, y },
++            extent: vk::Extent2D { width, height },
++        }
++    }
++
++    fn flat(rect: vk::Rect2D) -> [i32; 4] {
++        [
++            rect.offset.x,
++            rect.offset.y,
++            rect.extent.width as i32,
++            rect.extent.height as i32,
++        ]
++    }
++
++    #[test]
++    fn narrowed_render_area_uses_64x32_minimum() {
++        assert_eq!(
++            flat(align_render_area(
++                rect(36, 40, 20, 24),
++                vk::Extent2D {
++                    width: 16,
++                    height: 4,
++                },
++                [128, 128],
++            )),
++            [0, 32, 64, 32],
++        );
++    }
++
++    #[test]
++    fn full_render_area_is_not_expanded_to_the_narrowed_area_minimum() {
++        assert_eq!(
++            flat(align_render_area(
++                rect(0, 0, 128, 128),
++                vk::Extent2D {
++                    width: 16,
++                    height: 4,
++                },
++                [128, 128],
++            )),
++            [0, 0, 128, 128],
++        );
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+index 4ed1cb0183a519387dd4ba090b12590484f69356..a879a651a81a78dfdce2d226d57de3cc186a911d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+@@ -2462,7 +2462,7 @@ mod on_device {
+                 r.extent.height as i32,
+             ]
+         };
+-        // Driver reporting 1x1 falls back to 32x32 alignment.
++        // A narrowed area has at least 64x32 alignment, even when the driver reports 1x1.
+         assert_eq!(
+             flat(crate::pass::align_render_area(
+                 rect(36, 40, 20, 24),
+@@ -2472,9 +2472,9 @@ mod on_device {
+                 },
+                 [128, 128],
+             )),
+-            [32, 32, 32, 32],
++            [0, 32, 64, 32],
+         );
+-        // Driver granularity 64x16 expands outward and clamps to non-multiple reach.
++        // The 64x32 minimum composes with the reported granularity and clamps at the image edge.
+         assert_eq!(
+             flat(crate::pass::align_render_area(
+                 rect(1155, 1050, 94, 25),
+@@ -2484,7 +2484,19 @@ mod on_device {
+                 },
+                 [2340, 1080],
+             )),
+-            [1152, 1040, 128, 40],
++            [1152, 1024, 128, 56],
++        );
++        // FD710's reported GMEM granularity (16x4) still uses the 64x32 tile minimum.
++        assert_eq!(
++            flat(crate::pass::align_render_area(
++                rect(1155, 1050, 94, 25),
++                vk::Extent2D {
++                    width: 16,
++                    height: 4,
++                },
++                [2340, 1080],
++            )),
++            [1152, 1024, 128, 56],
+         );
+     }
+ 

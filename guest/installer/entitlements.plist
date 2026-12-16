@@ -7,6 +7,8 @@
   <!-- Launch the guest Settings app for the fixed navigation shortcuts. -->
   <key>com.apple.springboard.opensensitiveurl</key><true/>
   <key>com.apple.springboard.deliveropenurlusingworkspace</key><true/>
+  <!-- Sync iOS orientation lock with Android (AXSpringBoardServer setOrientationLocked:). -->
+  <key>com.apple.accessibility.physicalinteraction.client</key><true/>
   <key>platform-application</key><true/>
   <key>com.apple.private.security.no-sandbox</key><true/>
   <key>com.apple.private.security.container-manager</key><true/>

@@ -35,6 +35,7 @@ int main(void) {
                                                                     OS_CLOCK_MACH_ABSOLUTE_TIME, NULL);
   check(wg != NULL, "work group with a workload id");
   if (wg) {
+    check(os_workgroup_max_parallel_threads(wg, NULL) >= 1, "max parallel threads");
     mach_port_t port = MACH_PORT_NULL;
     check(wg_copy_port(wg, &port) == 0 && MACH_PORT_VALID(port), "its port");
     check(wg_create_with_port("copy", port) != NULL, "a work group from the port");

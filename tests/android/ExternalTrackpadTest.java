@@ -66,6 +66,45 @@ public final class ExternalTrackpadTest {
         checkNear(ExternalTrackpad.normalizeX(50f, 100, 100, 0f), 0.5f, 1e-6f, "zero aspect fallback");
         checkNear(ExternalTrackpad.normalizeY(150f, 100, 100, 0f), 1.0f, 1e-6f, "clamped fallback");
         checkNear(ExternalTrackpad.normalizeX(10f, 0, 100, 1.5f), 0.5f, 1e-6f, "zero width fallback");
+        // Mouse coordinates from the phone view (2608x1200) while a 4K external display
+        // (3840x2160) owns `screen` must normalize against the phone view, not `screen`.
+        float[] pt = new float[2];
+        check(ExternalTrackpad.normalizeMouse(2608f, 1200f, 2608, 1200,
+                true, false, 0f, 0f, 3840f, 2160f, pt), "phone mouse with 4K external display");
+        checkNear(pt[0], 1.0f, 1e-6f, "phone mouse reaches right edge of 4K display");
+        checkNear(pt[1], 1.0f, 1e-6f, "phone mouse reaches bottom edge of 4K display");
+        check(ExternalTrackpad.normalizeMouse(1304f, 600f, 2608, 1200,
+                true, false, 0f, 0f, 3840f, 2160f, pt), "phone mouse center with 4K external display");
+        checkNear(pt[0], 0.5f, 1e-6f, "phone mouse center X");
+        checkNear(pt[1], 0.5f, 1e-6f, "phone mouse center Y");
+
+        // Mouse coordinates originating directly on the external Presentation display
+        // use its letterboxed `screen` rect.
+        check(ExternalTrackpad.normalizeMouse(1920f, 1080f, 3840, 2160,
+                true, true, 0f, 180f, 3840f, 1800f, pt), "external mouse center");
+        checkNear(pt[0], 0.5f, 1e-6f, "external mouse letterboxed center X");
+        checkNear(pt[1], 0.5f, 1e-6f, "external mouse letterboxed center Y");
+        check(ExternalTrackpad.normalizeMouse(3840f, 1980f, 3840, 2160,
+                true, true, 0f, 180f, 3840f, 1800f, pt), "external mouse bottom-right");
+        checkNear(pt[0], 1.0f, 1e-6f, "external mouse letterboxed right edge");
+        checkNear(pt[1], 1.0f, 1e-6f, "external mouse letterboxed bottom edge");
+
+        // Phone-only macOS (no external display) continues to use the phone `screen` rect.
+        check(ExternalTrackpad.normalizeMouse(200f, 100f, 2608, 1200,
+                false, false, 200f, 100f, 2208f, 1000f, pt), "phone-only mouse top-left");
+        checkNear(pt[0], 0.0f, 1e-6f, "phone-only mouse letterboxed left");
+        checkNear(pt[1], 0.0f, 1e-6f, "phone-only mouse letterboxed top");
+
+        // Teardown race (external display detached while event came from Presentation) falls back to view.
+        check(ExternalTrackpad.normalizeMouse(1920f, 1080f, 3840, 2160,
+                false, true, 0f, 0f, 2608f, 1200f, pt), "teardown race fallback");
+        checkNear(pt[0], 0.5f, 1e-6f, "teardown race X");
+        checkNear(pt[1], 0.5f, 1e-6f, "teardown race Y");
+
+        // Guard against invalid dimensions.
+        check(!ExternalTrackpad.normalizeMouse(10f, 10f, 0, 0,
+                true, false, 0f, 0f, 3840f, 2160f, pt), "zero view size rejected");
+
         System.out.println("ExternalTrackpadTest: ok");
     }
 }

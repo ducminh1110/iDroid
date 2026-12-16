@@ -1,0 +1,306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Everett <everettjf@live.com>
+Date: Tue, 15 Dec 2026 14:57:17 -0800
+Subject: [PATCH] Lower threadgroup global addresses on phi edges
+
+Carry the byte offsets of bare threadgroup globals through selection and materialize them on incoming edges. Keep refusing constants outside the planned arena. Bump the semantics version because an earlier refusal now produces a module.
+
+Upstream-Status: Pending
+Signed-off-by: Everett <everettjf@live.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ crates/metal2vulkan/src/lower/access/local.rs | 17 +++---
+ crates/metal2vulkan/src/lower/access/phis.rs  | 34 +++++++++--
+ .../metal2vulkan/src/lower/access/pointer.rs  | 11 +++-
+ crates/metal2vulkan/src/lower/select.rs       |  2 +-
+ crates/metal2vulkan/src/tests/engine_arena.rs | 61 +++++++++++--------
+ 6 files changed, 86 insertions(+), 41 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 68fdad10e3ddd922b8e62fe6010cdb214bedb170..9214f6035f8befc953af92bc88f5bfe8af3da26a 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2477;
++pub const SEMANTICS_VERSION: u32 = 2478;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/access/local.rs b/crates/metal2vulkan/src/lower/access/local.rs
+index 5b1b1dcc32db5f9ac1ea4c93e44b483bc559054d..7e6aece564144d42b511fcce96603232e98047f1 100644
+--- a/crates/metal2vulkan/src/lower/access/local.rs
++++ b/crates/metal2vulkan/src/lower/access/local.rs
+@@ -30,7 +30,7 @@
+ //!   never null, so its unsigned or equality compare with the null constant is a constant; a
+ //!   private pointer that may be null compares its offset with 0, below every object as Metal's
+ //!   null is below every address;
+-//! - a `phi` whose constant incoming values are all null takes offset 0 from each;
++//! - a `phi` takes a threadgroup global's planned offset, or 0 for a private null;
+ //! - a non-atomic load or store of a scalar or 2–4-lane vector is one word-composed leaf
+ //!   (`memory::leaf`) in the arena's word memory (`memory::arena::ArenaMem`), or, in a typed
+ //!   object, an `OpLoad`/`OpStore` of the held form through an access chain whose dynamic indices
+@@ -101,7 +101,7 @@
+ //! Not lowered here (`Unsupported{Lowering(Access), NotImplemented}`): pointers into these homes
+ //! stored anywhere else or converted to integers, a compare of pointers into different homes or
+ //! of a threadgroup or typed pointer that may be null, a signed compare with null, a phi with a
+-//! constant pointer operand other than a private pointer's null, a `select` on a constant
++//! constant pointer operand other than a private pointer's null or a threadgroup arena global, a `select` on a constant
+ //! condition, and aggregate accesses.
+ //!
+ //! **An integer threadgroup address** (`inttoptr` of an integer literal) names a byte of Metal's
+@@ -503,6 +503,8 @@ pub struct TypedObject {
+ /// The arenas and typed objects a function uses, fixed while selecting.
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+ pub struct LocalPlan {
++    /// Byte offsets of threadgroup globals used as incoming phi constants.
++    pub phi_offsets: BTreeMap<ConstId, u32>,
+     /// The threadgroup arena's shape, when a threadgroup pointer is used.
+     pub tg: Option<TgShape>,
+     /// The private arena's byte size, when a pointer into it is used.
+@@ -1162,20 +1164,19 @@ fn arena_null(cx: &SelectCx<'_>, arena: Arena) -> bool {
+ }
+ 
+ /// The lowered representation of an arena or typed-object pointer `v`
+-/// (`DemoteTy::ArenaOffset`), `None` for any other pointer. A phi with a constant incoming
+-/// pointer is refused (its copy would need the constant materialized in the incoming block),
+-/// but for the null pointer into an arena that keeps its first word for it, whose copy stores
+-/// offset 0.
++/// (`DemoteTy::ArenaOffset`), `None` for any other pointer. Constant incoming pointers must be representable
++/// by a planned threadgroup global offset or the reserved private null offset.
+ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>, Error> {
+     let Some(home) = home_of(cx, v) else {
+         return Ok(None);
+     };
+     if let Some(i) = super::phis::incoming(cx, v)? {
+-        let null_only = match home {
++        let accepted = match home {
++            Home::Arena(Arena::Threadgroup) => i.tg_globals_only,
+             Home::Arena(arena) => arena_null(cx, arena) && !i.not_null,
+             _ => false,
+         };
+-        if i.constant && !null_only {
++        if i.constant && !accepted {
+             return Err(refuse(AccessCause::ConstantOperand));
+         }
+     }
+diff --git a/crates/metal2vulkan/src/lower/access/phis.rs b/crates/metal2vulkan/src/lower/access/phis.rs
+index 0955ecceccb63dda38f9588046601b62fba2a380..53ff8af2d3c10e07db07d36271de2b0e95cb03dc 100644
+--- a/crates/metal2vulkan/src/lower/access/phis.rs
++++ b/crates/metal2vulkan/src/lower/access/phis.rs
+@@ -3,8 +3,8 @@
+ //! A pointer phi's lowered representation refuses some incoming values, and each family that owns
+ //! a representation asks about its own: a static fat pointer refuses a constant other than null
+ //! and a blob pointer (`access::lowered_pointer`), a wide pointer anything neither null nor wide
+-//! (`dynamic::lowered_pointer`), and a handle, an arena or typed-object offset, and a blob offset
+-//! any constant (`handle`, `local`, `blob`). Every read of the phi's representation (each
++//! (`dynamic::lowered_pointer`), and local arenas accept only planned threadgroup
++//! global addresses or private nulls. Every read of the phi's representation (each
+ //! operand, each block-crossing use) asked again, a walk of the incoming values per read, which
+ //! was quadratic in a function whose many uses read a phi of many incoming values. Each answer is a
+ //! function of the body, the memory plan, and the root sets selection read before any instruction
+@@ -14,7 +14,7 @@
+ 
+ use std::collections::BTreeMap;
+ 
+-use crate::air::ir::{InstId, InstKind, Type, Value};
++use crate::air::ir::{Const, ConstId, InstId, InstKind, Type, Value};
+ use crate::budget::{tree_bytes, Meter};
+ use crate::error::{AccessCause, Error};
+ use crate::lower::select::SelectCx;
+@@ -34,6 +34,8 @@ pub struct PhiFacts {
+ pub(super) struct Incoming {
+     /// Some incoming value is a constant.
+     pub(super) constant: bool,
++    /// Every constant names a global with a known offset in the threadgroup arena.
++    pub(super) tg_globals_only: bool,
+     /// Some incoming value is a constant other than the null pointer (or an undefined one),
+     /// whatever its space.
+     pub(super) not_null: bool,
+@@ -64,7 +66,7 @@ impl PhiFacts {
+ }
+ 
+ /// Read every pointer phi's incoming values in the entry function, once each.
+-pub fn plan(cx: &SelectCx<'_>, m: &mut Meter) -> Result<PhiFacts, Error> {
++pub fn plan(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<PhiFacts, Error> {
+     let mut facts = PhiFacts::default();
+     let result = fill(cx, &mut facts, m);
+     match result {
+@@ -76,7 +78,7 @@ pub fn plan(cx: &SelectCx<'_>, m: &mut Meter) -> Result<PhiFacts, Error> {
+     }
+ }
+ 
+-fn fill(cx: &SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<(), Error> {
++fn fill(cx: &mut SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<(), Error> {
+     let entry = std::mem::size_of::<(InstId, Incoming)>();
+     for (id, inst) in cx.body.insts.iter() {
+         let InstKind::Phi { incoming, .. } = &inst.kind else {
+@@ -87,6 +89,7 @@ fn fill(cx: &SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<(), Er
+         }
+         m.tick(1)?;
+         let mut constant = false;
++        let mut tg_globals_only = true;
+         let mut not_null = false;
+         let mut fat = None;
+         let mut not_wide = false;
+@@ -96,6 +99,26 @@ fn fill(cx: &SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<(), Er
+             // A pointer loaded through the null pointer is the null pointer in any phi's form
+             // (`pointer::phi_incoming`).
+             let null = pointer::null_constant(cx, *x) || pointer::null_load(cx, *x);
++            if let Value::Const(c) = *x {
++                let offset = match cx.entry.module.consts().get(c).map(|k| &k.value) {
++                    Some(Const::GlobalAddr(g)) => cx
++                        .memory
++                        .tg_arena
++                        .entry(crate::memory::plan::ArenaObject::Global(*g))
++                        .and_then(|e| u32::try_from(e.offset).ok()),
++                    _ => None,
++                };
++                if let Some(off) = offset {
++                    if let std::collections::btree_map::Entry::Vacant(slot) =
++                        cx.families.access.local.phi_offsets.entry(c)
++                    {
++                        m.charge(tree_bytes(1, std::mem::size_of::<(ConstId, u32)>()))?;
++                        slot.insert(off);
++                    }
++                } else {
++                    tg_globals_only = false;
++                }
++            }
+             constant |= is_const;
+             not_null |= is_const && !pointer::null_pointer_constant(cx, *x);
+             not_wide |= !null && (is_const || !dynamic::is_wide(cx, *x));
+@@ -118,6 +141,7 @@ fn fill(cx: &SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<(), Er
+             id,
+             Incoming {
+                 constant,
++                tg_globals_only,
+                 not_null,
+                 fat: fat.unwrap_or(Fat::Plain),
+                 not_wide,
+diff --git a/crates/metal2vulkan/src/lower/access/pointer.rs b/crates/metal2vulkan/src/lower/access/pointer.rs
+index e9622ce82ce49af7f6b0735e03de65b54e989bc0..c978c7c13850278553bfb86d44cd22862e7df382 100644
+--- a/crates/metal2vulkan/src/lower/access/pointer.rs
++++ b/crates/metal2vulkan/src/lower/access/pointer.rs
+@@ -661,8 +661,8 @@ pub fn null_operand(
+     null_value(fb, &DemoteTy::FatPtr)
+ }
+ 
+-/// The value phi `phi`'s copy on an incoming edge stores for incoming value `src`: a null
+-/// pointer constant in the phi's representation, else `src`'s value.
++/// The value phi `phi`'s copy on an incoming edge stores for incoming value `src`: a planned
++/// constant (including threadgroup offsets), a null in the phi's representation, or `src`'s value.
+ pub fn phi_incoming(
+     cx: &mut EmitCx<'_>,
+     fb: &mut FunctionBuilder<'_>,
+@@ -673,6 +673,13 @@ pub fn phi_incoming(
+     if let Some(x) = super::handle::phi_constant(cx, fb, phi, src)? {
+         return Ok(x);
+     }
++    if let Some(Value::Const(c)) = cx.plan.values.value(src) {
++        if let Some(&offset) = cx.plan.families.access.local.phi_offsets.get(&c) {
++            if phi_ty(cx, phi) == Some(DemoteTy::ArenaOffset) {
++                return k32(fb, offset);
++            }
++        }
++    }
+     // A null thread pointer into an arena that keeps its first word for null is offset 0
+     // (`memory::plan::ArenaLayout::null_word`); the families whose offsets have no null refuse
+     // a phi with a constant incoming value (`access::local::lowered_pointer`).
+diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
+index 3fb4ccde0737163febec99d21c5c4d54f0c214e4..cf1b38d840908db8daeeb3b51f5eb4f10233b0d6 100644
+--- a/crates/metal2vulkan/src/lower/select.rs
++++ b/crates/metal2vulkan/src/lower/select.rs
+@@ -1183,7 +1183,7 @@ fn select_entry(
+     let bytes = table.saturating_add(n.saturating_mul(8));
+     m.charge(bytes)?;
+     // The pointer phis' incoming values, once per phi, before any use reads them.
+-    let phis = match access::phis::plan(&cx, m) {
++    let phis = match access::phis::plan(&mut cx, m) {
+         Ok(p) => p,
+         Err(err) => {
+             m.release(bytes);
+diff --git a/crates/metal2vulkan/src/tests/engine_arena.rs b/crates/metal2vulkan/src/tests/engine_arena.rs
+index b5a67be4e84577d2360bb84239049ece0a82c5bd..5e3027f2ac34c218e3701a942b3b437c69f59cb8 100644
+--- a/crates/metal2vulkan/src/tests/engine_arena.rs
++++ b/crates/metal2vulkan/src/tests/engine_arena.rs
+@@ -878,14 +878,25 @@ exit:
+     }
+ }
+ 
+-/// A `select` between two threadgroup globals' addresses selects their arena offsets.
++/// Both forms of a join must preserve the second global's nonzero offset.
+ #[test]
+-fn a_select_of_threadgroup_globals_selects_their_offsets() {
++fn threadgroup_global_joins_preserve_their_offsets() {
+     let globals = "@g1 = internal addrspace(3) global [16 x i32] undef, align 4\n\
+                    @g2 = internal addrspace(3) global [16 x i32] undef, align 4";
+-    let body = r#"  %odd = trunc i32 %t to i1
+-  %s1 = select i1 %odd, ptr addrspace(3) @g1, ptr addrspace(3) @g2
+-  %s2 = select i1 %odd, ptr addrspace(3) @g2, ptr addrspace(3) @g1
++    let select = "  %s1 = select i1 %odd, ptr addrspace(3) @g1, ptr addrspace(3) @g2
++  %s2 = select i1 %odd, ptr addrspace(3) @g2, ptr addrspace(3) @g1";
++    let phi = "  br i1 %odd, label %left, label %right
++left:
++  br label %join
++right:
++  br label %join
++join:
++  %s1 = phi ptr addrspace(3) [ @g1, %left ], [ @g2, %right ]
++  %s2 = phi ptr addrspace(3) [ @g2, %left ], [ @g1, %right ]";
++    for (name, join) in [("tg_select", select), ("tg_phi", phi)] {
++        let body = format!(
++            "  %odd = trunc i32 %t to i1
++{join}
+   %q1 = getelementptr inbounds [16 x i32], ptr addrspace(3) %s1, i32 0, i32 %t
+   %a = add i32 %t, 100
+   store i32 %a, ptr addrspace(3) %q1, align 4
+@@ -895,25 +906,27 @@ fn a_select_of_threadgroup_globals_selects_their_offsets() {
+   %r1 = getelementptr inbounds [16 x i32], ptr addrspace(3) @g1, i32 0, i32 %t
+   %v0 = load i32, ptr addrspace(3) %r1, align 4
+   %r2 = getelementptr inbounds [16 x i32], ptr addrspace(3) @g2, i32 0, i32 %t
+-  %v1 = load i32, ptr addrspace(3) %r2, align 4"#;
+-    let Some(bc) = assemble("tg_select", &two_word_kernel("tg_select", globals, body)) else {
+-        return;
+-    };
+-    for stem in PROFILES {
+-        let prof = p(stem);
+-        l3(&bc, "tg_select", &prof, stem);
+-        let (plan, m) = typed_module(&bc, "tg_select", &prof).expect("module");
+-        let res = resources(&plan, 0, 32, 16, &[]);
+-        let want: Vec<u32> = (0..16u32)
+-            .flat_map(|t| {
+-                if t % 2 == 1 {
+-                    [t + 100, t + 200]
+-                } else {
+-                    [t + 200, t + 100]
+-                }
+-            })
+-            .collect();
+-        assert_eq!(run_both(&m, &res).expect("run"), want, "{stem}");
++  %v1 = load i32, ptr addrspace(3) %r2, align 4"
++        );
++        let Some(bc) = assemble(name, &two_word_kernel(name, globals, &body)) else {
++            return;
++        };
++        for stem in PROFILES {
++            let prof = p(stem);
++            l3(&bc, name, &prof, stem);
++            let (plan, m) = typed_module(&bc, name, &prof).expect("module");
++            let res = resources(&plan, 0, 32, 16, &[]);
++            let want: Vec<u32> = (0..16u32)
++                .flat_map(|t| {
++                    if t % 2 == 1 {
++                        [t + 100, t + 200]
++                    } else {
++                        [t + 200, t + 100]
++                    }
++                })
++                .collect();
++            assert_eq!(run_both(&m, &res).expect("run"), want, "{stem}");
++        }
+     }
+ }
+ 

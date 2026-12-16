@@ -17,7 +17,7 @@ Facts to get right when describing iDroid:
 - Kernel: Linux 4.19+ without PAuth. CPUs with PAuth need 5.13+ or a kernel with PAC key control backported (e.g. Android 5.10 GKI).
 - Memory: 6 GB for iOS, 8 GB recommended. Support for 4 GB is experimental. Enable memory expansion if available.
 - Free storage: 50 GB, or about 39 GB when installing from an IPSW file already on the phone.
-- GPU: optional. On Android 11 and later, Metal is translated to Vulkan on supported GPUs (Qualcomm Adreno today, at up to 120 FPS). On Mali and PowerVR, iOS draws on the processor, which works but is slow.
+- GPU: Metal is translated to Vulkan on supported GPUs with Android 11 or later, at up to 120 FPS. Other devices are not supported: CPU rendering can be chosen there, and is slow.
 - No root, no unlocked bootloader, no computer (except ADB for the child-process limit on Android 12).
 
 ## What works today

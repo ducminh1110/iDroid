@@ -1,5 +1,8 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
+    <string name="net_lan">ローカル ネットワーク</string>
+    <string name="net_lan_on">許可済み · Android の設定でアクセスを管理</string>
+    <string name="net_lan_off">ゲストアプリがローカル ネットワーク上のデバイスに接続することを許可</string>
     <string name="net_check">ネットワーク診断</string>
     <string name="net_check_detail">Android の接続状況、ゲストの DNS および HTTPS を確認</string>
     <string name="net_host">Android · %s</string>
@@ -21,4 +24,7 @@
     <string name="net_skipped">未実行</string>
     <string name="net_http">接続できましたが、サーバーが 2xx 以外のステータスを返しました</string>
     <string name="net_tls">TLS または証明書エラー</string>
+    <string name="net_context">VPN · %1$s\nプライベート DNS · %2$s</string>
+    <string name="net_enabled">オン</string>
+    <string name="net_disabled">オフ</string>
 </resources>

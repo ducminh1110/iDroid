@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weishu <twsxtd@gmail.com>
+Date: Wed, 9 Dec 2026 09:19:45 +0800
+Subject: [PATCH] Build against the metal2vulkan working copy beside this one
+
+Point the three metal2vulkan crates at the adjacent working copy from
+scripts/gpu-sources.sh. Align the workspace pin with 13d88d6e636b.
+
+Upstream now carries full-width BlockIds throughout. Keep the fault
+report regression test for two live blocks with identical low 32 bits.
+
+iDroid: c4c9bb0
+Upstream-Status: Inappropriate [iDroid's build layout]
+Signed-off-by: ghost <ghost@gmail.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ Cargo.toml                                        | 11 +++++++++--
+ crates/reims-vgpu-vulkan/src/rt_platform/fault.rs |  8 +++++++-
+ 2 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index cac3f086cd604d8684d836791fd826d30c224dba..d21bd7290348428df45d834eb6f01184bce06ace 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -33,11 +33,11 @@ reims-vgpu-graphics = { path = "crates/reims-vgpu-graphics" }
+ reims-vgpu-video = { path = "crates/reims-vgpu-video" }
+ # metal2vulkan's Metal types, for the Metal enums and descriptor values the runtime's calls take,
+ # from metal2vulkan's public repository at the commit both name.
+-metal2vulkan = { git = "https://github.com/steelbrain/metal2vulkan", rev = "a8ff253277bad736023ab2a0365fe148d4fb28c9" }
++metal2vulkan = { git = "https://github.com/steelbrain/metal2vulkan", rev = "13d88d6e636b3b8052906604d8ec29a11eb212ec" }
+ # The Vulkan platform's runtime (architecture D1), metal2vulkan-runtime: a Metal-shaped API on
+ # Vulkan, one path for every device, under reims-vgpu-vulkan's `rt_platform` and `seam` and
+ # reims-vgpu's `pool::rt_blocks`.
+-metal2vulkan-runtime = { git = "https://github.com/steelbrain/metal2vulkan", rev = "a8ff253277bad736023ab2a0365fe148d4fb28c9" }
++metal2vulkan-runtime = { git = "https://github.com/steelbrain/metal2vulkan", rev = "13d88d6e636b3b8052906604d8ec29a11eb212ec" }
+ # The hashes of the Vulkan platform's metallib sources (reims-vgpu-vulkan/build.rs).
+ sha2 = "0.10.9"
+ # A display window's swapchain on Linux (reims-vgpu-vulkan/src/swapchain.rs), at the runtime's
+@@ -136,3 +136,10 @@ debug-assertions = true
+ # suite's `checked` pass leaves them off, and release has none at all (D36).
+ [profile.checked.package.objc2]
+ debug-assertions = false
++
++# iDroid: metal2vulkan from the working copy beside this one (work/src/metal2vulkan), the pinned
++# commit with the Android port's changes to the runtime.
++[patch."https://github.com/steelbrain/metal2vulkan"]
++metal2vulkan = { path = "../metal2vulkan/crates/metal2vulkan" }
++metal2vulkan-air = { path = "../metal2vulkan/crates/metal2vulkan-air" }
++metal2vulkan-runtime = { path = "../metal2vulkan/crates/metal2vulkan-runtime" }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs b/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
+index 1942e06719089d7dd4d6dc061eba8e51b477f674..0f00a48877f9ccff99045718d4c3e22547808d6d 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
+@@ -2316,7 +2316,7 @@ mod tests {
+     fn an_exported_block_rt_names_is_joined_to_the_objects_in_it() {
+         let held = [
+             exported(12, ObjectKind::Buffer, 0x1_0000_0005, 0xe0, 0x1000),
+-            exported(14, ObjectKind::Buffer, 0x1_0000_0006, 0, 0x1000),
++            exported(0x1_0000_000c, ObjectKind::Buffer, 0x1_0000_0006, 0, 0x1000),
+             ExportedObject {
+                 gone: true,
+                 ..exported(12, ObjectKind::Texture, 0x1_0000_0007, 0x100, 0x800)
+@@ -2330,6 +2330,12 @@ mod tests {
+              live object of the tables"
+         );
+         assert_eq!(exports_text(&[], &held), "");
++        // This block and block 12 have the same low word.
++        assert_eq!(
++            exports_text(&[0x1_0000_000c], &held),
++            "; export block 4294967308 holds buffer 0x100000006 of context 3 (Private, length \
++             0x1000, at offset 0x0 in it)"
++        );
+     }
+ 
+     fn block(what: &str, gpu_address: u64, len: u64, import: Option<&'static str>) -> MappedBlock {

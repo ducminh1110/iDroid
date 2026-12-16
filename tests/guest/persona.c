@@ -49,6 +49,12 @@ int main(int argc, char** argv) {
     return (r == 0 && in_c == 1 && strcmp(cpath, argv[2]) == 0) ? 0 : 1;
   }
   int bad = 0;
+  // kpersona_info v2 layout as in kernel/bsd_misc.cpp. UserManagement
+  // reuses the preallocated mobile persona when looking up UID 501.
+  int (*lookup)(uid_t, void*) = dlsym(RTLD_DEFAULT, "kpersona_info");
+  uint32_t info[87] = {2};
+  bad += !lookup || lookup(1000, info) != 0 || info[86] != 501 ||
+         strcmp((const char*)info + 88, "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5") != 0;
   uid_t mine = voucher_get_current_persona();
   enum { kOther = 1001 };
   mach_voucher_t kv = persona_voucher(kOther);

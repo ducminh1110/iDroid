@@ -77,9 +77,14 @@ int64_t getdirentries64(int fd, uint8_t* out, size_t cap, int64_t* base, int* er
       memcpy(r + 18, &nl, 2);
       r[20] = e->d_type;
       memcpy(r + 21, e->d_name, namlen + 1);
+      if (rec > 21 + namlen + 1) memset(r + 21 + namlen + 1, 0, rec - (21 + namlen + 1));
       used += rec;
       pos = e->d_off;
       i += e->d_reclen;
+    }
+    if (full && used == 0) {
+      *err = d::EINVAL_;
+      return -1;
     }
     if (full || used) {
       if (!full) lseek(fd, pos, SEEK_SET);

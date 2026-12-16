@@ -1,0 +1,461 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tqmane <nomu78@iwink.jp>
+Date: Sun, 13 Dec 2026 22:03:04 +0900
+Subject: [PATCH] bundle: order asynchronous replaceRegion uploads on the GPU
+
+A staging blit retains the caller's bytes. Committing the blit before
+a reader on another queue still lets the reader run first when the
+copy queue has work in flight. On Adreno 840 the concurrent metaltri
+test periodically read the previous upload, even after waiting for
+the blit to be scheduled.
+
+Have the device's internal copy queue signal its existing GPU timeline
+for the blit. After the post has published its sequence number, the
+next buffer on each other queue names the latest upload in its single
+SURFACE_ORDER op. This also works for a consumer beyond the 256 slots
+of COMMIT_ORDER. The copy queue never waits on itself.
+
+Wait for completion on readback, on a shared export, without both
+ordering features or a producer slot, and when the post is deferred.
+Reserve-backed slices still wait before reusing their storage.
+
+Exercise publication, coalescing, the synchronous fallback and slot
+exhaustion in the bundle shell tests.
+
+Upstream-Status: Pending
+Signed-off-by: tqmane <nomu78@iwink.jp>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ guest/bundle/src/RgfxCommandObjects.h  |  7 +++
+ guest/bundle/src/RgfxCommandObjects.mm | 47 +++++++++++++---
+ guest/bundle/src/RgfxCommitOrder.hpp   | 30 ++++++++--
+ guest/bundle/src/RgfxIOSurface.h       |  8 ++-
+ guest/bundle/src/RgfxIOSurface.mm      | 12 +++-
+ guest/bundle/src/RgfxTexture.mm        | 76 +++++++++++++++++---------
+ guest/bundle/tests/shell_tests.mm      | 47 +++++++++++++++-
+ 7 files changed, 184 insertions(+), 43 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.h b/guest/bundle/src/RgfxCommandObjects.h
+index f2f5a1b749e02df042a4cfde128c041b9331d628..515147a77bddcca88cd0e00b7d3899004952cc72 100644
+--- a/guest/bundle/src/RgfxCommandObjects.h
++++ b/guest/bundle/src/RgfxCommandObjects.h
+@@ -204,6 +204,9 @@ NS_ASSUME_NONNULL_BEGIN
+ - (void)rgfxJoinCommitOrder:(std::shared_ptr<class RgfxCommitOrder>)order;
+ #endif
+ 
++/// Whether this queue holds a slot in process-wide cross-queue commit ordering.
++- (BOOL)rgfxHasCommitOrder;
++
+ @end
+ 
+ // --- the command buffer ------------------------------------------------------
+@@ -241,6 +244,10 @@ NS_ASSUME_NONNULL_BEGIN
+ /// The error options the buffer's descriptor asked for (errorOptions answers them).
+ - (void)rgfxSetErrorOptions:(MTLCommandBufferErrorOption)options;
+ 
++/// Commit a blit on the device's internal copy queue. YES only after its GPU signal
++/// is published for other queues. Otherwise the caller waits for completion.
++- (BOOL)rgfxCommitUpload;
++
+ /// Encodes the buffer's one encoder, a video encoder on the session `session`, of `codec`
+ /// (RGFX_VIDEO_CODEC_*), holding one decode (RGFX_OP_VIDEO_DECODE_H264 or _H265): the access unit
+ /// that is `bitstream`'s first `bytes` bytes, after the `size` bytes of parameter sets at
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index cc774bfb1986d63e456c9734d925e42cdf875aa9..36980e9ad506a09b0cb7f2da92f61b3f9c509153 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -738,7 +738,9 @@ - (BOOL)rgfxPresents;
+ /// is to be committed after (RgfxCommitOrder::name), none where the queue takes no part.
+ - (std::vector<RgfxSurfaceOrderWait>)rgfxNameCommitOrder;
+ /// A buffer of the queue went on its ring at `seqno` (RgfxCommitOrder::posted).
+-- (void)rgfxNotePosted:(uint64_t)seqno;
++- (void)rgfxNotePosted:(uint64_t)seqno signalsUpload:(BOOL)signals namedUpload:(uint64_t)named;
++/// The most recent upload that this queue has yet to wait for, if any.
++- (RgfxSurfaceOrderWait)rgfxUploadBefore;
+ /// The group finish waits on: a buffer committed with a reader enters it, and leaves it once it
+ /// has completed and run its handlers.
+ - (dispatch_group_t)rgfxCommittedGroup;
+@@ -832,6 +834,7 @@ @implementation RgfxCommandQueue {
+ 	std::shared_ptr<RgfxCommitOrder> _commitOrder;
+ 	size_t _commitSlot;
+ 	RgfxCommitNamed _commitNamed;
++	uint64_t _namedUpload;
+ 	// What Metal's base queue keeps for its SPI (MTLCommandQueueSPI, below): what its descriptor
+ 	// named (rgfxTakeDescriptor:), its switches, and the statistics' and counters' settings.
+ 	NSUInteger _qosLevel;
+@@ -970,6 +973,17 @@ - (void)rgfxJoinCommitOrder:(std::shared_ptr<RgfxCommitOrder>)order
+ 	_commitOrder = std::move(order);
+ }
+ 
++- (RgfxSurfaceOrderWait)rgfxUploadBefore
++{
++	return _commitOrder ? _commitOrder->uploadBefore(self.rgfxObjId, _namedUpload)
++	                    : RgfxSurfaceOrderWait{};
++}
++
++- (BOOL)rgfxHasCommitOrder
++{
++	return _commitOrder != nullptr && _commitSlot != RgfxCommitOrder::kNoSlot;
++}
++
+ - (std::vector<RgfxSurfaceOrderWait>)rgfxNameCommitOrder
+ {
+ 	std::vector<RgfxSurfaceOrderWait> waits;
+@@ -978,10 +992,14 @@ - (void)rgfxJoinCommitOrder:(std::shared_ptr<RgfxCommitOrder>)order
+ 	return waits;
+ }
+ 
+-- (void)rgfxNotePosted:(uint64_t)seqno
++- (void)rgfxNotePosted:(uint64_t)seqno signalsUpload:(BOOL)signals namedUpload:(uint64_t)named
+ {
+-	if (_commitOrder != nullptr)
+-		_commitOrder->posted(_commitSlot, seqno);
++	if (_commitOrder == nullptr)
++		return;
++	_commitOrder->posted(_commitSlot, seqno);
++	if (signals)
++		_commitOrder->postedUpload(self.rgfxObjId, seqno);
++	_namedUpload = std::max(_namedUpload, named);
+ }
+ 
+ - (NSUInteger)maxCommandBufferCount
+@@ -1899,6 +1917,10 @@ @implementation RgfxCmdBuffer {
+ 	// post once every buffer before it is.
+ 	BOOL _enqueued;
+ 	std::atomic<bool> _readyToPost;
++	// Only for a replaceRegion: blit. Its signal goes on the copy queue's GPU timeline.
++	// Publication is separate: a commit may return with its post still waiting behind another.
++	BOOL _signalsUpload;
++	std::atomic<bool> _uploadPosted;
+ 	// The drawables it presents (rgfxPresentWaits), counted before the commit.
+ 	std::atomic<uint32_t> _presentWaits;
+ 	uint64_t _seqno;
+@@ -2558,8 +2580,9 @@ - (void)rgfxPost
+ 	// accesses at its submission, which waits for the buffers enqueued before it on its queue to
+ 	// be committed (rgfxIOSurfaceNameOrder).
+ 	std::vector<RgfxSurfaceOrderWait> order;
+-	_surfaceReads =
+-	    rgfxIOSurfaceNameOrder(_encoder, _surfaceWrites, _surfaceUses, queue.rgfxObjId, &order);
++	const RgfxSurfaceOrderWait upload = [queue rgfxUploadBefore];
++	_surfaceReads = rgfxIOSurfaceNameOrder(_encoder, _surfaceWrites, _surfaceUses, queue.rgfxObjId,
++	                                     &order, upload, _signalsUpload);
+ 	_surfaceUses.clear();
+ 	// The copies it writes, named among their writers once it is posted: its completion may
+ 	// clear _surfaceWrites by then.
+@@ -2690,8 +2713,11 @@ - (void)rgfxPost
+ 	}
+ 	// On its ring: the posts of other queues from here name it (RgfxCommitOrder::posted).
+ 	if (posted) {
+-		[queue rgfxNotePosted:_seqno];
++		const BOOL publish = _signalsUpload && !held;
++		[queue rgfxNotePosted:_seqno signalsUpload:publish namedUpload:upload.seqno];
+ 		_onRing.store(true, std::memory_order_release);
++		if (publish)
++			_uploadPosted.store(true, std::memory_order_release);
+ 	}
+ 	if (posted) {
+ 		{
+@@ -3637,6 +3663,13 @@ - (void)rgfxSetErrorOptions:(MTLCommandBufferErrorOption)options
+ {
+ 	_errorOptions = options;
+ }
++
++- (BOOL)rgfxCommitUpload
++{
++	_signalsUpload = rgfxIOSurfaceOrderEnabled() && [_queue rgfxHasCommitOrder];
++	[self commit];
++	return _uploadPosted.load(std::memory_order_acquire);
++}
+ // What setLogs: gave, else an empty container.
+ - (id<MTLLogContainer>)logs
+ {
+diff --git a/guest/bundle/src/RgfxCommitOrder.hpp b/guest/bundle/src/RgfxCommitOrder.hpp
+index 90b67078bcb0d17ceddcc98fb9c94f09a51f8fb7..73749f556ceac13bc4194d4198d185324d20b969 100644
+--- a/guest/bundle/src/RgfxCommitOrder.hpp
++++ b/guest/bundle/src/RgfxCommitOrder.hpp
+@@ -21,8 +21,8 @@
+ //   handful of queues), and names a queue only where its `posted` rose since this queue last
+ //   named it (RgfxCommitNamed, the queue's own, read and written only by its posts, which its
+ //   queue makes one at a time). A post that finds nothing new names nothing and carries no op.
+-// - **Past the table.** A queue that finds no free slot (more than kSlots live at once) names and
+-//   is named by no other: the host then commits its buffers as it takes them.
++// - **Past the table.** A queue that finds no free slot (more than kSlots live at once) is named
++//   by no other, though it still names the queues that hold slots.
+ //
+ // Header-only and free of Metal, so the shell tests drive it as the queues do.
+ //
+@@ -91,8 +91,6 @@ public:
+ 	// to `waits`, and noted in `named`.
+ 	void name(size_t slot, RgfxCommitNamed &named, std::vector<RgfxSurfaceOrderWait> &waits) const
+ 	{
+-		if (slot >= kSlots)
+-			return;
+ 		const size_t high = m_high.load(std::memory_order_seq_cst);
+ 		if (named.bySlot.size() < high)
+ 			named.bySlot.resize(high);
+@@ -123,7 +121,31 @@ public:
+ 		m_slots[slot].posted.store(seqno, std::memory_order_seq_cst);
+ 	}
+ 
++	// A device owns one internal copy queue for its lifetime. Only that queue
++	// publishes uploads, serially, after each blit goes on the ring. The
++	// release makes its immutable queue id visible together with the seqno.
++	// A consumer needs only the latest signal, even without a producer slot.
++	void postedUpload(uint64_t queue, uint64_t seqno)
++	{
++		m_uploadQueue.store(queue, std::memory_order_relaxed);
++		m_upload.store(seqno, std::memory_order_release);
++	}
++
++	RgfxSurfaceOrderWait uploadBefore(uint64_t queue, uint64_t named) const
++	{
++		const uint64_t seqno = m_upload.load(std::memory_order_acquire);
++		if (seqno <= named)
++			return {};
++		const uint64_t copy = m_uploadQueue.load(std::memory_order_relaxed);
++		if (copy == queue)
++			return {};
++		return {copy, seqno};
++	}
++
+ private:
++	std::atomic<uint64_t> m_uploadQueue{0};
++	std::atomic<uint64_t> m_upload{0};
++
+ 	// A slot's queue while a join empties its seqno: no queue's id (ids are a context's, under
+ 	// RGFX_CONTEXT_OBJ_ID_SHIFT's bits).
+ 	static constexpr uint64_t kClaiming = ~uint64_t(0);
+diff --git a/guest/bundle/src/RgfxIOSurface.h b/guest/bundle/src/RgfxIOSurface.h
+index 293acde53c4db189e1d1ba1ef725c98e426b21a2..9527ccf002fdeab74a6bf995f00a782d1a4ecfaa 100644
+--- a/guest/bundle/src/RgfxIOSurface.h
++++ b/guest/bundle/src/RgfxIOSurface.h
+@@ -293,10 +293,16 @@ std::vector<std::shared_ptr<void>> rgfxIOSurfaceNameUses(
+ /// only reads, whose readers it raises once posted (rgfxIOSurfaceNoteRead); empty without the
+ /// order. `named` is set to the buffers the op names, which its naming of its accesses takes
+ /// (rgfxIOSurfaceNoteCommitted, rgfxIOSurfaceNoteRead); empty without the order.
++/// An internal upload signals this same timeline. Merge its wait into the single
++/// SURFACE_ORDER op even when the consumer also names a writer of the same queue.
+ std::vector<std::shared_ptr<void>> rgfxIOSurfaceNameOrder(
+     RgfxEncoder *_Nonnull enc, const std::vector<std::shared_ptr<void>> &writes,
+     const std::vector<std::shared_ptr<void>> &uses, uint64_t queueObjId,
+-    std::vector<RgfxSurfaceOrderWait> *_Nonnull named);
++    std::vector<RgfxSurfaceOrderWait> *_Nonnull named, RgfxSurfaceOrderWait upload,
++    bool signalUpload);
++
++/// Whether the host provides a GPU timeline per queue for SURFACE_ORDER.
++bool rgfxIOSurfaceOrderEnabled();
+ 
+ /// Whether the process names its command buffers' order over IOSurfaces: where the device's
+ /// feature word holds RGFX_FEATURE_SURFACE_ORDER, as the device is made.
+diff --git a/guest/bundle/src/RgfxIOSurface.mm b/guest/bundle/src/RgfxIOSurface.mm
+index b860b8137f8995e64bd8dd60c0d067e9a5cc4fa3..4478f7225e4e68940446b7736ea271594c7fca6a 100644
+--- a/guest/bundle/src/RgfxIOSurface.mm
++++ b/guest/bundle/src/RgfxIOSurface.mm
+@@ -2178,20 +2178,28 @@ static void nameSlots(const RgfxSurfaceWriters *rec, uint64_t own,
+ 	return uses;
+ }
+ 
++bool rgfxIOSurfaceOrderEnabled()
++{
++	return gSurfaceOrder.load(std::memory_order_relaxed);
++}
++
+ std::vector<std::shared_ptr<void>> rgfxIOSurfaceNameOrder(
+     RgfxEncoder *enc, const std::vector<std::shared_ptr<void>> &writes,
+     const std::vector<std::shared_ptr<void>> &uses, uint64_t queueObjId,
+-    std::vector<RgfxSurfaceOrderWait> *named)
++    std::vector<RgfxSurfaceOrderWait> *named, RgfxSurfaceOrderWait upload, bool signalUpload)
+ {
+ 	std::vector<std::shared_ptr<void>> reads;
+ 	named->clear();
+-	if (!gSurfaceOrder.load(std::memory_order_relaxed) || (uses.empty() && writes.empty()))
++	if (!rgfxIOSurfaceOrderEnabled() ||
++	    (uses.empty() && writes.empty() && !signalUpload && upload.seqno == 0))
+ 		return reads;
+ 	// The buffers of other queues it runs after, as the surfaces' blocks name them now: of each
+ 	// surface it writes, the writers and the readers; of each it only reads, the writers. Each
+ 	// was posted before its slot named it, so before this post.
+ 	std::vector<RgfxSurfaceShadow *> seen;
+ 	std::vector<RgfxSurfaceOrderWait> waits;
++	if (upload.seqno)
++		waits.push_back(upload);
+ 	for (const auto &w : writes) {
+ 		auto *s = static_cast<RgfxSurfaceShadow *>(w.get());
+ 		if (std::find(seen.begin(), seen.end(), s) != seen.end())
+diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
+index 76ea2eee29368d18221d7de297b2ea3814ff658d..6c8a932dc36e61b2f03763d0e30f1f1061ba5d43 100644
+--- a/guest/bundle/src/RgfxTexture.mm
++++ b/guest/bundle/src/RgfxTexture.mm
+@@ -8,6 +8,7 @@
+ #import <IOSurface/IOSurfaceRef.h>
+ 
+ #import "RgfxBuffer.h"
++#import "RgfxCommandObjects.h"
+ #import "RgfxHeap.h"
+ #import "RgfxMetalError.h"
+ #import "RgfxMetalPrivate.h"
+@@ -2946,38 +2947,61 @@ - (BOOL)rgfxCopyRegionByBlit:(MTLRegion)region
+ 		                             device:(id<RgfxCopyReserving>)device
+ 		                              queue:queue];
+ 	}
+-	id<MTLCommandBuffer> cb = [queue commandBuffer];
+-	id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+-	if (staged == nullptr || blit == nil) {
++	if (staged == nullptr) {
+ 		static std::atomic<bool> logged{false};
+ 		rgfxNoteCopyRefused(logged, @"no staging buffer or command buffer for a CPU copy", self);
+-		[blit endEncoding];
+ 		return NO;
+ 	}
+-	if (toBytes) {
+-		[blit copyFromTexture:self
+-		                 sourceSlice:slice
+-		                 sourceLevel:level
+-		                sourceOrigin:region.origin
+-		                  sourceSize:region.size
+-		                    toBuffer:stage
+-		           destinationOffset:0
+-		      destinationBytesPerRow:shape.rowBytes
+-		    destinationBytesPerImage:stageImage];
+-	} else {
++	if (!toBytes) {
+ 		copyRows(staged, shape.rowBytes, stageImage, caller, bytesPerRow, imageBytes);
+-		[blit copyFromBuffer:stage
+-		           sourceOffset:0
+-		      sourceBytesPerRow:shape.rowBytes
+-		    sourceBytesPerImage:stageImage
+-		             sourceSize:region.size
+-		              toTexture:self
+-		       destinationSlice:slice
+-		       destinationLevel:level
+-		      destinationOrigin:region.origin];
+ 	}
+-	[blit endEncoding];
+-	[cb commit];
++	// Serialize command-buffer allocation, blit encoding and commit on the shared copy queue
++	// so concurrent replaceRegion: callers never enqueue behind an uncommitted sibling buffer
++	// and return before their blit is posted to the process-wide commit-order table.
++	// Staging allocation and CPU row copies remain outside this lock.
++	id<MTLCommandBuffer> cb = nil;
++	{
++		static std::mutex &copyCommitLock = *new std::mutex();
++		std::lock_guard<std::mutex> hold(copyCommitLock);
++		cb = [queue commandBuffer];
++		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++		if (blit == nil) {
++			static std::atomic<bool> logged{false};
++			rgfxNoteCopyRefused(logged, @"no staging buffer or command buffer for a CPU copy", self);
++			return NO;
++		}
++		if (toBytes) {
++			[blit copyFromTexture:self
++			                 sourceSlice:slice
++			                 sourceLevel:level
++			                sourceOrigin:region.origin
++			                  sourceSize:region.size
++			                    toBuffer:stage
++			           destinationOffset:0
++			      destinationBytesPerRow:shape.rowBytes
++			    destinationBytesPerImage:stageImage];
++		} else {
++			[blit copyFromBuffer:stage
++			           sourceOffset:0
++			      sourceBytesPerRow:shape.rowBytes
++			    sourceBytesPerImage:stageImage
++			             sourceSize:region.size
++			              toTexture:self
++			       destinationSlice:slice
++			       destinationLevel:level
++			      destinationOrigin:region.origin];
++		}
++		[blit endEncoding];
++		// The blit retains the staging buffer. Commit order alone does not prevent
++		// another queue's read from running while this upload is still held for
++		// room. Return early only with a GPU dependency for later consumers.
++		if (!toBytes && _share == nullptr && [cb isKindOfClass:[RgfxCmdBuffer class]]) {
++			if ([(RgfxCmdBuffer *)cb rgfxCommitUpload])
++				return YES;
++		} else {
++			[cb commit];
++		}
++	}
+ 	[cb waitUntilCompleted];
+ 	if (cb.status != MTLCommandBufferStatusCompleted) {
+ 		static std::atomic<bool> logged{false};
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index d1ec95fef0f23c85a7a43b29cfaf70ea29c498cc..4ad4d711f47d71ff9ebc2a6cfbc07a5bfa06760b 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -21637,14 +21637,20 @@ void test_commit_order()
+ 		uint64_t seqno = 0;
+ 		bool order = false;
+ 		Named named;
++		bool published = false;
++		bool surface = false;
++		Named waits;
+ 	};
+-	auto commit = [&](RgfxCommandQueue *q) {
++	auto commit = [&](RgfxCommandQueue *q, bool upload = false) {
+ 		id<MTLCommandBuffer> cb = [q commandBuffer];
+-		[cb commit];
++		Committed out;
++		if (upload)
++			out.published = [(RgfxCmdBuffer *)cb rgfxCommitUpload];
++		else
++			[cb commit];
+ 		RgfxMsgHeader h = {};
+ 		std::vector<uint8_t> bytes;
+ 		CHECK(submit.next(&h, &bytes) && h.type == RGFX_CMD_COMMAND_BUFFER);
+-		Committed out;
+ 		out.seqno = h.seqno;
+ 		size_t at = RGFX_COMMAND_BUFFER_OPS_OFFSET;
+ 		bool first = true;
+@@ -21665,6 +21671,17 @@ void test_commit_order()
+ 				std::sort(out.named.begin(), out.named.end());
+ 				CHECK(!out.named.empty());
+ 			}
++			if (op.tag == RGFX_OP_SURFACE_ORDER) {
++				const size_t body = op.len - RGFX_OP_BODY_OFFSET;
++				CHECK(!out.surface && body % sizeof(RgfxSurfaceOrderWait) == 0);
++				out.surface = true;
++				for (size_t i = 0; i < body / sizeof(RgfxSurfaceOrderWait); i++) {
++					RgfxSurfaceOrderWait w = {};
++					std::memcpy(&w, bytes.data() + at + RGFX_OP_BODY_OFFSET + i * sizeof(w),
++					            sizeof(w));
++					out.waits.push_back({w.queue_obj_id, w.seqno});
++				}
++			}
+ 			first = false;
+ 			at += op.len;
+ 		}
+@@ -21701,6 +21718,30 @@ void test_commit_order()
+ 		CHECK(b3.order &&
+ 		      b3.named == sorted({{a.rgfxObjId, a2.seqno}, {c.rgfxObjId, c1.seqno}}));
+ 		CHECK(!commit(apart).order);
++
++		// Without a timeline or a producer slot, the upload must wait on the CPU.
++		const bool previous = rgfxIOSurfaceOrderEnabled();
++		rgfxIOSurfaceSetOrder(false);
++		CHECK(!commit(a, true).published);
++		rgfxIOSurfaceSetOrder(true);
++		CHECK(!commit(apart, true).published);
++		// The copy queue signals without waiting on itself. Each other queue waits
++		// once for the latest upload, including one outside the producer table.
++		Committed first = commit(a, true);
++		CHECK(first.published && first.surface && first.waits.empty());
++		Committed last = commit(a, true);
++		CHECK(last.published && last.surface && last.waits.empty());
++		Named latest = {{a.rgfxObjId, last.seqno}};
++		CHECK(commit(b).waits == latest);
++		CHECK(!commit(b).surface);
++		CHECK(commit(c).waits == latest);
++		for (size_t i = 3; i < RgfxCommitOrder::kSlots; ++i)
++			CHECK(order->join(0x10000 + i) != RgfxCommitOrder::kNoSlot);
++		RgfxCommandQueue *overflow = queueMade(true);
++		CHECK(![overflow rgfxHasCommitOrder]);
++		CHECK(commit(overflow).waits == latest);
++		CHECK(!commit(overflow, true).published);
++		rgfxIOSurfaceSetOrder(previous);
+ 	}
+ 	drainRing(control);
+ }

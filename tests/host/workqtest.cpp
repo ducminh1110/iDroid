@@ -10,13 +10,16 @@
 // 5. Repeated drop-and-return cycles (with and without thread_self_trap) reuse the worker's
 //    underlying kThread port so processor_set_counts and port-name usage stay bounded.
 #include <poll.h>
+#include <pthread.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 #include "../../kernel/commpage.h"
 #include "../../kernel/darwin.h"
@@ -367,6 +370,256 @@ bool test_repeated_drop_bounded_ports() {
   return true;
 }
 
+bool test_kqueue_close_reclaims_slots_and_knotes() {
+  using namespace idroid;
+  int pfd[2] = {-1, -1};
+  if (pipe(pfd) != 0) return false;
+  ThreadHost* th = thread_prepare();
+  ucontext_t uc{};
+  trap::Ctx ctx{&uc, th};
+
+  // Register EVFILT_READ, EVFILT_TIMER, and EVFILT_USER on a kqueue, then close it
+  // without EV_DELETE. Run 6,000 cycles (> kMaxKqs=4096 and > kMaxKnotes=16384 total).
+  auto fill_kev = [](uint8_t* dst, uint64_t ident, int16_t filter, uint16_t flags, uint32_t fflags,
+                     int64_t data, uint64_t udata) {
+    std::memset(dst, 0, 32);
+    std::memcpy(dst + 0, &ident, 8);
+    std::memcpy(dst + 8, &filter, 2);
+    std::memcpy(dst + 10, &flags, 2);
+    std::memcpy(dst + 12, &fflags, 4);
+    std::memcpy(dst + 16, &data, 8);
+    std::memcpy(dst + 24, &udata, 8);
+  };
+  for (int i = 0; i < 6000; ++i) {
+    auto kr = kevent::kqueue_create();
+    if (kr.err != 0) {
+      fprintf(stderr, "kqueue_create failed at iter %d: err=%d\n", i, kr.err);
+      close(pfd[0]);
+      close(pfd[1]);
+      return false;
+    }
+    int kq = static_cast<int>(kr.v0);
+    uint8_t ch[3 * 32], evs[3 * 32]{};
+    // EV_ADD | EV_RECEIPT (0x1 | 0x40) verifies every knote registration actually succeeded.
+    fill_kev(ch + 0, static_cast<uint64_t>(pfd[0]), -1 /* EVFILT_READ */, 0x41, 0, 0, 1);
+    fill_kev(ch + 32, 42, -7 /* EVFILT_TIMER */, 0x41, 0, 60000, 2);
+    fill_kev(ch + 64, 99, -10 /* EVFILT_USER */, 0x41, 0, 0, 3);
+    uint64_t ka[6] = {static_cast<uint64_t>(kq), reinterpret_cast<uint64_t>(ch), 3,
+                      reinterpret_cast<uint64_t>(evs), 3, 0};
+    auto r = kevent::kevent(ctx, 363, ka);
+    bool receipts_ok = (r.err == 0 && r.v0 == 3);
+    for (int e = 0; e < 3 && receipts_ok; ++e) {
+      uint16_t eflags = 0;
+      int64_t edata = -1;
+      std::memcpy(&eflags, evs + e * 32 + 10, 2);
+      std::memcpy(&edata, evs + e * 32 + 16, 8);
+      if (eflags != 0x4000 /* EV_ERROR */ || edata != 0) receipts_ok = false;
+    }
+    if (!receipts_ok) {
+      fprintf(stderr, "kevent EV_ADD|EV_RECEIPT failed at iter %d (err=%d n=%llu)\n", i, r.err,
+              static_cast<unsigned long long>(r.v0));
+      kevent::fd_closed(kq);
+      close(kq);
+      close(pfd[0]);
+      close(pfd[1]);
+      return false;
+    }
+    if (kevent::fd_closed(kq) != 0) {
+      close(kq);
+      close(pfd[0]);
+      close(pfd[1]);
+      return false;
+    }
+    close(kq);
+  }
+  close(pfd[0]);
+  close(pfd[1]);
+
+  // Verify multiple threads blocked inside kevent() both wake with EBADF on close(kq),
+  // even when a new kqueue immediately reuses the slot and becomes ready.
+  auto kr = kevent::kqueue_create();
+  if (kr.err != 0) return false;
+  struct WaitState {
+    int kq;
+    int err;
+    uint64_t took_ms;
+  } ws[2]{{static_cast<int>(kr.v0), 0, 0}, {static_cast<int>(kr.v0), 0, 0}};
+  pthread_t wt[2];
+  auto waiter_fn = [](void* arg) -> void* {
+    auto* w = static_cast<WaitState*>(arg);
+    ucontext_t wuc{};
+    idroid::trap::Ctx wctx{&wuc, nullptr};
+    int64_t ts[2] = {5, 0};
+    uint8_t ev[32]{};
+    uint64_t args[6] = {static_cast<uint64_t>(w->kq), 0, 0,
+                        reinterpret_cast<uint64_t>(ev), 1, reinterpret_cast<uint64_t>(ts)};
+    struct timespec t0 {}, t1{};
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    auto r = idroid::kevent::kevent(wctx, 363, args);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    w->err = r.err;
+    w->took_ms = static_cast<uint64_t>(
+        (t1.tv_sec - t0.tv_sec) * 1000ll + (t1.tv_nsec - t0.tv_nsec) / 1000000ll);
+    return nullptr;
+  };
+  for (int i = 0; i < 2; ++i) {
+    if (pthread_create(&wt[i], nullptr, waiter_fn, &ws[i]) != 0) {
+      kevent::fd_closed(ws[0].kq);
+      close(ws[0].kq);
+      if (i > 0) pthread_join(wt[0], nullptr);
+      return false;
+    }
+  }
+  usleep(30000);
+  kevent::fd_closed(ws[0].kq);
+  close(ws[0].kq);
+  // Immediately create a replacement kqueue and post a ready event to verify neither
+  // awakened waiter from the closed queue steals or stalls on the replacement slot.
+  auto kr2 = kevent::kqueue_create();
+  if (kr2.err == 0) {
+    int kq2 = static_cast<int>(kr2.v0);
+    uint8_t ch[32], ev[32]{};
+    fill_kev(ch, 777, -10 /* EVFILT_USER */, 0x21 /* EV_ADD | EV_CLEAR */, 0x01000000 /* NOTE_TRIGGER */, 0, 0x777);
+    uint64_t ka2[6] = {static_cast<uint64_t>(kq2), reinterpret_cast<uint64_t>(ch), 1, 0, 0, 0};
+    if (kevent::kevent(ctx, 363, ka2).err != 0) {
+      kevent::fd_closed(kq2);
+      close(kq2);
+      for (int i = 0; i < 2; ++i) pthread_join(wt[i], nullptr);
+      return false;
+    }
+    for (int i = 0; i < 2; ++i) pthread_join(wt[i], nullptr);
+    int64_t zero_ts[2] = {0, 0};
+    uint64_t poll2[6] = {static_cast<uint64_t>(kq2), 0, 0, reinterpret_cast<uint64_t>(ev), 1,
+                         reinterpret_cast<uint64_t>(zero_ts)};
+    auto pr2 = kevent::kevent(ctx, 363, poll2);
+    uint64_t got_ident = 0;
+    std::memcpy(&got_ident, ev, 8);
+    kevent::fd_closed(kq2);
+    close(kq2);
+    if (pr2.err != 0 || pr2.v0 != 1 || got_ident != 777) {
+      fprintf(stderr, "replacement kqueue lost event: err=%d n=%llu ident=%llu\n", pr2.err,
+              static_cast<unsigned long long>(pr2.v0), static_cast<unsigned long long>(got_ident));
+      return false;
+    }
+  } else {
+    for (int i = 0; i < 2; ++i) pthread_join(wt[i], nullptr);
+    return false;
+  }
+  for (int i = 0; i < 2; ++i) {
+    if (ws[i].err != darwin::EBADF_ || ws[i].took_ms >= 2000) {
+      fprintf(stderr, "blocked kevent waiter %d on close: err=%d took_ms=%llu\n", i, ws[i].err,
+              static_cast<unsigned long long>(ws[i].took_ms));
+      return false;
+    }
+  }
+
+  // Register the same Mach port on queue A then queue B, close A, and verify B still fires.
+  uint32_t mport = ipc::port_allocate(1 /* MACH_PORT_RIGHT_RECEIVE */);
+  if (!mport) return false;
+  auto ka_res = kevent::kqueue_create();
+  auto kb_res = kevent::kqueue_create();
+  if (ka_res.err != 0 || kb_res.err != 0) {
+    if (ka_res.err == 0) { kevent::fd_closed(static_cast<int>(ka_res.v0)); close(static_cast<int>(ka_res.v0)); }
+    if (kb_res.err == 0) { kevent::fd_closed(static_cast<int>(kb_res.v0)); close(static_cast<int>(kb_res.v0)); }
+    ipc::port_deallocate(mport);
+    return false;
+  }
+  int kqA = static_cast<int>(ka_res.v0);
+  int kqB = static_cast<int>(kb_res.v0);
+  uint8_t ch_m[32], ev_m[32]{};
+  fill_kev(ch_m, mport, -8 /* EVFILT_MACHPORT */, 1 /* EV_ADD */, 0, 0, 0x888);
+  uint64_t regA[6] = {static_cast<uint64_t>(kqA), reinterpret_cast<uint64_t>(ch_m), 1, 0, 0, 0};
+  uint64_t regB[6] = {static_cast<uint64_t>(kqB), reinterpret_cast<uint64_t>(ch_m), 1, 0, 0, 0};
+  bool m_ok = kevent::kevent(ctx, 363, regA).err == 0 && kevent::kevent(ctx, 363, regB).err == 0;
+  kevent::fd_closed(kqA);
+  close(kqA);
+  if (m_ok) {
+    uint8_t msg[24]{};
+    uint64_t sr = ipc::kernel_send(mport, 20 /* MACH_MSG_TYPE_MAKE_SEND */, msg, sizeof msg);
+    int64_t wait_ts[2] = {2, 0};
+    uint64_t pollB[6] = {static_cast<uint64_t>(kqB), 0, 0, reinterpret_cast<uint64_t>(ev_m), 1,
+                         reinterpret_cast<uint64_t>(wait_ts)};
+    auto rb = kevent::kevent(ctx, 363, pollB);
+    uint64_t got_port = 0;
+    std::memcpy(&got_port, ev_m, 8);
+    if (sr != 0 || rb.err != 0 || rb.v0 != 1 || got_port != mport) {
+      fprintf(stderr, "overlapping machport close broke kqB: sr=%#llx err=%d n=%llu ident=%llu\n",
+              static_cast<unsigned long long>(sr), rb.err, static_cast<unsigned long long>(rb.v0),
+              static_cast<unsigned long long>(got_port));
+      m_ok = false;
+    }
+  }
+  kevent::fd_closed(kqB);
+  close(kqB);
+  ipc::port_deallocate(mport);
+  if (!m_ok) return false;
+
+  // Register an already-readable Mach port while another thread is waiting on the queue.
+  uint32_t rport = ipc::port_allocate(1 /* MACH_PORT_RIGHT_RECEIVE */);
+  if (!rport) return false;
+  uint8_t rmsg[24]{};
+  if (ipc::kernel_send(rport, 20 /* MACH_MSG_TYPE_MAKE_SEND */, rmsg, sizeof rmsg) != 0) {
+    ipc::port_deallocate(rport);
+    return false;
+  }
+  auto kc_res = kevent::kqueue_create();
+  if (kc_res.err != 0) {
+    ipc::port_deallocate(rport);
+    return false;
+  }
+  struct ReadyWaitState {
+    int kq;
+    int err;
+    uint64_t count;
+    uint64_t ident;
+    uint64_t took_ms;
+  } rws{static_cast<int>(kc_res.v0), 0, 0, 0, 0};
+  pthread_t rwt;
+  if (pthread_create(
+          &rwt, nullptr,
+          [](void* arg) -> void* {
+            auto* w = static_cast<ReadyWaitState*>(arg);
+            ucontext_t wuc{};
+            idroid::trap::Ctx wctx{&wuc, nullptr};
+            int64_t ts[2] = {5, 0};
+            uint8_t ev[32]{};
+            uint64_t args[6] = {static_cast<uint64_t>(w->kq), 0, 0,
+                                reinterpret_cast<uint64_t>(ev), 1, reinterpret_cast<uint64_t>(ts)};
+            struct timespec t0 {}, t1{};
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            auto r = idroid::kevent::kevent(wctx, 363, args);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            w->err = r.err;
+            w->count = r.v0;
+            std::memcpy(&w->ident, ev, 8);
+            w->took_ms = static_cast<uint64_t>(
+                (t1.tv_sec - t0.tv_sec) * 1000ll + (t1.tv_nsec - t0.tv_nsec) / 1000000ll);
+            return nullptr;
+          },
+          &rws) != 0) {
+    kevent::fd_closed(rws.kq);
+    close(rws.kq);
+    ipc::port_deallocate(rport);
+    return false;
+  }
+  usleep(20000);
+  uint8_t ch_r[32];
+  fill_kev(ch_r, rport, -8 /* EVFILT_MACHPORT */, 1 /* EV_ADD */, 0, 0, 0x999);
+  uint64_t regC[6] = {static_cast<uint64_t>(rws.kq), reinterpret_cast<uint64_t>(ch_r), 1, 0, 0, 0};
+  bool reg_ok = kevent::kevent(ctx, 363, regC).err == 0;
+  pthread_join(rwt, nullptr);
+  kevent::fd_closed(rws.kq);
+  close(rws.kq);
+  ipc::port_deallocate(rport);
+  if (!reg_ok || rws.err != 0 || rws.count != 1 || rws.ident != rport || rws.took_ms >= 2000) {
+    fprintf(stderr, "already-readable machport registration missed waiter wakeup: reg_ok=%d err=%d n=%llu ident=%llu took_ms=%llu\n",
+            reg_ok, rws.err, static_cast<unsigned long long>(rws.count),
+            static_cast<unsigned long long>(rws.ident), static_cast<unsigned long long>(rws.took_ms));
+    return false;
+  }
+  return true;
+}
+
 bool run_in_fork(bool (*fn)()) {
   auto child = idroid::proc::fork();
   if (child.err) return false;
@@ -389,6 +642,7 @@ int main() {
   if (!run_in_fork(test_worker_reminted_port)) return 1;
   if (!run_in_fork(test_workloop_servicer_rebind)) return 1;
   if (!run_in_fork(test_repeated_drop_bounded_ports)) return 1;
+  if (!run_in_fork(test_kqueue_close_reclaims_slots_and_knotes)) return 1;
   threads::g_reg = {0, reinterpret_cast<uint64_t>(manager), 16384, 16, 8};
   if (!delivered(1)) return 1;
   auto child = proc::fork();

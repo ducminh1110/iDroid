@@ -5,7 +5,7 @@
 # with simpleperf (cpu-clock) and prints the hottest file offsets.
 #   sh sample-guest.sh NAME [TICKS] [WAIT_SECONDS]
 name=$1; ticks=${2:-500}; wait=${3:-120}
-cd /data/local/tmp/idroid
+cd /data/local/tmp/idroid || exit 1
 i=0
 while [ $i -lt $wait ]; do
   line=$(sh guest-ps.sh | grep " $name " | head -1)

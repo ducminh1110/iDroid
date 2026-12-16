@@ -813,6 +813,55 @@ int main(void) {
     bad += !ok;
   }
 
+  // 17. __mac_syscall("Quarantine", 182): process responsibility query returns the
+  //     responsible audit_token_t and executable path (used by macOS tccd attribution).
+  {
+    int ok = 1;
+    int32_t tok[8] = {};
+    uint64_t zero_len = 0;
+    uint64_t req1[10] = {(uint64_t)getpid(), 1, (uint64_t)(uintptr_t)tok,
+                         (uint64_t)(uintptr_t)&zero_len};
+    if (__mac_syscall("Quarantine", 182, req1) != 0 || tok[1] != (int32_t)geteuid() ||
+        tok[2] != (int32_t)getegid() || tok[3] != (int32_t)getuid() ||
+        tok[4] != (int32_t)getgid() || tok[5] != (int32_t)getpid() || tok[7] != 1) {
+      ok = 0;
+    }
+
+    char path[1024] = {};
+    uint64_t path_len = sizeof path;
+    uint64_t flags = 0, len1 = 64, len2 = 128;
+    char buf1[64] = {}, buf2[128] = {};
+    uint64_t req2[10] = {
+        (uint64_t)getpid(),       1,
+        0,                        (uint64_t)(uintptr_t)&path_len,
+        (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)&flags,
+        (uint64_t)(uintptr_t)&len1, (uint64_t)(uintptr_t)buf1,
+        (uint64_t)(uintptr_t)&len2, (uint64_t)(uintptr_t)buf2,
+    };
+    if (__mac_syscall("Quarantine", 182, req2) != 0 || path_len == 0 ||
+        strlen(path) + 1 != path_len || strstr(path, "bootfixes") == NULL ||
+        len1 != 0 || len2 != 0) {
+      ok = 0;
+    }
+
+    uint64_t bad_pid[10] = {999999, 1, (uint64_t)(uintptr_t)tok};
+    errno = 0;
+    if (__mac_syscall("Quarantine", 182, bad_pid) != -1 || errno != ESRCH) ok = 0;
+
+    uint64_t tiny_len = 2;
+    char tiny[2] = {};
+    uint64_t small_req[10] = {(uint64_t)getpid(), 1, 0, (uint64_t)(uintptr_t)&tiny_len,
+                              (uint64_t)(uintptr_t)tiny};
+    errno = 0;
+    if (__mac_syscall("Quarantine", 182, small_req) != -1 || errno != ERANGE) ok = 0;
+
+    errno = 0;
+    if (__mac_syscall("Quarantine", 182, NULL) != -1 || errno != EFAULT) ok = 0;
+
+    printf("quarantine 182: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
   printf(bad ? "FAILED\n" : "done\n");
   return bad ? 1 : 0;
 }

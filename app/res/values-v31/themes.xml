@@ -5,5 +5,9 @@
     <style name="Panel" parent="@android:style/Theme.Black.NoTitleBar.Fullscreen">
         <item name="android:windowSplashScreenBackground">@android:color/black</item>
         <item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item>
+        <!-- Style items do not merge across resource configurations: keep these in sync with
+             values/themes.xml. -->
+        <item name="android:alertDialogTheme">@style/Idroid.Dialog</item>
+        <item name="android:dialogTheme">@style/Idroid.Dialog</item>
     </style>
 </resources>

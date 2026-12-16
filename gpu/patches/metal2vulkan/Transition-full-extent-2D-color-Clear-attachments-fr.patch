@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cris <114834266+crisazas@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 04:33:38 -0600
+Subject: [PATCH] Transition full-extent 2D color Clear attachments from
+ UNDEFINED
+
+When a render pass opens with VK_ATTACHMENT_LOAD_OP_CLEAR on a 2D or 2D
+array color attachment whose Vulkan renderArea covers the full mip extent
+(no YCbCr staging, non-3D), prior contents of that subresource are
+completely overwritten by the clear. Transitioning its away layout barrier
+from VK_IMAGE_LAYOUT_UNDEFINED instead of its home layout lets tile-based
+drivers discard prior tile/compression metadata rather than preserving it.
+
+Test: render_area_hint_preserves_load_store_and_clear_uses_undefined.
+
+Upstream-Status: Pending
+Signed-off-by: Cris <114834266+crisazas@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ .../src/render_encoder.rs                     | 20 ++++++++++++++++++-
+ .../metal2vulkan-runtime/src/tests/layouts.rs | 17 +++++++++++++++-
+ 2 files changed, 35 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 01f202d308a50e85bcc5aa68454c5c2d98f71f9e..024b65639f9116e683e42decf0ad3cf2274b4eaa 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1427,9 +1427,27 @@ fn begin(
+     building.overs_after(overs_after(), false);
+     building.count(Metric::Passes);
+     let earlier = [memory_barrier(Reach::Commands)];
++    let full_area = pass.render_area.offset == vk::Offset2D { x: 0, y: 0 }
++        && [
++            pass.render_area.extent.width,
++            pass.render_area.extent.height,
++        ] == pass.reach;
+     let mut away: Vec<vk::ImageMemoryBarrier2> = (pass.targets())
+         .filter(|t| t.moves())
+-        .map(|t| t.barrier(t.attachment.home, t.layout))
++        .map(|t| {
++            let old = if full_area
++                && t.ycbcr.is_none()
++                && t.attachment.aspects == vk::ImageAspectFlags::COLOR
++                && t.load == vk::AttachmentLoadOp::CLEAR
++                && pass.reach == t.attachment.extent
++                && !t.attachment.volume
++            {
++                vk::ImageLayout::UNDEFINED
++            } else {
++                t.attachment.home
++            };
++            t.barrier(old, t.layout)
++        })
+         .collect();
+     if pass.resolving {
+         away.extend(
+diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+index e04c1665906b03de8d12ec5167df459252ba7660..4ed1cb0183a519387dd4ba090b12590484f69356 100644
+--- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+@@ -2583,7 +2583,9 @@ mod on_device {
+         const W: u32 = 128;
+         const H: u32 = 128;
+         const ROW: u64 = W as u64 * 4;
++        let _recording = Recording::start();
+         each_device(Label::RenderAreaHintAndClearUndefined, |name, _, device| {
++            let handle = device.core().device.handle();
+             (device.grant_indices(crate::IndexClass::Texture, 4096, 1))
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+             let queue = device.new_command_queue(4).expect("a queue");
+@@ -2631,7 +2633,9 @@ mod on_device {
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+             assert_eq!(got, pattern, "{name}: narrowed Load+Store kept all pixels");
+ 
+-            // 2. Clear + Store with narrowed hint MUST ignore hint and clear all 128x128 pixels.
++            // 2. Clear + Store with narrowed hint MUST ignore hint and clear all 128x128 pixels
++            //    (while full-extent Clear transitions from UNDEFINED).
++            let before_clear = named(handle, target.image()).len();
+             let cb2 = queue.command_buffer().expect("cb2");
+             let mut pass2 = RenderPassDescriptor::default();
+             pass2.color_attachments[0].texture = Some(target.clone());
+@@ -2646,6 +2650,17 @@ mod on_device {
+             cb2.commit().expect("commit cb2");
+             finished(name, &cb2);
+             assert_eq!(cb2.error(), None, "{name}: cb2");
++            let clear_olds: Vec<i32> = named(handle, target.image())
++                .into_iter()
++                .skip(before_clear)
++                .filter(|n| n.what == "a barrier's old layout")
++                .map(|n| n.layout.as_raw())
++                .collect();
++            assert_eq!(
++                clear_olds.first().copied(),
++                Some(vk::ImageLayout::UNDEFINED.as_raw()),
++                "{name}: full-extent color Clear away barrier must use UNDEFINED, got {clear_olds:?}"
++            );
+             (target.get_bytes(&mut got, ROW, 0, whole, 0, 0))
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+             for (px, &chunk) in got.as_chunks::<4>().0.iter().enumerate() {

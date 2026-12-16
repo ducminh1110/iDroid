@@ -13,13 +13,16 @@
 #include <cstring>
 #include <string>
 
+#include "avc.h"
 #include "battery.h"
+#include "cpu_topo.h"
 #include "darwin.h"
 #include "fileport.h"
 #include "sensors.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
+#include "isa_compat.h"
 #include "torch.h"
 #include "wifi.h"
 #include "commpage.h"
@@ -48,8 +51,9 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
-          "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
+          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
+          "[--avc-decoder] [--hevc-decoder] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -103,6 +107,8 @@ int main(int argc, char** argv) {
   int i = 1;
   for (; i < argc && argv[i][0] == '-'; ++i) {
     if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+    else if (!strcmp(argv[i], "--avc-decoder")) avc::requested |= avc::kAvc;
+    else if (!strcmp(argv[i], "--hevc-decoder")) avc::requested |= avc::kHevc;
     else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_mask |= parse_log(argv[++i]);
     else if (!strcmp(argv[i], "-e") && i + 1 < argc && nenv < 62) envs[nenv++] = argv[++i];
     else if ((!strcmp(argv[i], "--guest-env") || !strcmp(argv[i], "--system-env")) && i + 1 < argc &&
@@ -128,8 +134,17 @@ int main(int argc, char** argv) {
       probe_add(addr, hits, reg, off, off2);
     }
     else if (!strcmp(argv[i], "--pid") && i + 1 < argc) first_pid = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--pacga-trap")) isa_compat::set_pacga_stubs(false);
     else if (!strcmp(argv[i], "--phone-display") && i + 1 < argc) display = argv[++i];
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--panel-socket") && i + 1 < argc) {
+      const char* path = argv[++i];
+      hostlink::g_panel_socket = *path ? path : nullptr;
+    }
+    else if (!strcmp(argv[i], "--audio-socket") && i + 1 < argc) {
+      const char* path = argv[++i];
+      hostlink::g_audio_socket = *path ? path : nullptr;
+    }
     else if (!strcmp(argv[i], "--panel") && i + 1 < argc) {
       unsigned pw = 0, ph = 0, ppi = 0;
       const int n = sscanf(argv[++i], "%ux%u@%u", &pw, &ph, &ppi);
@@ -146,6 +161,7 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--torch-socket") && i + 1 < argc) torch_socket = argv[++i];
     else if (!strcmp(argv[i], "--wifi-socket") && i + 1 < argc) wifi_socket = argv[++i];
+    else if (!strcmp(argv[i], "--serial") && i + 1 < argc) iokit::set_serial(argv[++i]);
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
       // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
       // takes its display's beat from its default (60 a second) or from this variable of its
@@ -163,6 +179,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--gpu-only") && i + 1 < argc) gpu::allow_only(argv[++i]);
     else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
+    else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
     else usage();
   }
@@ -179,6 +196,7 @@ int main(int argc, char** argv) {
     logf("ikernel: open files per process: %llu, was %llu%s",
          static_cast<unsigned long long>(files.rlim_cur), static_cast<unsigned long long>(was.rlim_cur),
          files.rlim_cur <= fileport::kPrivate ? ": too few for fileports" : "");
+  threads::qos_nice_init();
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
   if (display) {
@@ -200,6 +218,39 @@ int main(int argc, char** argv) {
     if (slash != std::string::npos) d.resize(slash);
     hostlink::g_volume_socket = strdup((d + "/volume.sock").c_str());
   }
+  if (identity::phone() && !scratch) {
+    // MobileGestalt caches its answers, main-screen-width, -height and -scale among them, and
+    // rebuilds the cache only for a new build (its CacheVersion), as a phone's screen never
+    // changes. iDroid's does (--phone-display): SpringBoard would lay the home screen out for
+    // the cached screen (icons of a 320-point layout on a 390-point screen). The cache is
+    // dropped when the display differs from the last boot's, recorded beside the root.
+    const auto& phone = identity::get();
+    char mode[48];
+    snprintf(mode, sizeof mode, "%ux%u@%u\n", phone.panel_width, phone.panel_height,
+             identity::display_scale());
+    std::string d(root);
+    while (d.size() > 1 && d.back() == '/') d.pop_back();
+    size_t slash = d.find_last_of('/');
+    if (slash != std::string::npos) d.resize(slash ? slash : 1);
+    else d = ".";
+    const std::string marker = (d == "/" ? "" : d) + "/display-mode";
+    char last[48] = {};
+    if (FILE* f = fopen(marker.c_str(), "r")) {
+      if (!fgets(last, sizeof last, f)) last[0] = 0;
+      fclose(f);
+    }
+    if (strcmp(last, mode) != 0) {
+      const std::string cache = std::string(root) +
+          "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache"
+          "/Library/Caches/com.apple.MobileGestalt.plist";
+      if (unlink(cache.c_str()) == 0 || errno == ENOENT) {
+        if (FILE* f = fopen(marker.c_str(), "w")) {
+          fputs(mode, f);
+          fclose(f);
+        }
+      }
+    }
+  }
   {
     // A boot starts with no POSIX shared memory objects.
     const char* cmd = path::shm_dir();
@@ -213,15 +264,20 @@ int main(int argc, char** argv) {
       closedir(d);
     }
   }
+  cpu_topo::init();
   shm::init();
+  trap::init_status_lock();  // serialize file status flag updates across guest processes
+  trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   sensors::init();  // the same for location fixes
   wifi::init();
   if (wifi_socket) wifi::enable();
   iokit::init();
-  if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())
-    logf("ikernel: battery link: no initial reading");
+  if (battery_socket && hostlink::serve_battery(battery_socket)) {
+    battery::enable();
+    if (!battery::wait_for_report()) logf("ikernel: battery link: no initial reading");
+  }
   if (wifi_socket && hostlink::serve_wifi(wifi_socket) && !wifi::wait_for_report())
     logf("ikernel: wifi link: no initial reading");
   torch::init();  // before the first fork: shared torch state and requests

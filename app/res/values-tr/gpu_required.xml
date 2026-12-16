@@ -1,0 +1,15 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="gpu_required">iOS için gerekli grafik işlemlerini bu aygıtın GPU\'su gerçekleştiremiyor. Yüklü olanlar korunur.</string>
+    <string name="gpu_unsupported">GPU, iOS için gerekli grafik işlemlerini gerçekleştiremiyor. Bu aygıt desteklenmiyor.</string>
+    <string name="gpu_required_android">Donanımla görüntü oluşturmak için Android 11 veya üzeri gerekir. Bu aygıt desteklenmiyor.</string>
+    <string name="gpu_required_build">Uygulamanın bu derlemesinde GPU desteği yok.</string>
+    <string name="gpu_required_report">Bu aygıtın GPU\'sunu bildirmek için aşağıdaki ayrıntıları kopyalayın.</string>
+    <string name="gpu_cpu_anyway">Yine de CPU ile görüntü oluştur</string>
+    <string name="gpu_cpu_title">Görüntü CPU ile oluşturulsun mu?</string>
+    <string name="gpu_cpu_detail">Bu aygıt desteklenmiyor. Görüntüyü GPU yerine işlemci oluşturduğunda iOS takılır ve kare hızı düşük olur. Bazı ekranlar ve uygulamalar doğru görüntülenmez.\n\nBu bir hata değil, beklenen bir durumdur. Bu aygıttaki hız veya görüntü sorunları incelenmeyecektir.</string>
+    <string name="gpu_cpu_confirm">Yine de kullan</string>
+    <string name="gpu_cpu_wait">Yine de kullan (%1$d)</string>
+    <string name="settings_cpu_rendering">CPU ile görüntü oluşturma (desteklenmiyor)</string>
+    <string name="settings_cpu_rendering_detail">Bu aygıtın GPU\'su gerekli grafik işlemlerini gerçekleştiremese de iOS başlar. Yavaş çalışır. Hız veya görüntü sorunları beklenir.</string>
+</resources>

@@ -89,7 +89,19 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	chosen := read(pref)
+	act := filepath.Join(filepath.Dir(pref), "com.apple.act.plist")
+	var panorama map[string]any
+	if _, err := plist.Unmarshal(read(act), &panorama); err != nil || panorama["robustPano.enable"] != false {
+		t.Fatalf("panorama preferences = %v, error %v", panorama, err)
+	}
+	if err := writePlist(act, map[string]any{"robustPano.enable": true, "other": true}); err != nil {
+		t.Fatal(err)
+	}
+	explicit := read(act)
 	run("updated", both)
+	if !bytes.Equal(explicit, read(act)) {
+		t.Fatal("upgrade replaced panorama preferences")
+	}
 	if !bytes.Equal(chosen, read(pref)) {
 		t.Fatal("upgrade replaced user preferences")
 	}
@@ -244,6 +256,9 @@ func TestCameraPadProfile(t *testing.T) {
 		want, err := os.ReadFile(pad)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.act.plist")); !os.IsNotExist(err) {
+			t.Fatal("phone panorama default applied to iPad")
 		}
 		got, err := os.ReadFile(filepath.Join(root, cameraProfile))
 		if err != nil || !bytes.Equal(got, want) {

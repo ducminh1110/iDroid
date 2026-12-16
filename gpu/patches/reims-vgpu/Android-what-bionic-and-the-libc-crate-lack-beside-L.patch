@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weishu <twsxtd@gmail.com>
+Date: Wed, 9 Dec 2026 09:19:45 +0800
+Subject: [PATCH] Android: what bionic and the libc crate lack beside Linux's
+
+Use bionic's 64-bit sigaction layout and libc::pthread_t in the test
+bindings. Supply MAP_FIXED_NOREPLACE and pthread_getname_np where the
+libc crate lacks the Android declarations. Its name for the normal
+scheduling policy on Android is SCHED_NORMAL.
+
+iDroid: c4c9bb0
+Upstream-Status: Pending
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ .../src/core/testkit/death/sys/linux.rs       | 29 +++++++++++++++----
+ crates/reims-vgpu-vulkan/src/gpu/resource.rs  |  7 ++++-
+ .../reims-vgpu-vulkan/src/os/linux/hints.rs   |  7 ++++-
+ .../reims-vgpu-vulkan/src/os/linux/threads.rs | 13 +++++++++
+ 4 files changed, 49 insertions(+), 7 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/death/sys/linux.rs b/crates/reims-vgpu-vulkan/src/core/testkit/death/sys/linux.rs
+index 7da4133fb29b0b223c162e7cb9a1de763abc04dc..9240e0fdc583678c7a4ade2d60054997d5865e1d 100644
+--- a/crates/reims-vgpu-vulkan/src/core/testkit/death/sys/linux.rs
++++ b/crates/reims-vgpu-vulkan/src/core/testkit/death/sys/linux.rs
+@@ -36,21 +36,41 @@ pub union Handler {
+ 
+ /// glibc's `struct sigaction` as `sigaction(2)` takes it: the handler, `sigset_t` (1024 bits),
+ /// the flags, and the restorer, which glibc sets itself.
++#[cfg(not(target_os = "android"))]
+ #[repr(C)]
+ #[derive(Clone, Copy)]
+ pub struct SigAction {
+     pub handler: Handler,
+-    pub mask: [u64; 16],
++    pub mask: [u64; SIGSET_WORDS],
+     pub flags: c_int,
+     pub restorer: usize,
+ }
+ 
++/// bionic's 64-bit `struct sigaction` as `sigaction(2)` takes it: the flags, the handler,
++/// `sigset_t` (an `unsigned long`, 64 bits), and the restorer.
++#[cfg(target_os = "android")]
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub struct SigAction {
++    pub flags: c_int,
++    pub handler: Handler,
++    pub mask: [u64; SIGSET_WORDS],
++    pub restorer: usize,
++}
++
++/// The 64-bit words of the C library's `sigset_t`: glibc's 1024 bits, bionic's 64.
++#[cfg(not(target_os = "android"))]
++const SIGSET_WORDS: usize = 16;
++/// The 64-bit words of the C library's `sigset_t`: glibc's 1024 bits, bionic's 64.
++#[cfg(target_os = "android")]
++const SIGSET_WORDS: usize = 1;
++
+ impl SigAction {
+     /// The action `handler` with `flags` and no signal masked.
+     pub const fn new(handler: Handler, flags: c_int) -> SigAction {
+         SigAction {
+             handler,
+-            mask: [0; 16],
++            mask: [0; SIGSET_WORDS],
+             flags,
+             restorer: 0,
+         }
+@@ -84,9 +104,8 @@ unsafe extern "C" {
+     pub safe fn getpagesize() -> c_int;
+     pub fn sigaction(sig: c_int, act: *const SigAction, old: *mut SigAction) -> c_int;
+     pub safe fn raise(sig: c_int) -> c_int;
+-    /// `pthread_t` is an `unsigned long`, passed as a pointer-sized value.
+-    pub safe fn pthread_self() -> *mut c_void;
+-    pub fn pthread_getname_np(thread: *mut c_void, name: *mut c_char, len: usize) -> c_int;
++    pub safe fn pthread_self() -> libc::pthread_t;
++    pub fn pthread_getname_np(thread: libc::pthread_t, name: *mut c_char, len: usize) -> c_int;
+     pub safe fn _exit(status: c_int) -> !;
+     safe fn gettid() -> c_int;
+     fn sigaltstack(stack: *const StackT, old: *mut StackT) -> c_int;
+diff --git a/crates/reims-vgpu-vulkan/src/gpu/resource.rs b/crates/reims-vgpu-vulkan/src/gpu/resource.rs
+index cb17ca30964e2781c20ac87a623bd8112897e9b3..66679b96622972b6860f43695f992c99575c7b2b 100644
+--- a/crates/reims-vgpu-vulkan/src/gpu/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/gpu/resource.rs
+@@ -80,6 +80,11 @@ mod tests {
+     #[test]
+     #[allow(unsafe_code)]
+     fn copies_bytes_from_below_four_gib() {
++        // Linux's `MAP_FIXED_NOREPLACE`, which the libc crate does not declare for Android.
++        #[cfg(target_os = "android")]
++        const MAP_FIXED_NOREPLACE: libc::c_int = 0x10_0000;
++        #[cfg(not(target_os = "android"))]
++        use libc::MAP_FIXED_NOREPLACE;
+         let page = 4096;
+         let at = [ZERO_REGION_END, 0x10_0000, 0x1000_0000, 0x8000_0000]
+             .into_iter()
+@@ -91,7 +96,7 @@ mod tests {
+                         std::ptr::without_provenance_mut(want),
+                         page,
+                         libc::PROT_READ | libc::PROT_WRITE,
+-                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
++                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                         -1,
+                         0,
+                     )
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/hints.rs b/crates/reims-vgpu-vulkan/src/os/linux/hints.rs
+index 82a32454ac65cc51194c5fbf55c8d0ed0e827680..d53773948788b13ee9a8630c6149315c73070b9b 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/hints.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/hints.rs
+@@ -289,7 +289,12 @@ fn thread_class(name: &str) -> &str {
+ /// kernel reads them now, with `flags` added: the slice it reads back after.
+ fn set_slice(ns: u64, flags: u64) -> std::io::Result<u64> {
+     let mut request = read_slice()?;
+-    if ![libc::SCHED_OTHER, libc::SCHED_BATCH, libc::SCHED_IDLE]
++    // The Android libc bindings use Linux's name for the ordinary time-sharing policy.
++    #[cfg(target_os = "android")]
++    let normal = libc::SCHED_NORMAL;
++    #[cfg(not(target_os = "android"))]
++    let normal = libc::SCHED_OTHER;
++    if ![normal, libc::SCHED_BATCH, libc::SCHED_IDLE]
+         .iter()
+         .any(|fair| u32::try_from(*fair).is_ok_and(|fair| fair == request.sched_policy))
+     {
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/threads.rs b/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
+index 4a7af436e48a1b810b5f1980ae763120ae494ebf..af1ffe7bbcc2ccb72ab53910445404dc5be2c27e 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
+@@ -110,6 +110,19 @@ mod tests {
+ 
+     const WAIT: Duration = Duration::from_secs(10);
+ 
++    /// bionic's `pthread_getname_np`, which the libc crate does not declare for Android.
++    #[cfg(target_os = "android")]
++    mod libc {
++        pub(super) use ::libc::*;
++        unsafe extern "C" {
++            pub(super) fn pthread_getname_np(
++                thread: pthread_t,
++                name: *mut c_char,
++                len: usize,
++            ) -> c_int;
++        }
++    }
++
+     /// The running thread's name, as Linux keeps it.
+     fn current_name() -> String {
+         let mut buf = [0 as libc::c_char; 64];

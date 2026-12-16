@@ -39,23 +39,88 @@ final class LogShare {
 
     /** Writes the archive (on a thread of the caller's: it reads megabytes) and returns it. */
     static File collect(Context c) throws IOException {
-        File dir = LogProvider.dir(c);
-        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("no " + dir);
-        File[] old = dir.listFiles();
-        if (old != null) for (File f : old) f.delete();  // an archive is shared once
-
-        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
-        File zip = new File(dir, "idroid-logs-" + stamp + ".zip");
-        File home = Kernel.home(c);
-        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
+        return archive(LogProvider.dir(c), out -> {
+            File home = Kernel.home(c);
             text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c)
                     + "- Saved IPv4 default route: " + NetworkSummary.ipv4(new File(home, "network-v4"))
                     + "\n\n" + listing(home));
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
             for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
+            tail(out, PREVIOUS, new File(home, PREVIOUS), PREVIOUS_BYTES);
             logcat(out);
             for (String d : CRASH_DIRS) crashReports(out, new File(home, d));
+        });
+    }
+
+    // A small, editable alternative to an archive. No logcat, crash reports or file listing.
+    static String excerpt(Context c) {
+        File home = Kernel.home(c);
+        StringBuilder text = new StringBuilder(SettingsActivity.device(c));
+        appendExcerpt(text, new File(home, "gpu-probe.log"), 8192);
+        appendExcerpt(text, new File(home, "ikernel.log"), 24576);
+        return text.toString();
+    }
+
+    // At most 100 lines per file. Read one extra byte to recognize an exact line boundary.
+    static void appendExcerpt(StringBuilder text, File file, int limit) {
+        if (!file.isFile()) return;
+        try (RandomAccessFile r = new RandomAccessFile(file, "r")) {
+            long end = r.length(), start = Math.max(0, end - limit - 1);
+            byte[] buf = new byte[(int) (end - start)];
+            r.seek(start);
+            r.readFully(buf);
+            int first = buf.length;
+            int lines = 0;
+            while (first > 0) {
+                if (buf[--first] == '\n' && first < buf.length - 1 && ++lines == 100) {
+                    first++;
+                    break;
+                }
+            }
+            if (first == 0 && buf.length > limit) {
+                while (first < buf.length && buf[first++] != '\n') {}
+            }
+            if (first < buf.length) {
+                text.append("\n--- ").append(file.getName()).append(" ---\n")
+                        .append(new String(buf, first, buf.length - first, java.nio.charset.StandardCharsets.UTF_8));
+            }
+        } catch (IOException ignored) {
+            // A missing or truncated log does not prevent sharing the other one.
         }
+    }
+
+    interface Contents {
+        void write(ZipOutputStream out) throws IOException;
+    }
+
+    private static File lastArchive;  // break ties on filesystems with coarse modification times
+
+    // A recipient may still be opening the previous URI. Serialize collectors across
+    // activity recreations, never reuse a name and rotate only after a successful close.
+    static synchronized File archive(File dir, Contents contents) throws IOException {
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("no " + dir);
+        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
+        File zip = File.createTempFile("idroid-logs-" + stamp + "-", ".zip", dir);
+        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
+            contents.write(out);
+        } catch (IOException | RuntimeException e) {
+            zip.delete();
+            throw e;
+        }
+        File previous = null;
+        File[] files = dir.listFiles();
+        if (files != null) for (File f : files) {
+            String name = f.getName();
+            if (f.equals(zip) || !name.startsWith("idroid-logs-") || !name.endsWith(".zip")) continue;
+            if (previous == null || f.equals(lastArchive)
+                    || (!previous.equals(lastArchive) && f.lastModified() > previous.lastModified())) {
+                if (previous != null) previous.delete();
+                previous = f;
+            } else {
+                f.delete();
+            }
+        }
+        lastArchive = zip;
         return zip;
     }
 
@@ -105,19 +170,67 @@ final class LogShare {
     }
 
     /** A file's last bytes, with a line that says what was left out. */
-    private static void tail(ZipOutputStream out, String name, File f, long max) throws IOException {
+    static void tail(ZipOutputStream out, String name, File f, long max) throws IOException {
         if (!f.isFile()) return;
         try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
             long len = r.length(), from = Math.max(0, len - max);
             out.putNextEntry(new ZipEntry(name));
             if (from > 0) out.write(("[the first " + from + " of " + len + " bytes are left out]\n").getBytes("UTF-8"));
-            r.seek(from);
-            if (from > 0) while (r.getFilePointer() < len && r.read() != '\n') { }  // from a line's start
+            // A boot can truncate the file and a running guest can keep appending.
+            // Stop at EOF or the original end. Include the preceding byte in the scan
+            // so a line starting exactly at the limit is kept.
+            boolean skip = from > 0;
+            long start = skip ? from - 1 : from;
+            r.seek(start);
             byte[] buf = new byte[64 << 10];
-            for (int n; (n = r.read(buf)) > 0; ) out.write(buf, 0, n);
+            for (long left = len - start; left > 0; ) {
+                int n = r.read(buf, 0, (int) Math.min(buf.length, left));
+                if (n <= 0) break;
+                left -= n;
+                int i = 0;
+                while (skip && i < n) skip = buf[i++] != '\n';
+                if (i < n) out.write(buf, i, n - i);
+            }
             out.closeEntry();
         } catch (IOException e) {
             out.closeEntry();  // (one unreadable file does not spoil the rest)
+        }
+    }
+
+    private static final String PREVIOUS = "ikernel.previous.log";
+    private static final int PREVIOUS_BYTES = 64 * 1024;
+
+    // ProcessBuilder truncates ikernel.log even if the user only reopens the app to
+    // share a failure. Keep one bounded tail per device, never a growing log history.
+    static void beforeBoot(File home) {
+        File previous = new File(home, PREVIOUS);
+        File tmp = null;
+        try (RandomAccessFile in = new RandomAccessFile(new File(home, "ikernel.log"), "r")) {
+            long end = in.length();
+            long start = Math.max(0, end - PREVIOUS_BYTES);
+            in.seek(start == 0 ? 0 : start - 1);
+            int preceding = start == 0 ? '\n' : in.read();
+            byte[] data = new byte[(int) (end - start)];
+            in.readFully(data);
+            int offset = 0;
+            if (preceding != '\n') {
+                while (offset < data.length && data[offset++] != '\n') {}
+            }
+            if (offset == data.length) {
+                previous.delete();
+                return;
+            }
+            tmp = File.createTempFile("previous-boot-", ".tmp", home);
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                out.write(data, offset, data.length - offset);
+            }
+            if (!tmp.renameTo(previous)) previous.delete();
+            else tmp = null;
+        } catch (IOException ignored) {
+            // First boot, or no space. Never mislabel an older boot or block startup.
+            previous.delete();
+        } finally {
+            if (tmp != null) tmp.delete();
         }
     }
 

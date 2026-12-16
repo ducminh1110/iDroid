@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sasavn <51678283+Sasavn@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 11:39:38 +0300
+Subject: [PATCH] A threadgroup past the device's limit runs where its kernel
+ does not observe it
+
+A direct dispatch of a kernel that does not observe its threadgroups runs in the runtime's own
+workgroups of 256 threads, whatever size the guest gives (encoder::choose). The check of that size
+against the device's limit came first, and refused 400 threads on a Mali of 384. It is kept for
+what runs at the guest's own size: a kernel that observes it, and an indirect dispatch.
+
+Upstream-Status: Pending
+Signed-off-by: Sasavn <51678283+Sasavn@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/encoder.rs    | 17 +++++++---
+ crates/metal2vulkan-runtime/src/pipeline.rs   |  7 ++--
+ .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
+ .../src/tests/storage_levels.rs               | 34 +++++++++++++++++++
+ 4 files changed, 53 insertions(+), 6 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 4901d43f59d7e0a500760dd67f1655d4ece7c0dc..100651232c4f27f3167b098aa202126a52f26502 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1300,7 +1300,8 @@ impl ComputeCommandEncoder {
+         let state = &pipeline.inner;
+         let inner = &state.compiled;
+         let max = inner.whole.interface.max_total_threads;
+-        size_checked(&inner.whole.interface, size)?;
++        let direct = matches!(grid, Grid::Direct(..));
++        size_checked(&inner.whole.interface, &inner.form, direct, size)?;
+         // A kernel that uses a texture slot holding a texture of `Memoryless` storage: plain
+         // Metal fails the command buffer, and the dispatch records nothing.
+         if self.memoryless != 0
+@@ -1865,14 +1866,22 @@ impl ComputeCommandEncoder {
+ 
+ /// The length `set` gives threadgroup memory index `index`, 0 where it gives none.
+ /// Metal's check of a dispatch's threadgroup `size` against a state's whole module `interface`,
+-/// then the device's.
+-pub(crate) fn size_checked(interface: &Interface, size: [u32; 3]) -> Result<(), Error> {
++/// then the device's, where the dispatch runs in workgroups of that size: a direct one (`direct`)
++/// of a kernel that does not observe its threadgroups ([`Form::Square`], [`Form::Tiled`]) runs in
++/// the runtime's own, of `GRID_TILE_THREADS`, whatever the size ([`choose`]).
++pub(crate) fn size_checked(
++    interface: &Interface,
++    form: &Form,
++    direct: bool,
++    size: [u32; 3],
++) -> Result<(), Error> {
+     let max = interface.max_total_threads;
+     let total = size.iter().map(|&axis| u64::from(axis)).product::<u64>();
+     if total == 0 || total > u64::from(interface.metal_max_total_threads) {
+         return Err(Error::Refused(Refusal::ThreadgroupSize { size, max }));
+     }
+-    if total > u64::from(max) {
++    let own_size = !direct || matches!(form, Form::Sized { .. });
++    if own_size && total > u64::from(max) {
+         return Err(Error::Limit(Limit::ThreadgroupThreads { size, max }));
+     }
+     Ok(())
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 2a518cb360195ca1a92207d7d97e9762e1552b1f..13239a96132576cfa54564882b834f1997646b78 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -3045,14 +3045,17 @@ impl Compiled {
+         need: Need<'_>,
+     ) -> Option<(&Kernel, Module, [u32; 3], Lengths)> {
+         let interface = &self.whole.interface;
+-        if size_checked(interface, size).is_err() || !interface.has_effects {
++        let direct = dispatch.direct(size);
++        if size_checked(interface, &self.form, direct.is_some(), size).is_err()
++            || !interface.has_effects
++        {
+             return None;
+         }
+         if interface.imageblock.is_some() && imageblock_checked(set.imageblock).is_err() {
+             return None;
+         }
+         let max = self.core.limits.max_shared_memory;
+-        let (choice, module, kernel) = decide(self, dispatch.direct(size), size, max, need).ok()?;
++        let (choice, module, kernel) = decide(self, direct, size, max, need).ok()?;
+         if (choice.direct).is_some_and(|(_, groups, _)| groups.contains(&0)) {
+             return None;
+         }
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index ebbbf455487a3131a024e221904d8b5b4c49a1d6..47df7ed1236a87910820e095a6988e3d99d01beb 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -977,6 +977,7 @@ labels! {
+     StorageLevelsDraw = "storage_levels_draw",
+     StorageLevelsDropped = "storage_levels_dropped",
+     StorageLevelsFull = "storage_levels_full",
++    StorageLevelsLargeGroups = "storage_levels_large_groups",
+     StorageLevelsRebind = "storage_levels_rebind",
+     StoredSlotPointers = "stored_slot_pointers",
+     SubmitBarriers = "submit_barriers",
+diff --git a/crates/metal2vulkan-runtime/src/tests/storage_levels.rs b/crates/metal2vulkan-runtime/src/tests/storage_levels.rs
+index 19252fb7d5520b5c6ae31a8fc24129fcbbe8e6fa..25f78fdd45debca752b75af7794dac8399dd7316 100644
+--- a/crates/metal2vulkan-runtime/src/tests/storage_levels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/storage_levels.rs
+@@ -293,6 +293,40 @@ declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
+         });
+     }
+ 
++    /// A kernel that does not observe its threadgroups, dispatched in threadgroups of 1,024
++    /// threads, Metal's most and past what a Mali takes (384), writes its grid on every device.
++    #[test]
++    fn every_device_runs_a_kernel_blind_to_its_threadgroups_at_metals_largest() {
++        let Some(library) = library(LEVEL_WRITE) else {
++            return;
++        };
++        each_device(Label::StorageLevelsLargeGroups, |name, _, device| {
++            let state = state(name, &device, &library);
++            let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let texture = filled(name, &device, 1);
++            let queue = device.new_command_queue(1).expect("a queue");
++            let command_buffer = queue.command_buffer().expect("a command buffer");
++            let mut encoder = (command_buffer.compute_command_encoder(DispatchType::Serial))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let call = |result: Result<(), Error>| {
++                result.unwrap_or_else(|error| panic!("{name}: {error}"))
++            };
++            call(encoder.set_compute_pipeline_state(&state));
++            call(encoder.set_texture(Some(&texture), 0));
++            call(encoder.set_bytes(&1u32.to_le_bytes(), 0));
++            call(encoder.dispatch_threads([side(1), side(1), 1], [32, 32, 1]));
++            encoder.end_encoding();
++            command_buffer.commit().expect("a commit");
++            finished(name, &command_buffer);
++            assert_eq!(command_buffer.error(), None, "{name}");
++            holds(name, &texture, |level, x, y| match level {
++                1 => [x as f32, y as f32, 1.0, 1.0],
++                _ => fill(level, x, y),
++            });
++        });
++    }
++
+     #[test]
+     fn every_device_counts_the_dispatches_that_push_level_fields() {
+         let (Some(writes), Some(counts)) = (library(LEVEL_WRITE), library(LEVEL_COUNT)) else {

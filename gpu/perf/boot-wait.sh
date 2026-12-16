@@ -5,7 +5,8 @@
 # front, waits until the Home Screen has drawn, wakes the panel and unlocks.
 #   IDROID_TARGET=shell (default)  scripts/boot-gpu.sh boots, which takes the options
 #   IDROID_TARGET=app              the app boots its own system anew: the options are in its
-#                                  files/ikernel.args for this one boot
+#                                  files/ikernel.args for this one boot, with the panel link
+#                                  on TCP too (--panel-port 27042), which scripts/panel.sh needs
 # The system is busy for some minutes after that (cpu.sh shows when it is quiet): rates
 # measured before are low.
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -20,7 +21,7 @@ if ! adb shell 'dumpsys activity activities | grep -a topResumedActivity' | grep
 fi
 if [ "${IDROID_TARGET:-shell}" = app ]; then
   dkill
-  dsh "cd $D && { [ ! -e ikernel.args ] || mv ikernel.args ikernel.args.kept; } && printf '%s\n' --log frames $* > ikernel.args && rm -f ikernel.log"
+  dsh "cd $D && { [ ! -e ikernel.args ] || mv ikernel.args ikernel.args.kept; } && printf '%s\n' --log frames --panel-port 27042 $* > ikernel.args && rm -f ikernel.log"
 else
   timeout 170 bash "$S/boot-gpu.sh" --log frames "$@" 2>&1 | tail -1
 fi

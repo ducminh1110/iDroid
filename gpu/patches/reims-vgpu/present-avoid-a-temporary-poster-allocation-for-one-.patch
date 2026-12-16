@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dot <dot@users.noreply.local>
+Date: Mon, 14 Dec 2026 22:25:41 +0700
+Subject: [PATCH] present: avoid a temporary poster allocation for one writer
+
+A single writer needs only one retained completion poster. Keep it alive after unlocking the state without allocating a list, and preserve the existing completion-sequence check.
+
+Upstream-Status: Pending
+Signed-off-by: khang <pk.duykhang@gmail.com>
+---
+ crates/reims-vgpu/src/graphics/present.rs | 64 ++++++++++++++++-------
+ 1 file changed, 44 insertions(+), 20 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/present.rs b/crates/reims-vgpu/src/graphics/present.rs
+index 9f6093c0e81e90fd0a16458c3511f0c9e3383b48..714a6ed37ca341a4c9824c03d88552f1a7a53c45 100644
+--- a/crates/reims-vgpu/src/graphics/present.rs
++++ b/crates/reims-vgpu/src/graphics/present.rs
+@@ -479,37 +479,50 @@ impl<P: Platform> PresentQueue<P> {
+         if writers.is_empty() {
+             return writers;
+         }
++        if let [writer] = writers.as_slice() {
++            // Keep the poster alive past the state lock, like the general path.
++            // A one-writer swap needs no temporary vector of posters.
++            let poster = self.state.lock().queues.get(&writer.queue_obj_id).cloned();
++            return if Self::writer_is_published(writer, poster.as_ref()) {
++                writers
++            } else {
++                Vec::new()
++            };
++        }
+         let posters: Vec<Option<CompletionPoster>> = {
+             let state = self.state.lock();
+-            (writers.iter())
++            writers
++                .iter()
+                 .map(|w| state.queues.get(&w.queue_obj_id).cloned())
+                 .collect()
+         };
+         writers
+             .into_iter()
+             .zip(posters)
+-            .filter(|(w, poster)| {
+-                let Some(poster) = poster else {
+-                    return false;
+-                };
+-                let published = poster.published_seqno();
+-                let named = published.is_none_or(|published| w.seqno <= published);
+-                if !named {
+-                    log::warn!(
+-                        target: "reims_vgpu::graphics",
+-                        "a present's writer names seqno {} of queue {:#x}, past the {} its ring \
+-                         has published: it holds nothing",
+-                        w.seqno,
+-                        w.queue_obj_id,
+-                        published.unwrap_or_default()
+-                    );
+-                }
+-                named
+-            })
++            .filter(|(w, poster)| Self::writer_is_published(w, poster.as_ref()))
+             .map(|(w, _)| w)
+             .collect()
+     }
+ 
++    fn writer_is_published(writer: &RgfxSurfaceWriter, poster: Option<&CompletionPoster>) -> bool {
++        let Some(poster) = poster else {
++            return false;
++        };
++        let published = poster.published_seqno();
++        let named = published.is_none_or(|published| writer.seqno <= published);
++        if !named {
++            log::warn!(
++                target: "reims_vgpu::graphics",
++                "a present's writer names seqno {} of queue {:#x}, past the {} its ring \
++                 has published: it holds nothing",
++                writer.seqno,
++                writer.queue_obj_id,
++                published.unwrap_or_default()
++            );
++        }
++        named
++    }
++
+     /// The poster onto queue `queue`'s completion ring, while the host holds the queue: where a
+     /// shared event's other holders' values go for the process that named it its listen queue
+     /// (`decode::shares`).
+@@ -1417,7 +1430,7 @@ mod tests {
+ 
+     use super::{
+         Answer, Cut, Drawing, FillSeen, Handled, LATE_LEAST, LastWriter, Late, LetGo,
+-        PresentAnswers, Ran, TIMING, Taken, handled, with_handled,
++        PresentAnswers, PresentQueue, Ran, TIMING, Taken, handled, with_handled,
+     };
+ 
+     /// The device's grid's period, a refresh's length.
+@@ -1472,6 +1485,17 @@ mod tests {
+         Hidden,
+     }
+ 
++    #[test]
++    fn a_single_absent_writer_is_dropped_like_multiple_absent_writers() {
++        let queue = PresentQueue::<crate::DefaultPlatform>::new(Vec::new());
++        let writer = |queue_obj_id| RgfxSurfaceWriter {
++            queue_obj_id,
++            seqno: 7,
++        };
++        assert!(queue.published(vec![writer(99)]).is_empty());
++        assert!(queue.published(vec![writer(99), writer(100)]).is_empty());
++    }
++
+     /// A guest that presents once each refresh, after it, with at most two presents unanswered
+     /// (the kext's display pipe), over `refreshes` refreshes: the refreshes at which it would have
+     /// had to wait, and each frame's answer as (frame, refresh it was shown after, refresh it

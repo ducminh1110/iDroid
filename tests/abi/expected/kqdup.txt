@@ -1,0 +1,6 @@
+register via alias: 0
+fileport from queue: return -1 errno 22 port 0
+fileport from alias: return -1 errno 22 port 0
+replacement queue: 0
+last alias: 1
+end: reached

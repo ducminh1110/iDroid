@@ -1,0 +1,15 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="gpu_required">iOS에는 화면을 그릴 수 있는 GPU가 필요하지만, 이 기기의 GPU로는 그릴 수 없습니다. 설치된 내용은 유지됩니다.</string>
+    <string name="gpu_unsupported">GPU가 iOS를 그릴 수 없습니다. 이 기기는 지원되지 않습니다.</string>
+    <string name="gpu_required_android">하드웨어 렌더링에는 Android 11 이상이 필요합니다. 이 기기는 지원되지 않습니다.</string>
+    <string name="gpu_required_build">이 빌드의 앱에는 GPU 지원이 없습니다.</string>
+    <string name="gpu_required_report">이 기기의 GPU를 제보하려면 아래 세부 정보를 복사하세요.</string>
+    <string name="gpu_cpu_anyway">그래도 CPU 렌더링 사용</string>
+    <string name="gpu_cpu_title">CPU 렌더링을 사용할까요?</string>
+    <string name="gpu_cpu_detail">이 기기는 지원되지 않습니다. GPU 대신 프로세서로 그리면 iOS가 끊기고 프레임 속도가 낮으며, 일부 화면과 앱이 올바르게 표시되지 않습니다.\n\n이는 예상된 동작이며 버그가 아닙니다. 이 기기의 속도나 표시 문제는 처리되지 않습니다.</string>
+    <string name="gpu_cpu_confirm">그래도 사용</string>
+    <string name="gpu_cpu_wait">그래도 사용(%1$d)</string>
+    <string name="settings_cpu_rendering">CPU 렌더링(지원되지 않음)</string>
+    <string name="settings_cpu_rendering_detail">이 기기의 GPU가 iOS를 그릴 수 없어도 iOS를 시작합니다. 느리며, 속도나 표시 문제는 예상된 동작입니다.</string>
+</resources>

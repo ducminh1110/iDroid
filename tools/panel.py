@@ -15,6 +15,8 @@
   tools/panel.py listen out.wav [seconds]  # the speaker (the audio link, port 27043), for 5 s
 
 IDROID_PANEL_PORT names another port than 27042 (a second system's panel link).
+A system scripts/boot.sh started serves the link on TCP. The app's serves it on a private
+socket only, and on TCP too with `--panel-port 27042` in its files/ikernel.args.
 
 Several commands can follow each other: `swipe ... shot after.png` (a shot after an
 action waits a moment for the screen to settle). `listen` stands alone: the speaker has
@@ -100,11 +102,32 @@ class Frames(threading.Thread):
 
 def write_png(path, w, h, rgba):
     def chunk(tag, data):
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
-    rows = b"".join(b"\0" + rgba[y * w * 4:(y + 1) * w * 4] for y in range(h))
+        f.write(struct.pack(">I4s", len(data), tag))
+        f.write(data)
+        f.write(struct.pack(">I", zlib.crc32(data, zlib.crc32(tag))))
+
+    stride = w * 4
+    row_size = stride + 1
+    # Keep only a small group of filter-0 rows, with the leading bytes left zero.
+    block_rows = max(1, min(h, (64 << 10) // row_size))
+    block = memoryview(bytearray(block_rows * row_size))
+    rgba = memoryview(rgba)
+    encoder = zlib.compressobj(level=3)
     with open(path, "wb") as f:
-        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) +
-                chunk(b"IDAT", zlib.compress(rows, 3)) + chunk(b"IEND", b""))
+        f.write(b"\x89PNG\r\n\x1a\n")
+        chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+        # Contiguous IDAT chunks carry one zlib stream, not one stream per block.
+        for y in range(0, h, block_rows):
+            count = min(block_rows, h - y)
+            for row in range(count):
+                start = (y + row) * stride
+                end = (row + 1) * row_size
+                block[end - stride:end] = rgba[start:start + stride]
+            data = encoder.compress(block[:count * row_size])
+            if data:
+                chunk(b"IDAT", data)
+        chunk(b"IDAT", encoder.flush())
+        chunk(b"IEND", b"")
 
 
 def touch(s, phase, x, y, finger=0):

@@ -25,6 +25,8 @@
     <string name="ipa_register_reason">LaunchServices failed to register the app.</string>
     <string name="ipa_interrupted_reason">Installation was interrupted.</string>
     <string name="ipa_bad_executable">The app executable is missing or incomplete.</string>
+    <string name="ipa_no_arm64">This app lacks ARM64 support. Select an ARM64 build.</string>
+    <string name="ipa_store_encrypted">The App Store encrypted this app. Select an unencrypted build from the developer.</string>
     <string name="ipa_bad_info">The app metadata in Info.plist is missing or invalid.</string>
     <string name="ipa_bad_payload">Payload must contain exactly one app.</string>
     <string name="ipa_no_receipt">Installation result unavailable. Check the Home Screen.</string>

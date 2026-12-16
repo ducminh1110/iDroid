@@ -28,14 +28,10 @@ and read only the relevant docs from the base checkout (`docs/`, `gpu/README.md`
   weigh the author's stated testing: which device, which SoC/GPU, and what was
   observed.
 - Verify the non-negotiable rules in base `AGENTS.md` and `CONTRIBUTING.md`
-  against the PR's commits and diff, and map violations as follows:
-  - **Nothing of Apple's / incompatible license:** approach `needs_changes`.
-  - **Missing `SPDX-License-Identifier:` line** on a new source file (or missing
-    upstream notice/attribution for third-party code): `Minor` code finding on
-    line 1.
-  - **Missing `Signed-off-by:`** on any commit: list the commit(s) in
-    `approach.suggestions` (the PR cannot be merged without it; `git rebase
-    --signoff` fixes it); this alone does not change a stage's status.
+  against the PR's commits and diff. Anything of Apple's, or code under an
+  incompatible license, is an approach `needs_changes`.
+- The `PR hygiene` workflow already checks `Signed-off-by:` trailers and
+  `SPDX-License-Identifier:` lines. Do not report either.
 
 ## Load context
 
@@ -67,6 +63,28 @@ Read linked issues and relevant review threads as needed. If a source is
 unavailable, say which evidence is missing; do not invent it. Missing context only
 stops review when it materially prevents a requirement or approach decision.
 
+Two look-ups are worth their cost in particular cases. Make each once, and do
+not widen the search when it returns nothing:
+
+- **For a PR that adds something** (stage 1), whether it shares ground with
+  another open PR, and whether anyone has asked for it. Skip both for a fix.
+
+  ```bash
+  gh pr list -R "$repo" --state open --limit 200 --json number,title,author
+  gh search issues --repo "$repo" --limit 10 --json number,title,state -- "two or three key words"
+  gh api graphql -f q="repo:$repo two or three key words" -f query='query($q:String!){
+    search(query:$q,type:DISCUSSION,first:10){nodes{... on Discussion{number title upvoteCount}}}}'
+  ```
+
+  An open PR on the same ground goes into `requirement.evidence` by number, with
+  what each covers that the other does not: the maintainer has to choose, and
+  should not learn of the second from the merge conflict. Requests by users are
+  evidence for the need. Finding none is not evidence against it.
+- **Where the diff advances a counter that every change of its kind advances**
+  (a version stamp that makes installed systems pick a change up), read its
+  value at `$base_sha`. If the base has moved past the value the PR started
+  from, say in `approach.suggestions` which value it needs now.
+
 For follow-ups, read `previous_review.body` and its inline comments through
 `repos/$repo/pulls/$pr_number/reviews/REVIEW_ID/comments`. Prior decisions are
 context, not approvals to inherit. Reassess all three stages against current inputs.
@@ -80,18 +98,68 @@ Establish the concrete problem or use case, intended behavior, and expected valu
 Check whether existing behavior already meets it and whether the requested scope
 fits iDroid. Validate claims against the code, docs, and available discussion.
 
-- `pass`: the use case and benefit are clear and supported. A bug fix, refactor,
-  documentation correction, or small feature need not have a separate issue,
-  quantitative study, or prior maintainer approval.
-- `needs_changes`: evidence establishes a material problem with the requirement,
-  such as unnecessary duplication of an existing capability that already satisfies
-  the same use case, or behavior conflicting with an explicit project constraint.
-  Explain the consequence and a concrete scope/behavior adjustment.
-- `needs_clarification`: an essential goal or constraint cannot be established
-  from available context. Ask the minimum questions needed to decide.
+**A fix needs no further justification**: a wrong result, a crash, a missing
+call, support for more hardware, behaviour closer to XNU or the firmware, a
+refactor, a correction of the documentation. It passes when the problem is real.
+It needs no issue, no measurement and no prior approval.
 
-Do not turn personal preference, absent metrics, or speculative demand into a
-requirement objection. If this stage does not pass, stop: mark approach and code
+**An addition has to earn its upkeep.** This is a PR that adds something that
+was not there to be wrong. iDroid has one maintainer. Whatever is merged, the
+maintainer keeps working across firmware and Android changes, whether or not
+the maintainer uses it. For an addition the burden is therefore on the PR, and
+"well built" or "someone might want it" does not carry it. Answer these
+questions from the PR, the code and the docs. Do not supply a favourable answer
+the evidence does not give.
+
+1. **Who needs it, and what can they not do today?** A concrete problem of
+   people using iDroid as it is meant to be used: the Android app running an iOS
+   guest. The author's own workflow or setup, a capability that might be useful,
+   parity with something else, or groundwork for cases yet to come is not that.
+2. **What is lost if it is not merged?** Where the same result can be had
+   without the merge (from what the base already offers, or by keeping the work
+   beside the repository as a script, binary, app or fork, perhaps with one small
+   general hook), little is lost, and the merge has to be justified by more.
+3. **What does it oblige the project to keep working?** Count what is new and
+   permanent: the code, the components it reaches into, and every long-lived
+   thing it creates (a process, a thread, a file format, a protocol, a stored
+   setting, a default, another place where users or contributors must look).
+   Then what it assumes that iDroid does not control and that no test in the
+   repository would notice changing. Then what fails when that assumption does:
+   a feature going quiet, or a guest that no longer boots, or a user's data.
+4. **Does it deliver the need, end to end, under iDroid's real limits?** A
+   feature can work in its own terms and still not give users what they would
+   expect of it, because of a limit of the platform or the project
+   (`KNOWN-ISSUES.md`, the author's own test notes), or deliver it only at a
+   cost every user pays (battery, boot time, storage, a changed default).
+5. **Is it the smallest change that meets the need?** What goes beyond is scope
+   to cut: unrelated changes travelling together, work stacked on a PR that has
+   not merged, generality or configurability nobody asked for, a new mechanism
+   where an existing one would do.
+
+Weigh the answers together; no single one decides. The more a PR adds and
+assumes (3), the stronger its answers to 1 and 2 must be. A small addition to an
+existing surface, for a need users plainly have, passes readily. Tests,
+documentation and being off by default lower the cost in 3. They do not answer
+1 or 2. An excess under 5 beside a sound need is a suggestion to trim, not a
+reason to fail.
+
+For either kind:
+
+- `pass`: the problem or need is concrete and supported, and for an addition
+  merging is the way to meet it at a cost in proportion.
+- `needs_changes`: the evidence establishes a material problem with the
+  requirement: an existing capability already meets the use case, the behaviour
+  conflicts with an explicit project constraint, or the questions above, weighed
+  together, come out against an addition. Say why, and what the smallest thing
+  worth merging would be: nothing in tree, a named part, or the same split into
+  separate PRs. Where the PR carries a plain fix that stands without the rest,
+  name it as welcome on its own.
+- `needs_clarification`: an essential goal or constraint cannot be established
+  from the available context. Ask the minimum questions needed to decide.
+
+This judgement is advice to the maintainer, who decides what the project
+carries. Do not turn personal preference or the absence of metrics into an
+objection. If this stage does not pass, stop: mark approach and code
 `not_reviewed`, explain why, and do not search for or report implementation bugs.
 
 ## Stage 2: Implementation approach
@@ -108,20 +176,72 @@ Inspect enough implementation context to judge the approach before hunting bugs.
   Cite evidence and recommend a concrete alternative direction.
 - `needs_clarification`: an essential design choice cannot be evaluated without
   missing information. Ask specific questions rather than guessing.
+- `needs_evidence`: the direction is viable and nothing about it is in question.
+  What is missing is a run or a screenshot that the rules below require. Do not
+  use `needs_clarification` for this.
+
+What a PR claims to do has to be shown where its effect appears. A run
+establishes only what it exercised: a compile, a host test or a simulated
+environment says nothing about the rest.
+
+- For a change in what users see or operate, the evidence is a run on a
+  physical device: which device, what was done, what was observed. A run of an
+  earlier revision still counts where the commits since (a merge of the base, a
+  change elsewhere) leave what was exercised as it was. Where the description
+  lacks such a run, the approach is `needs_evidence`.
+- The run needs a real guest where the change takes effect in a running guest.
+  What happens before the guest boots (the setup guide, Settings, a refused
+  boot) is shown by reaching that state on a device, however it was reached.
+- **A change to how the interface looks needs a screenshot** (or a recording, for
+  motion) in the PR description, taken from a device running the PR: a new or
+  changed screen, dialog, settings row, layout, overlay, or anything the app
+  draws over the guest. Where the PR alters something that existed, it shows
+  before and after. The maintainer judges the look from the picture and should
+  not have to build the PR to see it. Check only that the description carries an
+  image or video for each changed screen (an attachment or `![...](...)`/`<img>`
+  /`<video>` markup); do not open it. Where one is missing, the approach is
+  `needs_evidence`: name the screens to capture. A picture of an earlier
+  revision counts while the look has not changed since.
+- A PR exposes to users only what works. A part the author reports as not
+  working is taken out of the PR, not shipped with a note: `needs_changes`.
+- A part the author had no means to exercise (a guest or a device they do not
+  have) is no objection when the description says so. List it under `testing`
+  for the maintainer.
+
+No device run and no screenshot is owed by a change that leaves what users see
+and operate as it was. List what was not exercised under `testing` and pass:
+
+- wording and translations of existing text (a screenshot only where a layout
+  was changed to fit them);
+- a refactor or an optimisation that is meant to keep behaviour, where the diff
+  bears that out;
+- what only developers reach: a command-line flag, logging, diagnostics, scripts,
+  tests, documentation;
+- changes with no surface of their own (kernel, fwprep, the GPU path). Weigh
+  their stated testing as described under "Project context and review rules".
+
+Ask for the least that settles it: the behaviour the PR changes and, where the
+change could plainly break a neighbouring path, that one path. Not a regression
+matrix, and not a guest, a device or an accessibility mode the PR is not about.
+Each request goes into `questions`, one per run or set of screenshots.
+
+With `needs_evidence`, go on to stage 3: the author should get the code findings
+in the same round as the request. Do the same with `needs_clarification` when
+the direction itself is viable and only an answer is missing.
 
 Separate a structural design problem from an ordinary implementation defect that
 can be fixed within a sound approach. The latter belongs in stage 3. If this stage
-does not pass, mark code `not_reviewed` with no code findings.
+is `needs_changes`, mark code `not_reviewed` with no code findings.
 
-Judge the approach against the requirement established in stage 1, not against a
-complete implementation of everything the touched area could do. A limitation the
-base already has (see "The base is the baseline" below) is not an approach
-objection, and neither is a narrower scope than the reviewer would have chosen.
+Judge the approach against the requirement established in stage 1, not against
+everything the touched area could do. A narrower scope than the reviewer would
+have chosen is not an objection.
 
 ## Stage 3: Code
 
-Only after both preceding stages pass, review the **entire** current merge-base
-diff for correctness, security, regressions, data loss, performance, and coverage.
+Once the requirement passes and the approach is not `needs_changes`, review the
+**entire** current merge-base diff for correctness, security, regressions, data
+loss, performance, and coverage.
 
 - Report only issues introduced or directly triggered by the PR. Check surrounding
   code and existing handling before flagging one; describe a concrete trigger and
@@ -140,92 +260,68 @@ diff for correctness, security, regressions, data loss, performance, and coverag
 
 ### The base is the baseline
 
-The PR is measured against the base it targets and the requirement it states, not
-against an ideal implementation or the whole of whatever the code stands in for
-(a kernel, a graphics API, a device, a platform's conventions). Every component
-has gaps of its own; a PR that closes one does not owe the others.
+Measure the PR against the base it targets and the requirement it states, not
+against an ideal implementation or the whole of what the code stands in for (a
+kernel, a graphics API, a device). A PR that closes one gap does not owe the
+others.
 
-Before reporting a finding, ask: **does the base's own equivalent code already
-behave this way?** Look at the sibling paths (the neighbouring handlers of the same
-kind, the shared helper the PR calls, the same pattern elsewhere in the component).
-If the same objection
-holds against code the PR did not write, it is the base's limitation, inherited
-rather than introduced, and it is **not a finding**:
+Before reporting a finding, look at the base's equivalent code: the sibling
+handlers, the shared helper, the same pattern elsewhere in the component. An
+objection that holds equally against code the PR did not write is inherited, not
+introduced, and is not a finding. It may be mentioned once, in
+`approach.suggestions`, prefixed `Out of scope:`.
 
-- A property of a shared mechanism the PR uses as every other caller does (what
-  a common helper, layer or build step guarantees, checks or leaves out).
-- A check, guarantee or kind of handling that the base has nowhere in that
-  component.
-- Fidelity beyond the stated requirement: behaviour the PR neither claims nor
-  needs for its use case, where the PR leaves things no worse than the base.
+It is a finding when the PR makes things worse than the base: a regression, a
+new crash or data loss, a new way to reach an existing weakness, a claim in the
+description or tests that the code does not meet, a non-negotiable rule broken.
 
-Such an observation may be mentioned **once**, in `approach.suggestions`, prefixed
-`Out of scope:` and worded as a follow-up for a separate issue. It does not change
-a stage's status, is not a code finding at any severity, and is not repeated in
-later reviews of the same PR.
-
-It **is** a finding when the PR makes things worse than the base: a regression in
-behaviour that worked, a new crash or data loss, a new way to reach an existing
-weakness that the base's callers do not have, a claim in the PR's description or
-tests that its code does not meet, or a non-negotiable rule violated.
-
-A PR that is stricter or more complete than its siblings is not thereby required
-to be complete. Do not treat each improvement as a new surface to audit against
-the full specification: "better than the base, not yet everything" passes.
-
-Severity follows the realistic consequence for iDroid's users, not the distance
-from the ideal: `Blocker`/`Major` need a concrete trigger that ordinary use
-reaches, or a regression from the base. A difference that only a deliberately
-adversarial or precisely timed sequence can observe, in an area where the base
-guarantees nothing comparable, is at most `Minor`.
+Severity follows the realistic consequence for users. `Blocker` and `Major` need
+a trigger that ordinary use reaches, or a regression from the base. ikernel's
+state is shared between processes and threads, so a race that ordinary guests
+running concurrently can hit **is** ordinary use: grade it by its consequence.
+Only what takes a guest written to provoke it, where the base guarantees nothing
+comparable, is at most `Minor`.
 
 ### Follow-up reviews converge
 
-A review that finds new objections every round never ends. On a follow-up:
+Report everything material in the first review. On a follow-up:
 
-- First establish which earlier findings the new commits resolved, and say so.
-- Raise the bar for anything new. A new finding must either be anchored in lines
-  changed since the previously reviewed head, or be a `Blocker`/`Major` with a
-  concrete trigger that the earlier review missed. Do not open a fresh line of
-  objection on code that was already reviewed and has not changed.
-- In `follow_up_context` the head is the same and no line has changed: there a
-  finding may also be one that the changed description, target or review policy
-  made relevant (a promise the description now makes and the code does not keep).
-  Anchor it in the current merge-base diff and say what changed in the context.
-- Do not escalate by position. A defect in the lines of a fix is graded like any
-  other, by its consequence under the severity rule above: one that ordinary use
-  reaches, or that regresses the base, is still `Major`. What a fix does not
-  create is a duty to close the rest of its family: the next case that only an
-  adversarial or precisely timed sequence reaches, or that the baseline test
-  excludes, is a suggestion or at most `Minor`, however many rounds find one.
-- Report everything material in the first review rather than one layer per round.
-- When the remaining objections are all out of scope by the baseline test, the
-  stages pass and the code review has no blocking findings: say what was left for
-  follow-up issues and stop.
+- Say first which earlier findings the new commits resolved.
+- A new finding is anchored in lines changed since the reviewed head, or is a
+  `Blocker`/`Major` the earlier review missed. In `follow_up_context`, where no
+  line changed, it may also be one that the changed description, target or
+  review policy made relevant; say what changed.
+- A defect in a fix is graded like any other. A fix creates no duty to close
+  the rest of its family.
+- When all that remains is out of scope by the baseline, pass and stop.
 
 ## Classification examples
 
 These illustrate the threshold, not findings to copy into unrelated reviews:
 
-- A clear bug fix (a wrong errno, a leaked port right, a crash on one GPU) with no
-  linked issue can pass both initial stages.
+- A clear bug fix (a wrong errno, a leaked port right, a crash on one GPU, an
+  activity that loses its state when recreated) with no linked issue can pass
+  both initial stages.
 - Support for another SoC or GPU is a sound requirement. Whether its workaround is
   keyed on the right capability rather than on a vendor name is an approach
   question; a wrong format or a missed barrier inside a sound approach is a code
   finding, and only if the current diff actually establishes it.
 - A feature whose essential intended behaviour remains unknown needs
   clarification; do not invent a requirement and continue.
+- A careful, documented, opt-in addition that nothing in the project would run
+  and that works as well from a repository of its own fails questions 1 and 2,
+  whatever its quality: requirement `needs_changes`, keep it out of tree.
+- An addition that meets a real need of the app's users through an existing
+  mechanism, in proportion to its size, passes even without an issue behind it.
+- A PR whose own description reports a part as not working does not pass the
+  approach: `needs_changes`. One whose change was never run where users would
+  run it, or that adds a settings page without a screenshot of it, is
+  `needs_evidence`.
+- A completed translation, or a loop hoisted out of a draw call with the output
+  unchanged, passes without a device run; what was not exercised goes under
+  `testing`.
 - A change that commits firmware-derived data, or code copied from XNU, needs an
   approach adjustment before a line-by-line bug review.
-- A PR adds a handler beside existing ones and builds on the helper they all
-  share. What that helper has never guaranteed, and what none of the existing
-  handlers checks either, is the base's: at most one `Out of scope:` suggestion.
-  That the new handler crashes on bad input, reports success without doing the
-  work, or breaks a case that worked before is the PR's own: a finding.
-- A follow-up fixes every finding as suggested. A further case of the same kind
-  that only an unusual sequence reaches is a suggestion, not a reason to hold the
-  PR for another round; a defect the fix itself introduced on an ordinary path is
-  still a finding.
 
 ## Output contract
 
@@ -261,16 +357,18 @@ The object must have this shape (replace example content with actual evidence):
 ```
 
 - `requirement.status`: `pass`, `needs_changes`, or `needs_clarification`.
-- `approach.status`: the same values, plus `not_reviewed` when requirement did not
-  pass. Otherwise approach must be reviewed.
-- `code.status`: `reviewed` if and only if both earlier stages passed;
-  otherwise `not_reviewed`, with an empty `findings` array.
+- `approach.status`: the same values, plus `needs_evidence`, and `not_reviewed`
+  when requirement did not pass. Otherwise approach must be reviewed.
+- `code.status`: `reviewed` when both earlier stages passed, when the approach is
+  `needs_evidence`, and when the requirement passed and the approach is
+  `needs_clarification` with a viable direction; otherwise `not_reviewed`, with
+  an empty `findings` array.
 - Every stage requires a non-empty `summary`. Skipped stages explain the stop
   reason; their evidence/suggestions/findings arrays must be empty.
 - A `pass` or `needs_changes` assessment needs at least one evidence item.
   `needs_changes` also needs at least one actionable suggestion.
-- `needs_clarification` requires at least one concrete question in `questions`;
-  at most four questions overall. Do not fill it with optional preference polls.
+- `needs_clarification` and `needs_evidence` require at least one concrete entry
+  in `questions`; at most four overall. Do not fill it with optional preference polls.
 - `evidence`, `suggestions`, `questions`, and `testing` are arrays of non-empty
   strings. Use empty arrays when there is nothing relevant to add.
 - Each code finding has exactly these fields:
@@ -289,5 +387,5 @@ The object must have this shape (replace example content with actual evidence):
 
 Do not add a signature, review mode header, input marker, or GitHub API payload.
 The publisher supplies them, checks freshness and diff anchors, and submits one
-atomic `COMMENT` review. An advisory `needs_changes` or `needs_clarification`
-verdict does not fail Actions; invalid output or a publishing error does.
+atomic `COMMENT` review. An advisory `needs_changes`, `needs_clarification` or
+`needs_evidence` verdict does not fail Actions; invalid output or a publishing error does.

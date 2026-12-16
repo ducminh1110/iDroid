@@ -10,6 +10,7 @@ import android.widget.Switch;
 
 /** Overrides only the panel's own window. No WRITE_SETTINGS or global changes. */
 final class WindowBrightness {
+    static final String GUEST = "windowBrightnessGuest";
     private static final String KEY = "windowBrightness";
 
     private static final String FOLLOW = "windowBrightnessFollowSystem";
@@ -30,6 +31,12 @@ final class WindowBrightness {
     private static boolean followsSystem(SharedPreferences prefs) {
         // 兼容旧版仅保存自定义亮度的配置。
         return prefs.getBoolean(FOLLOW, !prefs.contains(KEY));
+    }
+
+    static void apply(Activity a, int guest) {
+        if (guest >= 0 && prefs(a).getBoolean(GUEST, false) && Device.current(a) == Device.PHONE)
+            set(a.getWindow(), guest);
+        else apply(a);
     }
 
     static void apply(Activity a) {

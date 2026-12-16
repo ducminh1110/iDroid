@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: citrine <111177829+ci-r@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 23:28:18 +0530
+Subject: [PATCH] Set distinct rvg-* kernel comm names for reims-vgpu.graphics
+ threads
+
+Linux truncates /proc/self/task/<tid>/comm to 15 bytes, collapsing all reims-vgpu.graphics-* threads (control, refresh, ring0, queue, lane, compile, surfaces, views-age, pool/private takers) to "reims-vgpu.grap". Because of that collision, gpu-host thread placement and ADPF FrameHint could not boost decoder/queue/lane/control/surface threads without also pulling in shader compiler threads or exhausting the thread hint cap.
+
+Call pthread_setname_np with "rvg-" replacing "reims-vgpu.graphics-" once per thread inside keep_name(), and call name_this_thread() from the remaining reims-vgpu.graphics-* worker spawns (views-age, private-take, pool-take, pool-zero, pool-zero-hand), while preserving the full Rust thread name in NAMES and std::thread::Thread::name().
+
+Upstream-Status: Pending
+Signed-off-by: citrine <111177829+ci-r@users.noreply.github.com>
+---
+ .../src/os/linux/thread_times.rs              | 25 ++++++++++++++++++-
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |  1 +
+ crates/reims-vgpu/src/pool/private_blocks.rs  |  1 +
+ crates/reims-vgpu/src/pool/takes.rs           |  7 +++++-
+ 4 files changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/thread_times.rs b/crates/reims-vgpu-vulkan/src/os/linux/thread_times.rs
+index 8886e0c817516ce438843766e98f3595641787fd..732ef61ddc0a91e007aba30c9a491e0486139b20 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/thread_times.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/thread_times.rs
+@@ -76,10 +76,33 @@ pub(crate) fn keep_thread_name() {
+     }
+ }
+ 
++/// Sets Linux's 15-byte thread `comm` for `reims-vgpu.graphics-*` threads to a compact `rvg-*`
++/// identifier so schedulers and Android performance hints (ADPF / Perfetto) can tell decode,
++/// queue, lane, control, and compile threads apart while `NAMES` keeps the full name.
++fn set_os_comm(name: &str) {
++    let Some(rest) = name.strip_prefix("reims-vgpu.graphics-") else {
++        return;
++    };
++    let mut buf = [0u8; COMM_BYTES + 1];
++    let prefix = b"rvg-";
++    buf[..prefix.len()].copy_from_slice(prefix);
++    let mut end = rest.len().min(COMM_BYTES - prefix.len());
++    while !rest.is_char_boundary(end) {
++        end -= 1;
++    }
++    buf[prefix.len()..prefix.len() + end].copy_from_slice(&rest.as_bytes()[..end]);
++    // SAFETY: `buf` is a NUL-terminated UTF-8 byte buffer of at most 16 bytes for `pthread_setname_np`.
++    unsafe { libc::pthread_setname_np(libc::pthread_self(), buf.as_ptr().cast()) };
++}
++
+ /// The calling thread keeps `name`, its whole name, where Linux cuts it, until it ends: for a
+ /// thread whose `std` name is already cut (`super::threads`).
+ pub(crate) fn keep_name(name: &str) {
+-    if name.len() <= COMM_BYTES || KEPT.with(|k| k.0.get()) != 0 {
++    if KEPT.with(|k| k.0.get()) != 0 {
++        return;
++    }
++    set_os_comm(name);
++    if name.len() <= COMM_BYTES {
+         return;
+     }
+     let mut end = name.len().min(NAME_BYTES);
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 666977b6c7ab964042011fdad981e1a93255c218..9b849975334f3bf7476a7bf2a8ecd76fbae19981 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -2192,6 +2192,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+             std::thread::Builder::new()
+                 .name(VIEWS_AGE_THREAD.into())
+                 .spawn(move || {
++                    reims_vgpu_vulkan::pacing::name_this_thread();
+                     timer.run(platform.as_ref(), |now| {
+                         let shared = shared.upgrade()?;
+                         let views = &shared.surface_views;
+diff --git a/crates/reims-vgpu/src/pool/private_blocks.rs b/crates/reims-vgpu/src/pool/private_blocks.rs
+index 437662c56fce6bf0d609335e621d55d5eaaafbaa..980a08a110b3af0b0512ae7fe9f8feb465011db3 100644
+--- a/crates/reims-vgpu/src/pool/private_blocks.rs
++++ b/crates/reims-vgpu/src/pool/private_blocks.rs
+@@ -354,6 +354,7 @@ impl PrivateBlocks {
+         let spawned = std::thread::Builder::new()
+             .name("reims-vgpu.graphics-private-take".into())
+             .spawn(move || {
++                reims_vgpu_vulkan::pacing::name_this_thread();
+                 // Off the guest's wake path, maybe started from a thread on it.
+                 reims_vgpu_vulkan::os::keep_kernel_slice();
+                 hold.run(context);
+diff --git a/crates/reims-vgpu/src/pool/takes.rs b/crates/reims-vgpu/src/pool/takes.rs
+index 0b06eaa077cd6d87436a446042cc9367fd63c05f..1e41cb3ac974c826765693fc97b28895eb702107 100644
+--- a/crates/reims-vgpu/src/pool/takes.rs
++++ b/crates/reims-vgpu/src/pool/takes.rs
+@@ -578,6 +578,7 @@ impl PoolLedger {
+         let spawned = std::thread::Builder::new()
+             .name("reims-vgpu.graphics-pool-take".into())
+             .spawn(move || {
++                reims_vgpu_vulkan::pacing::name_this_thread();
+                 // Off the guest's wake path, maybe started from a thread on it.
+                 reims_vgpu_vulkan::os::keep_kernel_slice();
+                 hold.work(context);
+@@ -1472,6 +1473,7 @@ pub(super) fn spawn_zeroer(shared: &Arc<Shared>) {
+     let spawned = std::thread::Builder::new()
+         .name("reims-vgpu.graphics-pool-zero".into())
+         .spawn(move || {
++            reims_vgpu_vulkan::pacing::name_this_thread();
+             // Off the guest's wake path, maybe started from a thread on it.
+             reims_vgpu_vulkan::os::keep_kernel_slice();
+             hold.zero();
+@@ -1543,7 +1545,10 @@ pub(super) unsafe fn write_zeros(host: NonNull<u8>, zero: &[Range<u64>]) -> usiz
+         while made < hands {
+             let spawned = std::thread::Builder::new()
+                 .name("reims-vgpu.graphics-pool-zero-hand".into())
+-                .spawn_scoped(scope, write);
++                .spawn_scoped(scope, || {
++                    reims_vgpu_vulkan::pacing::name_this_thread();
++                    write()
++                });
+             if spawned.is_err() {
+                 break;
+             }

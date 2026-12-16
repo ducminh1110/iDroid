@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin DONADIEU <martindonadieu@gmail.com>
+Date: Fri, 11 Dec 2026 02:08:38 +0000
+Subject: [PATCH] With rasterization order, only the first in-place read pays a
+ barrier
+
+Where VK_EXT_rasterization_order_attachment_access is active the subpass's flag orders a later
+draw's reads after earlier draws' writes, so the per-draw barrier is recorded for the load to
+the rendering instance's first read alone (in_place_first_pending, set at each begin and at an
+interrupt's restart).
+
+iDroid: 905be2f (#163)
+Upstream-Status: Pending
+Signed-off-by: Martin Donadieu <martindonadieu@gmail.com>
+Signed-off-by: suiyuan <69583108+FollowVocal@users.noreply.github.com>
+Co-authored-by: suiyuan <69583108+FollowVocal@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ .../src/render_encoder.rs                     | 37 +++++++++++--------
+ .../metal2vulkan-runtime/src/tests/fetch.rs   | 25 ++++++++-----
+ .../src/tests/visibility.rs                   |  4 +-
+ 3 files changed, 40 insertions(+), 26 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 18993f17f3829d97b267b625f38f9c5c687e15a8..714fcdf4a0c9e703858a3d4492bdc177cb06a7af 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1069,6 +1069,10 @@ pub struct RenderCommandEncoder {
+     /// feedback loop at its fragments' own pixels, records one by-region barrier inside the
+     /// rendering first ([`pixel_ordered`](Self::pixel_ordered)).
+     pixel_owed: bool,
++    /// True until the first in-place attachment read of the current rendering instance (reset on
++    /// every begin or `interrupt()` restart) so the load-to-first-read barrier is never skipped
++    /// after an ordinary draw or mid-pass restart.
++    in_place_first_pending: bool,
+     /// The pass's set 3, the input attachments, written at its first draw that reads in place.
+     inputs: Option<vk::DescriptorSet>,
+     /// Set 3 is bound in the pass's command buffer, and no bind since may have left it unbound.
+@@ -1180,6 +1184,7 @@ impl CommandBuffer {
+                     shadow_slots: Vec::new(),
+                     in_place: InPlace::default(),
+                     pixel_owed: false,
++                    in_place_first_pending: true,
+                     inputs: None,
+                     inputs_bound: false,
+                     facts: Facts::default(),
+@@ -3102,11 +3107,12 @@ impl RenderCommandEncoder {
+     ///
+     /// Err: as [`pixel_ordered`](Self::pixel_ordered).
+     fn in_place_ordered(&mut self) -> Result<(), Error> {
+-        // The first draw can read the attachment's load. Begin the rendering before
+-        // making that dependency explicit for tiled drivers.
+-        self.rendering();
+-        self.pixel_owed |= !self.drew;
++        // Even after an ordinary draw or a restart make the load visible to the first
++        // input read. Rasterization order covers the later input reads in this subpass.
++        self.pixel_owed =
++            self.in_place_first_pending || (self.pixel_owed && !self.core.raster_order);
+         self.pixel_ordered(vk::AccessFlags2::INPUT_ATTACHMENT_READ)?;
++        self.in_place_first_pending = false;
+         self.building().count(Metric::AttachmentInPlaceReads);
+         Ok(())
+     }
+@@ -4609,12 +4615,19 @@ impl RenderCommandEncoder {
+                 self.overs_after(commands);
+             }
+         }
++        // The first input-attachment barrier belongs to the subpass, after the load.
++        self.rendering();
++        if self.in_place.reads() {
++            if self.core.tile_image_color_read {
++                // A coherent tile-image read is already ordered after earlier colour writes.
++                self.building().count(Metric::AttachmentInPlaceReads);
++            } else {
++                self.in_place_ordered()?;
++            }
++        }
+         if inputs {
+             self.inputs_written()?;
+         }
+-        // The rendering begins at the encoder's first draw, after what that draw records outside
+-        // it first.
+-        self.rendering();
+         // The draw writes the pass's attachments, where it rasterizes: an execution's commands
+         // may each set a pipeline of their own.
+         if !discards || commands {
+@@ -5696,15 +5709,6 @@ impl RenderCommandEncoder {
+                         .expect("an encoder holds its command buffer's recording until it ends")
+                         .count(Metric::AttachmentLoopReads);
+                 }
+-                if self.in_place.reads() {
+-                    if self.core.tile_image_color_read {
+-                        // A tile-image read is coherent: in rasterization order after the colour
+-                        // writes of every earlier fragment, so no barrier goes before it.
+-                        self.building().count(Metric::AttachmentInPlaceReads);
+-                    } else {
+-                        self.in_place_ordered()?;
+-                    }
+-                }
+             }
+             None => self.clear_attachment_reads(),
+         }
+@@ -6099,6 +6103,7 @@ impl RenderCommandEncoder {
+         // barriers of its own.
+         unsafe { self.pass.begin(&core.device, self.command, true) };
+         self.wrote = false;
++        self.in_place_first_pending = true;
+         recorded
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index 980db289f1ab44e120d266330d39dc5803637847..9bd4abf58e47706d3ad9f34e1a7775a58ddc0d53 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -14,7 +14,7 @@ pub(crate) mod on_device {
+     use crate::tests::blit::on_device::settled;
+     use crate::tests::command::on_device::{each_device, each_device_with};
+     use crate::tests::draw::on_device::{
+-        Buffers, SIDE, descriptor, examples, floats, library, read, readable, run, state,
++        descriptor, examples, floats, library, read, readable, run, state, Buffers, SIDE,
+     };
+     use crate::tests::labels::Label;
+     use crate::texture::TextureObject;
+@@ -25,7 +25,7 @@ pub(crate) mod on_device {
+         RenderPassDescriptor, RenderPipelineDescriptor, StageSource, SurfaceForm, SurfaceSpec,
+         Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage, VisibilityResultMode,
+     };
+-    use metal2vulkan_devtools::{AssembleError, engine_dir, llvm_assemble_text};
++    use metal2vulkan_devtools::{engine_dir, llvm_assemble_text, AssembleError};
+ 
+     /// The draw counts of the passes, each over a target of its own.
+     const DRAWS: [u32; 2] = [1, 4];
+@@ -77,7 +77,7 @@ pub(crate) mod on_device {
+         /// Through the attachment feedback loop.
+         Loop,
+         /// In place, through the attachment's input attachment.
+-        InPlace,
++        InPlace { ordered: bool },
+         /// In place, through coherent `VK_EXT_shader_tile_image` reads.
+         TileImage,
+         /// Through a copy into the image's shadow.
+@@ -88,7 +88,8 @@ pub(crate) mod on_device {
+         fn name(self) -> &'static str {
+             match self {
+                 Form::Loop => "the feedback loop",
+-                Form::InPlace => "the input attachment, in place",
++                Form::InPlace { ordered: true } => "the ordered input attachment, in place",
++                Form::InPlace { ordered: false } => "the input attachment, in place",
+                 Form::TileImage => "shader tile image, in place",
+                 Form::Copy => "copies into the shadow",
+             }
+@@ -102,7 +103,9 @@ pub(crate) mod on_device {
+         match (device.core().tile_image_color_read, looped, inputs) {
+             (true, _, true) => Form::TileImage,
+             (_, true, _) => Form::Loop,
+-            (_, false, true) => Form::InPlace,
++            (_, false, true) => Form::InPlace {
++                ordered: device.core().raster_order,
++            },
+             (_, false, false) => Form::Copy,
+         }
+     }
+@@ -231,8 +234,8 @@ pub(crate) mod on_device {
+                 },
+                 u64::from(draws),
+             ),
+-            // One in-pass barrier before each fetching draw after the first; every draw in place.
+-            Form::InPlace => (
++            // Without rasterization order every draw pays a barrier.
++            Form::InPlace { ordered: false } => (
+                 Counted {
+                     barriers: later,
+                     in_place_reads: later,
+@@ -241,8 +244,9 @@ pub(crate) mod on_device {
+                 },
+                 0,
+             ),
+-            // Coherent tile-image reads need no barriers; every draw in place.
+-            Form::TileImage => (
++            // An ordered input attachment pays only for the load. A coherent tile-image
++            // read needs no barrier. Neither adds a barrier beyond the first draw.
++            Form::InPlace { ordered: true } | Form::TileImage => (
+                 Counted {
+                     in_place_reads: later,
+                     ..none
+@@ -553,6 +557,9 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
+             }
+             let draws = DRAWS[1];
+             let form = form(&device, looped, reads);
++            if matches!(form, Form::InPlace { .. }) {
++                assert_eq!(counts[0].in_pass_barriers, 1, "{name}: load to first read");
++            }
+             let (want, loop_reads) = more(form, draws, 16);
+             assert_eq!(
+                 less(counts[1], counts[0]),
+diff --git a/crates/metal2vulkan-runtime/src/tests/visibility.rs b/crates/metal2vulkan-runtime/src/tests/visibility.rs
+index 7990906132d4d7f7f66383225e3d58c4b54ce778..cbfaf3c3e605bf5e4c86deeba0e9277ad559c5a2 100644
+--- a/crates/metal2vulkan-runtime/src/tests/visibility.rs
++++ b/crates/metal2vulkan-runtime/src/tests/visibility.rs
+@@ -751,7 +751,8 @@ mod on_device {
+     /// writes. The queries split, and the by-region barriers: through the loop, 3 (the first read's
+     /// move ends the rendering, the `Counting` mode's second read's barrier splits, and the
+     /// `Boolean` mode's second read's) and 3. In place, 3 and 4: the first read's load-to-read
+-    /// barrier also splits the query. The remaining case is a read
++    /// barrier also splits the query. With rasterization order that barrier is the only
++    /// one needed in place, so the counts are 1 and 1. The remaining case is a read
+     /// through a copy, 3 (each read's copy ends the rendering while a query counts, the `Boolean`
+     /// mode's first read's before its query begins) and 0. Neither mode's first read after a mode
+     /// set splits a query, as none has begun.
+@@ -802,6 +803,7 @@ mod on_device {
+             let after = counters.metrics();
+             let want = match (looped, in_place) {
+                 (true, _) => (3, 3),
++                (false, true) if device.core().raster_order => (1, 1),
+                 (false, true) => (3, 4),
+                 (false, false) => (3, 0),
+             };

@@ -1,0 +1,10 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="clip_send">Metni iOS\'a gönder</string>
+    <string name="clip_get">iOS\'tan metin kopyala</string>
+    <string name="clip_ok">Metin kopyalandı</string>
+    <string name="clip_failed">Metin yok veya pano kullanılamıyor</string>
+    <string name="clip_long">Metin 4087 UTF-8 baytını aşıyor</string>
+    <string name="clip_title">Pano</string>
+    <string name="clip_detail">Düz metni iDroid Yardımcısı üzerinden aktarın</string>
+</resources>

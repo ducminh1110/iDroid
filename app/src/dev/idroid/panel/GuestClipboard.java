@@ -38,7 +38,7 @@ final class GuestClipboard {
     static void menu(Activity a) {
         String[] items = {a.getString(R.string.clip_send), a.getString(R.string.clip_get),
                 a.getString(R.string.share_install)};
-        new android.app.AlertDialog.Builder(a, R.style.Idroid_Dialog).setTitle(R.string.clip_title)
+        Dialogs.builder(a).setTitle(R.string.clip_title)
                 .setItems(items, (dialog, i) -> {
                     if (i == 2) Installer.manageHelper(a, Device.PHONE);
                     else copy(a, i == 0);

@@ -28,13 +28,21 @@ public final class IpaSpaceTest {
             try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(ipa.toPath()))) {
                 zip.putNextEntry(new ZipEntry("Payload/App.app/large"));
                 zip.write(new byte[2 << 20]);
-                zip.putNextEntry(new ZipEntry("Payload/App.app/small"));
+                zip.putNextEntry(new ZipEntry("././Payload/App.app/small"));
                 zip.write(new byte[10]);
+                // Installer skips AppleDouble files even in a mixed-prefix archive.
+                zip.putNextEntry(new ZipEntry("Payload/._App.app"));
+                zip.write(new byte[1024]);
+                zip.putNextEntry(new ZipEntry("./Payload/App.app/._small"));
+                zip.write(new byte[4096]);
+                zip.putNextEntry(new ZipEntry("Payload/App.app/file._data"));
+                zip.write(new byte[3]);
                 zip.putNextEntry(new ZipEntry("Other/ignored"));
                 zip.write(new byte[5000]);
             }
             long bytes = IpaSpace.payloadBytes(ipa);
-            if (bytes != (2 << 20) + 10 || ipa.length() * 2 > available[0]) throw new AssertionError();
+            if (bytes != (2 << 20) + 13) throw new AssertionError("payload bytes: " + bytes);
+            if (ipa.length() * 2 > available[0]) throw new AssertionError();
             rejected(() -> space.check(bytes), reserve + bytes);
             rejected(() -> space.check(Long.MAX_VALUE), Long.MAX_VALUE);
             available[0] = reserve + bytes;

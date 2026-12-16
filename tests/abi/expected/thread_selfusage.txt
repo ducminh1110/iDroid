@@ -1,0 +1,17 @@
+symbol present: 1
+timebase ok: 1
+clock_gettime self: r=0 errno=0
+clock_gettime self valid and nonzero: 1
+selfusage nonzero: 1
+nsec_np nonzero: 1
+selfusage advances: 1
+nsec_np advances: 1
+clock_gettime advances: 1
+selfusage matches timebase: 1
+peer created: 1
+peer clock_gettime ok: 1
+peer clock_gettime valid and nonzero: 1
+peer nsec_np nonzero: 1
+peer selfusage nonzero: 1
+peer selfusage advances: 1
+end: reached

@@ -29,6 +29,12 @@ is below `metal2vulkan-runtime`'s Vulkan 1.3 floor (e.g. Vulkan 1.1.177).
      Mali-G57); GPUs that pass the standard floor keep native high refresh rates (e.g. 120 Hz).
    - Enables Mesa's size-bounded disk shader cache (`MESA_SHADER_CACHE_DIR`, 512 MiB) and
      async submit thread (`MESA_VK_ENABLE_SUBMIT_THREAD=1`).
+5. **Host-memory imports on a Mali that does not snoop (`gpu/patches/metal2vulkan`):**
+   PanVK on a Mali whose kbase runs `COHERENCY_NONE` (MediaTek's Mali-G610) offers a host
+   pointer only cached, non-coherent memory types. `metal2vulkan-runtime` takes those imports
+   as it takes ARM's proprietary driver's: mapped in place and flushed and invalidated by the
+   shared memory's coherence tracking. Without it every import of guest memory is refused and
+   copied instead.
 
 ## Building
 

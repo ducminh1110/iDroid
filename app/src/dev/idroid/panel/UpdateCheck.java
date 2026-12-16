@@ -112,7 +112,7 @@ final class UpdateCheck {
     /** Asks GitHub on a thread of its own; the answer comes on the main thread. */
     static void check(Context c, Result result) {
         final String current = currentVersion(c);
-        final boolean chinese = Locale.getDefault().getLanguage().equals("zh");
+        final boolean chinese = AppLanguage.locale(c).getLanguage().equals("zh");
         final boolean beta = beta(c);
         Handler main = new Handler(Looper.getMainLooper());
         new Thread(() -> {
@@ -159,13 +159,15 @@ final class UpdateCheck {
         TextView notes = new TextView(a);
         notes.setText(r.notes.isEmpty() ? a.getString(R.string.update_no_notes) : r.notes);
         notes.setTextSize(14);
+        notes.setTextColor(a.getColor(R.color.dialog_message));
+        notes.setLineSpacing(0f, 1.4f);
         notes.setTextIsSelectable(true);
-        int pad = (int) (20 * a.getResources().getDisplayMetrics().density);
-        notes.setPadding(pad, pad / 2, pad, 0);
+        int pad = (int) (24 * a.getResources().getDisplayMetrics().density);
+        notes.setPadding(pad, pad / 3, pad, 0);
         ScrollView scroll = new ScrollView(a);
         scroll.addView(notes);
 
-        AlertDialog.Builder b = new AlertDialog.Builder(a, R.style.Idroid_Dialog)
+        AlertDialog.Builder b = Dialogs.builder(a)
                 .setTitle(a.getString(r.beta ? R.string.update_title_beta : R.string.update_title, r.version, currentVersion(a)))
                 .setView(scroll);
         if (atLaunch) {

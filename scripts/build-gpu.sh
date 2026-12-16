@@ -45,10 +45,13 @@ build_lib() {
             --no-default-features --features vulkan -- -C link-arg=-Wl,-soname,libreims_vgpu.so &&
         cargo build --release --target $T -p reims-vgpu-c -p reims-vgpu-vulkan \
             --no-default-features --features reims-vgpu-c/vulkan --bin reims-vgpu-compile)
-    mkdir -p "$DIST/lib" "$DIST/bin" "$DIST/include"
+    rm -rf "$DIST/include/kext"
+    mkdir -p "$DIST/lib" "$DIST/bin" "$DIST/include/kext"
     cp "$RVG/target/$T/release/libreims_vgpu_c.so" "$DIST/lib/libreims_vgpu.so"
     cp "$RVG/target/$T/release/reims-vgpu-compile" "$DIST/bin/"
     cp "$RVG/crates/reims-vgpu-c/include/reims_vgpu.h" "$DIST/include/"
+    cp "$RVG/crates/reims-vgpu-graphics/include"/*.h "$DIST/include/"
+    cp "$RVG/guest/kext/src"/*.hpp "$DIST/include/kext/"
     "$CC_aarch64_linux_android" -std=c11 -Wall -Wextra -Werror -pedantic -I "$DIST/include" \
         "$RVG/crates/reims-vgpu-c/tests/c/harness.c" -L "$DIST/lib" -lreims_vgpu \
         -Wl,-rpath,'$ORIGIN/../lib' -o "$DIST/bin/harness"
@@ -147,11 +150,18 @@ build_bundle_mac() {
 
 build_host() {
     local H=$GPU_OUT/host
+    local wire_inc=$DIST/include kext_inc=$DIST/include/kext
+    if [ -d "$RVG/crates/reims-vgpu-graphics/include" ]; then
+        wire_inc=$RVG/crates/reims-vgpu-graphics/include
+    fi
+    if [ -d "$RVG/guest/kext/src" ]; then
+        kext_inc=$RVG/guest/kext/src
+    fi
     mkdir -p "$H/bin" "$H/lib"
     cp "$DIST/lib/libreims_vgpu.so" "$H/lib/"
     cp "$DIST/bin/reims-vgpu-compile" "$H/bin/"
     "$CXX_aarch64_linux_android" -std=c++17 -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
-        -I "$DIST/include" -I "$RVG/crates/reims-vgpu-graphics/include" -I "$RVG/guest/kext/src" \
+        -I "$wire_inc" -I "$DIST/include" -I "$kext_inc" \
         -I "$REPO/kernel" "$REPO/gpu/host/gpu-host.cpp" -o "$H/bin/gpu-host" \
         -L "$DIST/lib" -lreims_vgpu -lmediandk -lnativewindow -landroid -static-libstdc++ \
         -Wl,-rpath,'$ORIGIN/../lib:$ORIGIN'
@@ -160,9 +170,13 @@ build_host() {
 
 build_record() {
     local H=$GPU_OUT/host
+    local wire_inc=$DIST/include
+    if [ -d "$RVG/crates/reims-vgpu-graphics/include" ]; then
+        wire_inc=$RVG/crates/reims-vgpu-graphics/include
+    fi
     mkdir -p "$H/bin"
-    "$CC_aarch64_linux_android" -std=c11 -O2 -Wall -Wextra -Werror -I "$DIST/include" \
-        -I "$RVG/crates/reims-vgpu-graphics/include" "$REPO/gpu/record/record-device.c" \
+    "$CC_aarch64_linux_android" -std=c11 -O2 -Wall -Wextra -Werror -I "$wire_inc" -I "$DIST/include" \
+        "$REPO/gpu/record/record-device.c" \
         -o "$H/bin/record-device" -L "$DIST/lib" -lreims_vgpu -Wl,-rpath,'$ORIGIN/../lib'
     echo "built $H/bin/record-device"
 }

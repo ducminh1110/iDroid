@@ -11,9 +11,10 @@ for src in tests/guest/*.c tests/guest/*.m; do
   name=$(basename "${src%.*}")
   extra=
   case "$name" in
+    motionattitude) extra="-framework UIKit -framework CoreMotion -framework CoreLocation" ;;
     surfaceport) extra="-framework CoreFoundation -framework IOSurface" ;;
     postersnapshot) extra="-framework UIKit -framework QuartzCore -framework CoreGraphics" ;;
-    metaldev) extra="-framework Metal" ;;
+    metaldev|metalpvrtc) extra="-framework Metal" ;;
     tone) extra="-framework AVFAudio" ;;
     surfacetiles) extra="-framework IOSurface" ;;
     atxwrite) extra="-framework CoreGraphics -framework ImageIO -framework IOSurface" ;;

@@ -45,7 +45,11 @@ final class BatteryLink {
     }
 
     static File socketPath(Context c) {
-        return new File(Kernel.home(c), "battery.sock");
+        return socketPath(c, Device.current(c));
+    }
+
+    private static File socketPath(Context c, Device device) {
+        return new File(device.home(c), "battery.sock");
     }
 
     static synchronized void start(Context c) {
@@ -113,25 +117,27 @@ final class BatteryLink {
             android.util.Log.w("iDroid", "cannot keep the watch's charger setting", e);
         }
         synchronized (BatteryLink.class) {
-            if (instance != null && instance.lastIntent != null) instance.publish(instance.lastIntent);
+            if (instance != null) instance.refreshBattery();
         }
     }
 
-    private volatile Intent lastIntent;
+    private void refreshBattery() {
+        synchronized (lock) {
+            if (last.containsKey(MAGIC)) {
+                fresh.add(MAGIC);
+                lock.notifyAll();
+            }
+        }
+    }
 
     /** One reading, as kernel/hostlink.h says: the values Android gives, little-endian. */
     private void publish(Intent i) {
-        lastIntent = i;
         int level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
         int scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
         if (level < 0 || scale <= 0) return;
         int percent = Math.max(0, Math.min(100, level * 100 / scale));
         int status = i.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN);
         int plugged = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
-        if (Device.current(app) == Device.WATCH && !watchOnCharger(app)) {
-            status = BatteryManager.BATTERY_STATUS_DISCHARGING;
-            plugged = 0;
-        }
         BatteryManager bm = app.getSystemService(BatteryManager.class);
         // Microamperes, by the documentation; the sign is not the same from one vendor to
         // the next, the charging status is: into the battery while it charges, out otherwise.
@@ -161,6 +167,7 @@ final class BatteryLink {
      * the first report, and must have it before its processes ask whether there is a battery.
      */
     private void run() {
+        Device device = null;
         while (true) {
             java.io.ByteArrayOutputStream reports = new java.io.ByteArrayOutputStream();
             LocalSocket s;
@@ -175,17 +182,27 @@ final class BatteryLink {
                 // The battery's first where it is among them (the map's order). Where the
                 // phone is goes to an iOS only (iPhone, iPad): never to a watch or a Mac this
                 // process connects to later, whose systems have no use for it.
-                boolean ios = Device.current(app).ios();
+                s = socket;
+                if (s == null) device = Device.current(app);
+                boolean ios = device.ios() && Device.current(app).ios();
                 for (java.util.Map.Entry<Integer, byte[]> e : last.entrySet()) {
                     if (!fresh.contains(e.getKey())) continue;
                     if (e.getKey() == LocationLink.MAGIC && !ios) continue;
-                    reports.write(e.getValue(), 0, e.getValue().length);
+                    byte[] record = e.getValue();
+                    if (e.getKey() == MAGIC && device == Device.WATCH && !watchOnCharger(app)) {
+                        // Keep the cached Android reading intact for the next device.
+                        record = record.clone();
+                        ByteBuffer b = ByteBuffer.wrap(record).order(ByteOrder.LITTLE_ENDIAN);
+                        b.putInt(8, BatteryManager.BATTERY_STATUS_DISCHARGING);
+                        b.putInt(12, 0); // unplugged
+                        b.putInt(28, -Math.abs(b.getInt(28))); // current flows out
+                    }
+                    reports.write(record, 0, record.length);
                 }
                 fresh.clear();
-                s = socket;
             }
             try {
-                if (s == null) s = connect();
+                if (s == null) s = connect(device);
                 OutputStream out = s.getOutputStream();
                 reports.writeTo(out);
                 out.flush();
@@ -200,10 +217,10 @@ final class BatteryLink {
         }
     }
 
-    private LocalSocket connect() throws IOException {
+    private LocalSocket connect(Device device) throws IOException {
         LocalSocket s = new LocalSocket();
         try {
-            s.connect(new LocalSocketAddress(socketPath(app).getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
+            s.connect(new LocalSocketAddress(socketPath(app, device).getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
             if (s.getPeerCredentials().getUid() != android.os.Process.myUid())
                 throw new IOException("unexpected battery socket peer");
         } catch (IOException e) {

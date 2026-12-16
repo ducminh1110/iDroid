@@ -9,8 +9,9 @@ set -e
 cd "$(dirname "$0")/.."
 SDK="${ANDROID_HOME:-$HOME/dev/env/android-sdk}"
 BT="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
-JAR="$SDK/platforms/android-36/android.jar"
-[ -f "$JAR" ] || JAR="$(ls "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1)"
+JAR="$SDK/platforms/android-37.0/android.jar"
+[ -f "$JAR" ] || JAR="$SDK/platforms/android-37/android.jar"
+[ -f "$JAR" ] || { echo "Install Android SDK Platform 37" >&2; exit 1; }
 O=build/apk
 # The version, from git: the name is the last tag's ("v0.3" makes 0.3), with what came after
 # it as git describe says it ("0.3-2-gabc1234", "-dirty" with uncommitted changes); the code
@@ -24,12 +25,30 @@ if [ -z "$VERSION_CODE" ]; then
   VERSION_CODE="$(git rev-list --count HEAD 2>/dev/null)"
   [ -n "$VERSION_CODE" ] || { VERSION_CODE=1; echo "build-apk.sh: no git history: version code 1"; }
 fi
+# A tool's wrapper may be a batch file rather than a plain file: the Windows SDK ships
+# d8.bat and apksigner.bat, while aapt2 and zipalign ship as .exe, which the shell finds by
+# itself. Take whichever the SDK has, in the order the SDK itself prefers.
+tool() {
+  for cand in "$1" "$1.bat" "$1.exe"; do
+    if [ -f "$cand" ]; then printf '%s\n' "$cand"; return 0; fi
+  done
+  echo "build-apk.sh: no $1" >&2
+  return 1
+}
+D8="$(tool "$BT/d8")"
+APKSIGNER="$(tool "$BT/apksigner")"
+# The zip of the APK's entries; without it nothing can be added to base.apk.
+command -v zip >/dev/null || { echo "build-apk.sh: no zip: it packs the APK (install zip, or zip.exe on Windows)"; exit 1; }
 rm -rf "$O" && mkdir -p "$O/classes" "$O/dex" "$O/gen"
 "$BT/aapt2" compile --dir app/res -o "$O/res.zip"
 "$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" "$O/res.zip"
 javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" $(find app/src "$O/gen" -name '*.java')
-"$BT/d8" --lib "$JAR" --min-api 26 --output "$O/dex" $(find "$O/classes" -name '*.class')
+# d8 reads a file of its own arguments, which keeps the command line short: where the SDK's
+# wrapper is a batch file, the shell hands it to cmd.exe, which limits what a command line
+# may carry, and the app's classes are more than that.
+find "$O/classes" -name '*.class' > "$O/dex-args.txt"
+"$D8" --lib "$JAR" --min-api 26 --output "$O/dex" "@$O/dex-args.txt"
 (cd "$O/dex" && zip -q -j ../base.apk classes.dex)
 mkdir -p "$O/lib/arm64-v8a"
 cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
@@ -79,7 +98,7 @@ if [ -f build/gpu/host/bin/gpu-host ] && { [ -d build/gpu/bundle/reims-graphics.
     echo "build-apk.sh: no build/gpu/driver: no Vulkan adapter or bundled Mesa driver"
   fi
 else
-  echo "build-apk.sh: no build/gpu: the app will draw on the CPU"
+  echo "build-apk.sh: no build/gpu: the app will draw on the CPU, where that is chosen"
 fi
 # The firmware's preparation on the device (tools/fwprep, Go with cgo for LZFSE): what the
 # app's first-run guide runs after the download (app/src/.../FirmwareInstall.java).
@@ -142,7 +161,8 @@ else
 fi
 # GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
 mkdir -p "$O/assets/daemons"
-for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns build/guest-location/idroid-location; do
+for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid-map-snapshot.dylib \
+              build/guest-installer/idroid-sensors.dylib build/guest-dns/idroid-dns build/guest-location/idroid-location; do
   if [ -f "$daemon" ]; then
     cp "$daemon" "$O/assets/daemons/"
   else
@@ -170,6 +190,6 @@ mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 KS=build/debug.keystore
 [ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
   -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
-"$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
+"$APKSIGNER" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
 ls -l "$O/idroid.apk"
 echo "build-apk.sh: version $VERSION_NAME ($VERSION_CODE)"

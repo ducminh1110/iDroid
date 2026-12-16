@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weishu <twsxtd@gmail.com>
+Date: Thu, 10 Dec 2026 16:50:45 +0800
+Subject: [PATCH] A colour the pass does not load begins cleared
+
+A fragment function may read a colour loaded with DontCare before any draw writes it, and an
+Apple GPU answers zeros there, which Core Animation's compositor relies on for its scratch
+attachments. Vulkan's DONT_CARE hands a tiled GPU's read what the memory last held: such a load
+is a clear to zero.
+
+iDroid: f0847dc
+Upstream-Status: Pending
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/driver_guard.rs |  9 ++++++---
+ crates/metal2vulkan-runtime/src/pass.rs         | 14 ++++++++++++++
+ 2 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/driver_guard.rs b/crates/metal2vulkan-runtime/src/driver_guard.rs
+index b4bc2144eb40a27212f4a63cbc3cf9ef5d1f0c97..f06fc57388561cc5c84839be95d2e25dcd6cd599 100644
+--- a/crates/metal2vulkan-runtime/src/driver_guard.rs
++++ b/crates/metal2vulkan-runtime/src/driver_guard.rs
+@@ -11,8 +11,8 @@
+ mod imp {
+     use std::cell::UnsafeCell;
+     use std::mem::MaybeUninit;
+-    use std::sync::Once;
+     use std::sync::atomic::{AtomicI32, Ordering};
++    use std::sync::Once;
+ 
+     /// A thread inside a guarded call: its id (0 free, negative taken and not yet armed), the
+     /// signal that ended its call, and where it goes back to.
+@@ -84,8 +84,11 @@ mod imp {
+             {
+                 if before.sa_flags & libc::SA_SIGINFO != 0 {
+                     // SAFETY: a handler of this signature, as its flags say.
+-                    let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+-                        unsafe { std::mem::transmute(before.sa_sigaction) };
++                    let handler: extern "C" fn(
++                        libc::c_int,
++                        *mut libc::siginfo_t,
++                        *mut libc::c_void,
++                    ) = unsafe { std::mem::transmute(before.sa_sigaction) };
+                     handler(signal, info, context);
+                 } else {
+                     // SAFETY: a handler of this signature, as its flags say.
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 9d824180c6d6a9916e4a99f593a1a015e21b065b..33946da85ed8ce26f6e9961b24866d0043062eb1 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1953,6 +1953,20 @@ fn target(
+     resolve: Option<Box<Resolve>>,
+ ) -> Result<Target, Error> {
+     let (load, store) = ops(load, store)?;
++    // A colour the pass does not load (`DontCare`) begins cleared to zero bits. A fragment
++    // function may read such a colour (`[[color(n)]]`) before any draw of the pass writes it, and
++    // an Apple GPU answers zeros there, which a program like Core Animation's compositor relies
++    // on: its passes attach scratch colours they neither load nor store and read them at their
++    // first draw. Vulkan's `DONT_CARE` leaves what the memory last held, which a tiled GPU
++    // (Adreno) hands to that read as it is. A clear costs a tiled GPU a fill of its tile memory
++    // and no read of the image. The clear value the caller gave a colour it does not load is the
++    // default, zero.
++    let load = match load == vk::AttachmentLoadOp::DONT_CARE
++        && attachment.aspects == vk::ImageAspectFlags::COLOR
++    {
++        true => vk::AttachmentLoadOp::CLEAR,
++        false => load,
++    };
+     let layout = rendered_in(attachment.home);
+     Ok(Target {
+         texture: texture.clone(),

@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Catalin Stochita <stochitacatalin@gmail.com>
+Date: Tue, 15 Dec 2026 18:13:46 +0200
+Subject: [PATCH] Android: run command buffer decoders at render priority
+
+A decoder lane or helper walks a frame's commands before the submit thread can give them to Vulkan. Set its render priority as it starts, including after an idle timeout, without waiting for the host's periodic thread scan or overwriting the rvg-* kernel comm name.
+
+Upstream-Status: Inappropriate [iDroid's Android render priority]
+Signed-off-by: Catalin Stochita <stochitacatalin@gmail.com>
+---
+ crates/reims-vgpu-vulkan/src/os/linux/threads.rs | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/threads.rs b/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
+index af1ffe7bbcc2ccb72ab53910445404dc5be2c27e..80a1cc74767b44db9a1a7486086395ad91f5051c 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
+@@ -90,6 +90,15 @@ impl Threads for LinuxThreads {
+     /// start.
+     fn give_walk_hints(&self) {
+         super::hints::hint_walk_thread();
++        // Set render priority directly as each decoder lane or helper starts
++        // (including after an idle timeout), without waiting for the host's
++        // periodic thread scan or overwriting the rvg-* kernel comm name. A
++        // refusal leaves the inherited priority in place.
++        #[cfg(target_os = "android")]
++        // SAFETY: PRIO_PROCESS with pid 0 targets the calling thread.
++        unsafe {
++            libc::setpriority(libc::PRIO_PROCESS, 0, -8);
++        }
+     }
+ 
+     fn handle(&self) -> Arc<dyn Threads> {

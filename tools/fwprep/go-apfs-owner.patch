@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Local follow-up to github.com/blacktop/go-apfs v1.0.34 (Apache-2.0).
+# Expose APFS inode owner/group alongside mode for set-ID system files.
+
+--- a/reader.go
++++ b/reader.go
+@@ -144,6 +144,8 @@
+ 	io.ReaderAt
+ 	Size int64
+ 	Mode fs.FileMode
++	UID  uint32
++	GID  uint32
+ }
+ 
+ // OpenReader opens the container held in the first size bytes of source, using
+@@ -846,6 +848,8 @@
+ 		}
+ 	}
+ 	file.Mode = inodeMode(inode)
++	file.UID = le.Uint32(inode[72:76])
++	file.GID = le.Uint32(inode[76:80])
+ 	return file, nil
+ }
+ 

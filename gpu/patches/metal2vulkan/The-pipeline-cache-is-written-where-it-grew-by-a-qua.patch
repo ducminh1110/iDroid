@@ -1,0 +1,225 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Rodrigo=20Tom=C3=A9?= <tomecafeconrodrigo@live.com>
+Date: Thu, 10 Dec 2026 13:20:59 +0100
+Subject: [PATCH] The pipeline cache is written where it grew by a quarter
+
+The runtime wrote its pipeline cache only where its size had doubled since the last write, or at
+a quiesce: a process ended without one lost up to half of what it compiled. A look writes the
+cache where it grew by a quarter (WRITE_GROWTH_QUARTERS); the writes over a device's life stay
+bounded. One additional checkpoint after ten idle seconds preserves growth of at least an eighth on a warm cache. This raises the bound to seven times the final cache size.
+
+iDroid: 07333b5 (#22)
+Upstream-Status: Pending
+Signed-off-by: RodrigoTomeES <hi@rodrigotome.es>
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+Signed-off-by: Everett <everettjf@live.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs | 102 +++++++++++++++++++----
+ 1 file changed, 85 insertions(+), 17 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index a4b510afd6e73bde83b9c8b1375d338b150075ef..86873d268ab6108a11626bc37f5f4d4601b00d67 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -21,16 +21,21 @@
+ //!
+ //! The reaper writes the cache's data over the blob, a temporary file renamed over it and never
+ //! appended to, once creation is quiet (no creation running and none for [`QUIET_NANOS`]) after a
+-//! creation: at most once a quiet period, and only where the size the driver gives at least
+-//! doubled since the last write, so a run that makes nothing new writes nothing. The reaper's end,
++//! creation, where the cache grew by a quarter ([`WRITE_GROWTH_QUARTERS`]). Once per device,
++//! growth of at least an eighth can be saved after a long idle interval ([`IDLE_NANOS`]). This preserves
++//! progress on a warm cache if Android kills the process without a quiesce. The reaper's end,
+ //! at a quiesce or at the device's teardown, writes it once more where the size changed at all,
+ //! so a process that ends after a quiesce, with no drop, keeps what it made: where a creation
+ //! still runs, it waits for it until the quiesce's deadline, past which it is skipped and counted
+ //! (`Metrics::pipeline_cache_writes_skipped`). The device's drop writes it where it changed since.
+-//! So the data of a device's writes over its life comes to at most three times the data it
+-//! leaves, where the cache stays within its bound: the looks' to at most twice the last one's,
+-//! and the last write's to what it leaves. A crash between writes loses the pipelines made since
+-//! the last, at most those made since the cache's size last doubled. No guest call waits for a
++//! Where the cache stays within its bound, the ordinary writes total at most five times the
++//! last size (each at most four fifths of the next). The idle and final writes add at most one
++//! cache each, for at most seven times the final size. A crash between
++//! writes loses the pipelines made since the last. After a look that wrote nothing, those are less
++//! than a quarter of the last write's size, under a fifth of the cache; a kill during a burst of
++//! creation, before the quiet period ends and a look writes, loses everything made since the last
++//! write, which can be more. A host that is killed rather than quiesced (an Android app's, ended
++//! by the system or by force-stop) keeps what its last write holds. No guest call waits for a
+ //! write.
+ //!
+ //! **Reads exclude creations.** Every creation holds a lock shared ([`Caches::creations`]) from
+@@ -167,6 +172,13 @@ pub(crate) const PIPELINE_CACHE_BOUND: u64 = 256 << 20;
+ /// How long pipeline creation stays quiet, no creation running and none ending, before the
+ /// reaper looks at the cache: 20 ms, in nanoseconds of [`host_time`].
+ const QUIET_NANOS: u64 = 20_000_000;
++/// How much the pipeline cache's size grows, in quarters of its size at the last write, before a
++/// look writes it again: 1, a quarter. Doubling (4) kept writes fewest, but a host that is killed
++/// rather than quiesced then lost up to half of what it compiled, every boot, which on a driver
++/// whose creates are slow (PowerVR's, tens of milliseconds each) is seconds of stalls again.
++const WRITE_GROWTH_QUARTERS: u64 = 1;
++/// Coalesce the smaller additions from opening several screens. Only the reaper waits.
++const IDLE_NANOS: u64 = 10_000_000_000;
+ /// The age past which a blob's temporary file ([`write_whole`]) is a write's that ended before its
+ /// rename, its process killed or crashed, and the seed's prune removes it ([`prune_blobs`]): a
+ /// write's file lives only for that write. A younger one, of a write another process may still
+@@ -1063,6 +1075,8 @@ pub(crate) struct Caches {
+     created: AtomicU64,
+     /// Set by a creation's end, cleared by the reaper's look at the cache.
+     grown: AtomicBool,
++    /// A normal look found growth below the write threshold. Only the reaper changes this.
++    idle_pending: AtomicBool,
+     /// [`PIPELINE_CACHE_BOUND`], lower in a test.
+     bound: AtomicU64,
+     /// The lowerings, refusals and records waiting for the reaper to write them.
+@@ -1173,6 +1187,8 @@ struct Pipelines {
+     /// The size of the current cache's data when the blob was last written from it, or its write
+     /// skipped past the bound, or when it was made: what the next write must grow past.
+     written: u64,
++    /// Bound the extra cache read and write to one attempt per device.
++    idle_used: bool,
+ }
+ 
+ /// A `VkPipelineCache` of the device's, held by each creation through it.
+@@ -1379,12 +1395,14 @@ impl Caches {
+                 current: None,
+                 retired: Vec::new(),
+                 written: 0,
++                idle_used: false,
+             }),
+             made: Condvar::new(),
+             creations: RwLock::new(()),
+             creating: AtomicUsize::new(0),
+             created: AtomicU64::new(0),
+             grown: AtomicBool::new(false),
++            idle_pending: AtomicBool::new(false),
+             bound: AtomicU64::new(PIPELINE_CACHE_BOUND),
+             pending: Mutex::new(Pending::new(PENDING_BYTES)),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1723,16 +1741,19 @@ impl Caches {
+     }
+ 
+     /// When the reaper is to look at the cache ([`Caches::look`]), at `now` in nanoseconds of
+-    /// [`host_time`]: none where no creation ended since its last look; else once creation has
+-    /// been quiet, no creation running and none ending, for [`QUIET_NANOS`], zero once it has.
++    /// [`host_time`]. A fresh creation always takes priority over a deferred idle look.
+     pub(crate) fn look_in(&self, now: u64) -> Option<Duration> {
+-        if !self.grown.load(SeqCst) {
++        let delay = if self.grown.load(SeqCst) {
++            QUIET_NANOS
++        } else if self.idle_pending.load(Relaxed) {
++            IDLE_NANOS
++        } else {
+             return None;
+-        }
++        };
+         if self.creating.load(SeqCst) > 0 {
+             return Some(Duration::from_nanos(QUIET_NANOS));
+         }
+-        let quiet = self.created.load(Relaxed).saturating_add(QUIET_NANOS);
++        let quiet = self.created.load(Relaxed).saturating_add(delay);
+         Some(Duration::from_nanos(quiet.saturating_sub(now)))
+     }
+ 
+@@ -1763,7 +1784,7 @@ impl Caches {
+ 
+     /// On the reaper, creation quiet: where no creation began since, holds [`Caches::creations`]
+     /// exclusive while it reads the cache's size, and past the bound starts a fresh cache, else
+-    /// reads its data where it at least doubled since the last write; then lets
++    /// reads its data when [`Caches::should_write`] selects a regular or idle write; then lets
+     /// creations go on, writes the blob, and destroys each replaced cache no creation holds. Where
+     /// a creation began since creation was quiet, the look is skipped and counted
+     /// (`Metrics::pipeline_cache_looks_skipped`), and the reaper looks again once creation is quiet
+@@ -1779,11 +1800,13 @@ impl Caches {
+             counters.pipeline_cache_look_skipped();
+             return;
+         };
+-        self.grown.store(false, SeqCst);
++        // A creation could have finished between look_in and taking the exclusive guard.
++        let idle = !self.grown.swap(false, SeqCst) && self.idle_pending.load(Relaxed);
++        self.idle_pending.store(false, Relaxed);
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.held_alone(true);
+         // SAFETY: the caller's contract; no creation runs while `alone` is held.
+-        let write = unsafe { self.look_alone(device, counters) };
++        let write = unsafe { self.look_alone(device, counters, idle) };
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.held_alone(false);
+         drop(alone);
+@@ -1808,6 +1831,7 @@ impl Caches {
+         &self,
+         device: &ash::Device,
+         counters: &Counters,
++        idle: bool,
+     ) -> Option<(&Path, Vec<u8>, u64)> {
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.alone_hold.pass();
+@@ -1830,9 +1854,10 @@ impl Caches {
+             return None;
+         }
+         let written = lock(&self.pipelines).written;
+-        let path = self
+-            .blob_to_write()
+-            .filter(|_| size > written && size >= written.saturating_mul(2))?;
++        let path = self.blob_to_write()?;
++        if !self.should_write(size, written, idle) {
++            return None;
++        }
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         counters.read_cache_data();
+         // SAFETY: the cache is the device's.
+@@ -1840,6 +1865,26 @@ impl Caches {
+         Some((path, data, size))
+     }
+ 
++    /// Called under the exclusive creations guard on the reaper thread.
++    fn should_write(&self, size: u64, written: u64, idle: bool) -> bool {
++        if size <= written {
++            return false;
++        }
++        if size >= written.saturating_add(written / 4 * WRITE_GROWTH_QUARTERS) {
++            return true;
++        }
++        let mut pipelines = lock(&self.pipelines);
++        if pipelines.idle_used || size - written < written / 8 {
++            return false;
++        }
++        if !idle {
++            self.idle_pending.store(true, Relaxed);
++            return false;
++        }
++        pipelines.idle_used = true;
++        true
++    }
++
+     /// Destroys each replaced cache that no creation holds.
+     ///
+     /// # Safety
+@@ -1991,3 +2036,26 @@ unsafe fn destroy(device: &ash::Device, caches: impl IntoIterator<Item = Arc<Pip
+         unsafe { device.destroy_pipeline_cache(cache.0, None) };
+     }
+ }
++
++#[test]
++fn one_idle_checkpoint_keeps_subthreshold_growth() {
++    let c = Caches::new(None, 1000, &Counters::new());
++    assert!(!c.should_write(800, 800, false));
++    assert!(!c.should_write(899, 800, false));
++    assert_eq!(c.look_in(0), None);
++    assert!(!c.should_write(900, 800, false));
++    assert_eq!(c.look_in(0), Some(Duration::from_nanos(IDLE_NANOS)));
++    c.created.store(IDLE_NANOS, Relaxed);
++    c.grown.store(true, SeqCst);
++    assert_eq!(
++        c.look_in(IDLE_NANOS),
++        Some(Duration::from_nanos(QUIET_NANOS))
++    );
++    c.grown.store(false, SeqCst);
++    assert_eq!(c.look_in(IDLE_NANOS * 2), Some(Duration::ZERO));
++    c.idle_pending.store(false, Relaxed);
++    assert!(c.should_write(999, 800, true));
++    assert!(!c.should_write(1150, 999, false));
++    assert_eq!(c.look_in(IDLE_NANOS * 2), None);
++    assert!(c.should_write(1250, 1000, false));
++}

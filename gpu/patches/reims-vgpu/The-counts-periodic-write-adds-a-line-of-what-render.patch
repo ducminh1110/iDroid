@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Its-Nevmo <48303251+Its-Nevmo@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 13:10:39 +0000
+Subject: [PATCH] The counts' periodic write adds a line of what render passes
+ cost since the last
+
+The counts' periodic write (write_changed_counts, every minute) and write_counts (a reset, the
+process's exit, a host's ask) also write "reims-vgpu: passes over <s> s: <n> passes, <n>
+restarts (<n> skipped), <n> in-pass barriers, <n> in-place reads, <n> shadow copies (<MiB>),
+<n> plane copies (<MiB>), <n> resolves, GPU <ms> ms", the difference of rt's metrics since the
+line before ("passes" counts every encoder's, compute and blit ones too). Each restart stores
+and loads every attachment of its pass over the whole render area; "skipped" is metal2vulkan's
+fetch_restarts_skipped (its patch that restarts before a split framebuffer-fetch draw only after
+an ordinary draw). These lines gave the Adreno 750 measurements of that patch.
+
+Upstream-Status: Pending
+Signed-off-by: Its-Nevmo <48303251+Its-Nevmo@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/reims-vgpu-vulkan/src/answer.rs        |  2 +
+ .../src/rt_platform/device.rs                 | 54 +++++++++++++++++++
+ 2 files changed, 56 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/answer.rs b/crates/reims-vgpu-vulkan/src/answer.rs
+index 1e75b6b4aa1b13d87e87ac19b5ff379f927d3962..dcb6567025c00a8ad61728515444e0ea265a6e32 100644
+--- a/crates/reims-vgpu-vulkan/src/answer.rs
++++ b/crates/reims-vgpu-vulkan/src/answer.rs
+@@ -484,6 +484,7 @@ pub fn write_counts() {
+     {
+         crate::rt_platform::device::fold_metrics();
+         crate::rt_platform::diag::write();
++        crate::rt_platform::device::write_pass_line();
+     }
+     write_counts_line();
+ }
+@@ -501,6 +502,7 @@ pub const COUNTS_REWRITE: std::time::Duration = std::time::Duration::from_secs(6
+ /// [`COUNTS_REWRITE`].
+ pub fn write_changed_counts() {
+     crate::rt_platform::device::fold_metrics();
++    crate::rt_platform::device::write_pass_line();
+     write_counts_line();
+ }
+ 
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 6ef77c3d3d94510c9874fded7dc51688bb66582e..e38fb30b487ed4e782918630cf5312b85522770b 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -2263,6 +2263,60 @@ pub(super) fn metrics() -> Option<rt::Metrics> {
+     (COUNTERS.lock().as_ref()).map(|(counters, ..)| counters.metrics())
+ }
+ 
++/// The render-pass figures of the last [`write_pass_line`], with when it read them.
++static PASS_LINE_LAST: crate::core::sync::Mutex<Option<(std::time::Instant, [u64; PASS_FIGURES])>> =
++    crate::core::sync::Mutex::new(None);
++
++/// How many figures the pass line carries ([`pass_figures`]).
++const PASS_FIGURES: usize = 11;
++
++/// The figures of `m` the pass line carries, in its order.
++fn pass_figures(m: &rt::Metrics) -> [u64; PASS_FIGURES] {
++    [
++        m.passes,
++        m.rendering_interrupts,
++        m.fetch_restarts_skipped,
++        m.in_pass_barriers,
++        m.attachment_in_place_reads,
++        m.attachment_read_copies,
++        m.attachment_read_copy_bytes,
++        m.plane_copies_in + m.plane_copies_out,
++        m.plane_copy_in_bytes + m.plane_copy_out_bytes,
++        m.resolves,
++        m.gpu_run_nanos,
++    ]
++}
++
++/// Writes on stderr, where a line was written before, what rt's render passes cost since
++/// then: `reims-vgpu: passes over <s> s: <n> passes, <n> restarts (<n> skipped), <n> in-pass
++/// barriers, <n> in-place reads, <n> shadow copies (<MiB>), <n> plane copies (<MiB>), <n>
++/// resolves, GPU <ms> ms`. Each restart (`rendering_interrupts`) stores and loads every attachment
++/// of its pass over the whole render area; `fetch_restarts_skipped` are those metal2vulkan left
++/// out before split framebuffer-fetch draws. `passes` is rt's [`rt::Metrics::passes`]: every
++/// encoder's, compute and blit ones too, not render passes alone. A diagnostic, written beside
++/// the counts by their periodic write (`write_changed_counts`, every minute) and by
++/// `write_counts` (a reset, the process's exit, a host's ask); the first call only takes the
++/// figures it compares the next with.
++pub fn write_pass_line() {
++    let Some(m) = metrics() else {
++        return;
++    };
++    let now = (std::time::Instant::now(), pass_figures(&m));
++    let before = PASS_LINE_LAST.lock().replace(now);
++    let Some((then, was)) = before else {
++        return;
++    };
++    let d: Vec<u64> = (now.1.iter()).zip(was.iter()).map(|(a, b)| a.saturating_sub(*b)).collect();
++    let mib = |b: u64| b as f64 / 1048576.0;
++    let line = format!(
++        "reims-vgpu: passes over {:.1} s: {} passes, {} restarts ({} skipped), {} in-pass barriers, {} in-place reads, {} shadow copies ({:.1} MiB), {} plane copies ({:.1} MiB), {} resolves, GPU {:.1} ms\n",
++        now.0.duration_since(then).as_secs_f64(),
++        d[0], d[1], d[2], d[3], d[4], d[5], mib(d[6]), d[7], mib(d[8]), d[9],
++        d[10] as f64 / 1e6,
++    );
++    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
++}
++
+ /// rt's gauges of the process's device now (`super::diag`); `None` before it is made.
+ pub(super) fn gauges() -> Option<rt::Gauges> {
+     (COUNTERS.lock().as_ref()).map(|(counters, ..)| counters.gauges())

@@ -229,6 +229,90 @@ static bool verify_signed_slice(const uint8_t* d, size_t len, const char* want_i
   return true;
 }
 
+static bool verify_entitled_slice(const uint8_t* d, size_t len, const char* want_ident,
+                                  const char* want_team, const uint8_t* want_xml,
+                                  size_t want_xml_len, const uint8_t* want_der,
+                                  size_t want_der_len, uint64_t want_exec_flags) {
+  if (len < 32 || adhoc_le32(d) != ADHOC_MH_MAGIC_64) return false;
+  uint32_t ncmds = adhoc_le32(d + 16), sizeofcmds = adhoc_le32(d + 20);
+  if (32u + sizeofcmds > len) return false;
+
+  bool found_cs = false, found_le = false;
+  uint32_t cs_off = 0, cs_sz = 0;
+  uint64_t le_vmsz = 0, le_foff = 0, le_fsz = 0;
+
+  size_t off = 32;
+  for (uint32_t i = 0; i < ncmds; ++i) {
+    uint32_t cmd = adhoc_le32(d + off), csz = adhoc_le32(d + off + 4);
+    if (cmd == ADHOC_LC_CODE_SIGNATURE) {
+      found_cs = true;
+      cs_off = adhoc_le32(d + off + 8);
+      cs_sz = adhoc_le32(d + off + 12);
+    } else if (cmd == ADHOC_LC_SEGMENT_64 &&
+               strncmp((const char*)(d + off + 8), "__LINKEDIT", 16) == 0) {
+      found_le = true;
+      le_vmsz = adhoc_le64(d + off + 32);
+      le_foff = adhoc_le64(d + off + 40);
+      le_fsz = adhoc_le64(d + off + 48);
+    }
+    off += csz;
+  }
+  if (!found_cs || !found_le || off != 32u + sizeofcmds) return false;
+  if ((cs_off & 15u) != 0 || (uint64_t)cs_off + cs_sz != len) return false;
+  if (le_foff + le_fsz != len || (le_vmsz & 0x3FFFu) != 0 || le_vmsz < le_fsz) return false;
+
+  const uint8_t* sb = d + cs_off;
+  if (adhoc_be32(sb) != ADHOC_CSMAGIC_EMBEDDED_SIGNATURE) return false;
+  uint32_t sb_len = adhoc_be32(sb + 4), count = adhoc_be32(sb + 8);
+  if (sb_len > cs_sz || count != 4) return false;
+
+  static const uint32_t kTypes[4] = {0, 2, 5, 7};
+  static const uint32_t kMagics[4] = {ADHOC_CSMAGIC_CODEDIRECTORY, ADHOC_CSMAGIC_REQUIREMENTS,
+                                      ADHOC_CSMAGIC_EMBEDDED_ENTITLEMENTS,
+                                      ADHOC_CSMAGIC_EMBEDDED_DER_ENTITLEMENTS};
+  const uint8_t* blobs[4] = {};
+  for (int i = 0; i < 4; ++i) {
+    if (adhoc_be32(sb + 12 + i * 8) != kTypes[i]) return false;
+    uint32_t boff = adhoc_be32(sb + 16 + i * 8);
+    if (boff + 8 > sb_len) return false;
+    blobs[i] = sb + boff;
+    if (adhoc_be32(blobs[i]) != kMagics[i]) return false;
+  }
+  const uint8_t* cd = blobs[0];
+  uint32_t hash_off = adhoc_be32(cd + 16), ident_off = adhoc_be32(cd + 20);
+  uint32_t n_spec = adhoc_be32(cd + 24), n_code = adhoc_be32(cd + 28);
+  uint32_t code_limit = adhoc_be32(cd + 32), team_off = adhoc_be32(cd + 48);
+  if (n_spec != 7 || code_limit != cs_off || !team_off) return false;
+  uint64_t exec_flags = ((uint64_t)adhoc_be32(cd + 80) << 32) | adhoc_be32(cd + 84);
+  if (exec_flags != want_exec_flags) return false;
+  if (strcmp((const char*)(cd + ident_off), want_ident) != 0) return false;
+  if (strcmp((const char*)(cd + team_off), want_team) != 0) return false;
+  if (adhoc_be32(blobs[2] + 4) != 8 + want_xml_len ||
+      memcmp(blobs[2] + 8, want_xml, want_xml_len) != 0) {
+    return false;
+  }
+  if (adhoc_be32(blobs[3] + 4) != 8 + want_der_len ||
+      memcmp(blobs[3] + 8, want_der, want_der_len) != 0) {
+    return false;
+  }
+  for (uint32_t slot = 1; slot <= 7; ++slot) {
+    uint8_t want[32] = {};
+    int i = slot == 2 ? 1 : slot == 5 ? 2 : slot == 7 ? 3 : -1;
+    if (i > 0) adhoc_sha256(blobs[i], adhoc_be32(blobs[i] + 4), want);
+    if (memcmp(cd + hash_off - slot * 32, want, 32) != 0) return false;
+  }
+  uint32_t expect_slots = (code_limit + 16384u - 1u) / 16384u;
+  if (n_code != expect_slots) return false;
+  for (uint32_t i = 0; i < n_code; ++i) {
+    size_t start = (size_t)i * 16384u;
+    size_t chunk = (code_limit - start) < 16384u ? (code_limit - start) : 16384u;
+    uint8_t expect[32];
+    adhoc_sha256(d + start, chunk, expect);
+    if (memcmp(cd + hash_off + (size_t)i * 32u, expect, 32) != 0) return false;
+  }
+  return true;
+}
+
 int main() {
   // 1. SHA-256 NIST test vectors
   {
@@ -271,6 +355,23 @@ int main() {
     unlink(p.c_str());
   }
 
+  // Check both encodings of the optional app group used by the host installer.
+  {
+    uint8_t *xml = nullptr, *der = nullptr;
+    size_t xml_len = 0, der_len = 0;
+    AdhocPlistVal *from_xml = nullptr, *from_der = nullptr;
+    check(adhoc_app_entitlements_with_group("IDROIDAPPS", "dev.demo.widget", "group.dev.demo",
+                                           &xml, &xml_len, &der, &der_len) &&
+              adhoc_plist_parse_xml(xml, xml_len, &from_xml) &&
+              adhoc_plist_parse_der(der, der_len, &from_der) &&
+              adhoc_plist_equal(from_xml, from_der),
+          "shared app group matches in XML and DER");
+    adhoc_plist_free(from_xml);
+    adhoc_plist_free(from_der);
+    free(xml);
+    free(der);
+  }
+
   // 2b. An app's entitlements, and a main executable signed with them and a team
   {
     uint8_t *xml = nullptr, *der = nullptr;
@@ -301,7 +402,8 @@ int main() {
     std::string p = std::string(dir) + "/Entitled";
     auto raw = make_macho(ADHOC_CPU_TYPE_ARM64, ADHOC_MH_EXECUTE, 0x8000, 0x124);
     check(write_file(p, raw.data(), raw.size()), "write entitled MH_EXECUTE");
-    struct AdhocSignInfo info = {"com.example.app", "IDROIDAPPS", xml, xml_len, der, der_len};
+    struct AdhocSignInfo info = {
+        "com.example.app", "IDROIDAPPS", xml, xml_len, der, der_len, false};
     check(adhoc_sign_file_info(p.c_str(), &info) == ADHOC_SIGN_SIGNED, "sign MH_EXECUTE with entitlements");
     std::vector<uint8_t> b;
     check(read_file(p, &b), "read entitled MH_EXECUTE");
@@ -350,6 +452,435 @@ int main() {
     free(xml);
     free(der);
     unlink(p.c_str());
+  }
+
+  // 2c. Already-signed binaries missing keychain entitlements are re-signed; binaries
+  //     that already carry keychain entitlements (or non-zero trailing data) stay untouched.
+  {
+    uint8_t *xml = nullptr, *der = nullptr;
+    size_t xml_len = 0, der_len = 0;
+    check(adhoc_app_entitlements("IDROIDAPPS", "com.example.app", &xml, &xml_len, &der, &der_len),
+          "2c: build app entitlements");
+    struct AdhocSignInfo app_info = {
+        "com.example.app", "IDROIDAPPS", xml, xml_len, der, der_len, false};
+
+    // 2c-1 & 2c-2: Ad-hoc signed with no entitlements -> re-signed in place, then idempotent.
+    std::string p1 = std::string(dir) + "/SignedNoEnts";
+    auto raw1 = make_macho(ADHOC_CPU_TYPE_ARM64, ADHOC_MH_EXECUTE, 0x8000, 0x124);
+    uint32_t orig_ncmds = adhoc_le32(&raw1[16]);
+    check(write_file(p1, raw1.data(), raw1.size()), "2c: write MH_EXECUTE");
+    check(adhoc_sign_file(p1.c_str(), "com.example.app") == ADHOC_SIGN_SIGNED,
+          "2c: pre-sign without entitlements");
+    uint32_t signed_ncmds = orig_ncmds + 1u;
+    check(adhoc_sign_file_info(p1.c_str(), &app_info) == ADHOC_SIGN_SIGNED,
+          "2c: re-sign already-signed MH_EXECUTE missing entitlements");
+    std::vector<uint8_t> b1;
+    check(read_file(p1, &b1), "2c: read re-signed MH_EXECUTE");
+    check(adhoc_le32(&b1[16]) == signed_ncmds, "2c: existing LC_CODE_SIGNATURE reused");
+    check(verify_entitled_slice(b1.data(), b1.size(), "com.example.app", "IDROIDAPPS", xml, xml_len,
+                                der, der_len, 1),
+          "2c: verify re-signed MH_EXECUTE SuperBlob, special slots, code slots, __LINKEDIT");
+    check(adhoc_sign_file_info(p1.c_str(), &app_info) == ADHOC_SIGN_SKIPPED,
+          "2c: second re-sign is idempotent");
+    std::vector<uint8_t> b1_again;
+    check(read_file(p1, &b1_again) && b1_again == b1, "2c: idempotent re-sign left bytes untouched");
+    unlink(p1.c_str());
+
+    // 2c-3: Existing non-keychain capabilities (app groups, booleans, ints, nested dicts—even if a
+    //       nested dict uses key "application-identifier") are preserved and merged with keychain
+    //       entitlements in both XML and DER.
+    std::string p2 = std::string(dir) + "/NonKeychainEnts";
+    check(write_file(p2, raw1.data(), raw1.size()), "2c: write MH_EXECUTE for non-keychain ents");
+    static const char kOtherXml[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\"><dict>"
+        "<key>com.apple.security.application-groups</key>"
+        "<array><string>group.example.shared</string></array>"
+        "<key>get-task-allow</key><true/>"
+        "<key>beta-flag</key><false/>"
+        "<key>max-items</key><integer>-42</integer>"
+        "<key>nested</key><dict><key>application-identifier</key><string>ignored</string></dict>"
+        "</dict></plist>\n";
+    struct AdhocSignInfo other_info = {
+        "com.example.app", nullptr, reinterpret_cast<const uint8_t*>(kOtherXml), strlen(kOtherXml),
+        nullptr, 0, false};
+    check(adhoc_sign_file_info(p2.c_str(), &other_info) == ADHOC_SIGN_SIGNED,
+          "2c: pre-sign with non-keychain XML entitlements");
+    check(adhoc_sign_file_info(p2.c_str(), &app_info) == ADHOC_SIGN_SIGNED,
+          "2c: re-sign binary with non-keychain XML entitlements");
+
+    struct AdhocPlistVal *exp_dict = nullptr, *app_dict = nullptr;
+    check(adhoc_plist_parse_xml(reinterpret_cast<const uint8_t*>(kOtherXml), strlen(kOtherXml),
+                                &exp_dict) &&
+              adhoc_plist_parse_xml(xml, xml_len, &app_dict),
+          "2c: parse expected XML dictionaries for merge check");
+    for (size_t i = 0; i < app_dict->u.dict.count; ++i) {
+      struct AdhocPlistVal* cl = adhoc_plist_clone(app_dict->u.dict.entries[i].val);
+      check(cl && adhoc_plist_dict_put(exp_dict, app_dict->u.dict.entries[i].key, cl),
+            "2c: merge expected dictionary");
+    }
+    adhoc_plist_sort(exp_dict);
+    uint8_t *m_xml = nullptr, *m_der = nullptr;
+    size_t m_xml_len = 0, m_der_len = 0;
+    check(adhoc_plist_emit(exp_dict, &m_xml, &m_xml_len, &m_der, &m_der_len),
+          "2c: emit expected merged XML+DER");
+    struct AdhocPlistVal* roundtrip_der = nullptr;
+    check(adhoc_plist_parse_der(m_der, m_der_len, &roundtrip_der) &&
+              adhoc_plist_has_keychain(roundtrip_der) &&
+              adhoc_plist_dict_find(roundtrip_der, "com.apple.security.application-groups") !=
+                  nullptr &&
+              adhoc_plist_dict_find(roundtrip_der, "max-items")->u.i == -42 &&
+              adhoc_plist_dict_find(roundtrip_der, "get-task-allow")->u.b == true &&
+              adhoc_plist_dict_find(roundtrip_der, "beta-flag")->u.b == false &&
+              adhoc_plist_dict_find(roundtrip_der, "nested") != nullptr,
+          "2c: merged DER round-trips all existing and keychain entitlements");
+    std::vector<uint8_t> b2;
+    check(read_file(p2, &b2) &&
+              verify_entitled_slice(b2.data(), b2.size(), "com.example.app", "IDROIDAPPS", m_xml,
+                                    m_xml_len, m_der, m_der_len, 1),
+          "2c: merged re-sign preserved unrelated entitlements cleanly");
+    check(adhoc_sign_file_info(p2.c_str(), &app_info) == ADHOC_SIGN_SKIPPED,
+          "2c: merged binary is idempotent on second pass");
+    adhoc_plist_free(exp_dict);
+    adhoc_plist_free(app_dict);
+    adhoc_plist_free(roundtrip_der);
+    free(m_xml);
+    free(m_der);
+    unlink(p2.c_str());
+
+    // 2c-3b: Unsupported entitlement plist type (e.g. <data>) must preserve original signature.
+    std::string p2_data = std::string(dir) + "/UnsupportedDataEnts";
+    check(write_file(p2_data, raw1.data(), raw1.size()), "2c: write MH_EXECUTE for <data> test");
+    static const char kDataXml[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\"><dict><key>blob</key><data>AAAA</data></dict></plist>\n";
+    struct AdhocSignInfo data_info = {
+        "com.example.app", nullptr, reinterpret_cast<const uint8_t*>(kDataXml), strlen(kDataXml),
+        nullptr, 0, false};
+    check(adhoc_sign_file_info(p2_data.c_str(), &data_info) == ADHOC_SIGN_SIGNED,
+          "2c: pre-sign with <data> entitlement");
+    std::vector<uint8_t> data_before, data_after;
+    check(read_file(p2_data, &data_before), "2c: read binary with <data> entitlement");
+    check(adhoc_sign_file_info(p2_data.c_str(), &app_info) == ADHOC_SIGN_SKIPPED,
+          "2c: skip re-signing when existing entitlements use unsupported <data>");
+    check(read_file(p2_data, &data_after) && data_after == data_before,
+          "2c: binary with <data> entitlement left untouched");
+    unlink(p2_data.c_str());
+
+    // 2c-3d: Conflicting XML and DER entitlement values must skip re-signing and stay untouched.
+    static const char kXmlGroupA[] =
+        "<plist version=\"1.0\"><dict>"
+        "<key>com.apple.security.application-groups</key>"
+        "<array><string>group.a</string></array>"
+        "</dict></plist>\n";
+    static const char kDerGroupsAB[] =
+        "<plist version=\"1.0\"><dict>"
+        "<key>com.apple.security.application-groups</key>"
+        "<array><string>group.a</string><string>group.b</string></array>"
+        "</dict></plist>\n";
+    struct AdhocPlistVal* der_ab_ast = nullptr;
+    check(adhoc_plist_parse_xml(reinterpret_cast<const uint8_t*>(kDerGroupsAB),
+                                strlen(kDerGroupsAB), &der_ab_ast),
+          "2c: parse dual-encoding conflict DER plist");
+    adhoc_plist_sort(der_ab_ast);
+    uint8_t *ab_unused_xml = nullptr, *ab_der = nullptr;
+    size_t ab_unused_xml_len = 0, ab_der_len = 0;
+    check(adhoc_plist_emit(der_ab_ast, &ab_unused_xml, &ab_unused_xml_len, &ab_der, &ab_der_len),
+          "2c: emit conflicting DER entitlements");
+    std::string p_conflict = std::string(dir) + "/XmlDerConflict";
+    check(write_file(p_conflict, raw1.data(), raw1.size()),
+          "2c: write MH_EXECUTE for XML/DER conflict");
+    struct AdhocSignInfo conflict_pre = {
+        "com.example.app", nullptr, reinterpret_cast<const uint8_t*>(kXmlGroupA),
+        strlen(kXmlGroupA), ab_der, ab_der_len, false};
+    check(adhoc_sign_file_info(p_conflict.c_str(), &conflict_pre) == ADHOC_SIGN_SIGNED,
+          "2c: pre-sign with conflicting XML and DER application-groups");
+    std::vector<uint8_t> conflict_before, conflict_after;
+    check(read_file(p_conflict, &conflict_before), "2c: read conflicting dual-encoding binary");
+    check(adhoc_sign_file_info(p_conflict.c_str(), &app_info) == ADHOC_SIGN_SKIPPED,
+          "2c: skip re-signing when XML and DER entitlement values conflict");
+    check(read_file(p_conflict, &conflict_after) && conflict_after == conflict_before,
+          "2c: conflicting dual-encoding binary left untouched");
+    adhoc_plist_free(der_ab_ast);
+    free(ab_unused_xml);
+    free(ab_der);
+    unlink(p_conflict.c_str());
+
+    // 2c-3c: Bundled Assistant pattern: existing Folder.entitlements + keep_existing_signature=true
+    //        must leave signature untouched byte-for-byte.
+    std::string p_assist = std::string(dir) + "/Folder";
+    check(write_file(p_assist, raw1.data(), raw1.size()), "2c: write MH_EXECUTE for Assistant");
+    static const char kFolderXml[] =
+        "<plist version=\"1.0\"><dict>"
+        "<key>com.apple.security.application-groups</key>"
+        "<array><string>group.dev.idroid.install.folder</string></array>"
+        "</dict></plist>\n";
+    struct AdhocSignInfo folder_pre = {
+        "dev.idroid.install.folder", nullptr, reinterpret_cast<const uint8_t*>(kFolderXml),
+        strlen(kFolderXml), nullptr, 0, false};
+    check(adhoc_sign_file_info(p_assist.c_str(), &folder_pre) == ADHOC_SIGN_SIGNED,
+          "2c: pre-sign Assistant extension");
+    std::vector<uint8_t> assist_before, assist_after;
+    check(read_file(p_assist, &assist_before), "2c: read Assistant binary");
+    struct AdhocSignInfo assist_keep = {
+        "dev.idroid.install.folder", "IDROIDAPPS", xml, xml_len, der, der_len, true};
+    check(adhoc_sign_file_info(p_assist.c_str(), &assist_keep) == ADHOC_SIGN_SKIPPED,
+          "2c: skip bundled Assistant when keep_existing_signature is set");
+    check(read_file(p_assist, &assist_after) && assist_after == assist_before,
+          "2c: bundled Assistant bytes left untouched");
+    unlink(p_assist.c_str());
+
+    // 2c-4: Larger existing signature (4 KiB XML comment padding + get-task-allow) shrinks
+    //       cleanly while preserving get-task-allow.
+    std::string p3 = std::string(dir) + "/LargeSig";
+    std::string big_xml_str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- " +
+                              std::string(4096u, ' ') +
+                              " -->\n<plist version=\"1.0\"><dict>"
+                              "<key>get-task-allow</key><true/></dict></plist>\n";
+    struct AdhocSignInfo big_info = {
+        "com.example.app", "TEAMBIG", reinterpret_cast<const uint8_t*>(big_xml_str.data()),
+        big_xml_str.size(), nullptr, 0, false};
+    check(write_file(p3, raw1.data(), raw1.size()), "2c: write MH_EXECUTE for large sig");
+    check(adhoc_sign_file_info(p3.c_str(), &big_info) == ADHOC_SIGN_SIGNED,
+          "2c: pre-sign with oversized non-keychain signature");
+    std::vector<uint8_t> big_before;
+    check(read_file(p3, &big_before), "2c: read oversized signed binary");
+    check(adhoc_sign_file_info(p3.c_str(), &app_info) == ADHOC_SIGN_SIGNED,
+          "2c: shrink-replace oversized signature while merging entitlements");
+    struct AdhocPlistVal *big_exp = nullptr, *app_dict2 = nullptr;
+    check(adhoc_plist_parse_xml(reinterpret_cast<const uint8_t*>(big_xml_str.data()),
+                                big_xml_str.size(), &big_exp) &&
+              adhoc_plist_parse_xml(xml, xml_len, &app_dict2),
+          "2c: parse oversized expected XML");
+    for (size_t i = 0; i < app_dict2->u.dict.count; ++i) {
+      struct AdhocPlistVal* cl = adhoc_plist_clone(app_dict2->u.dict.entries[i].val);
+      check(cl && adhoc_plist_dict_put(big_exp, app_dict2->u.dict.entries[i].key, cl),
+            "2c: merge oversized expected dict");
+    }
+    adhoc_plist_sort(big_exp);
+    uint8_t *big_mx = nullptr, *big_md = nullptr;
+    size_t big_mx_len = 0, big_md_len = 0;
+    check(adhoc_plist_emit(big_exp, &big_mx, &big_mx_len, &big_md, &big_md_len),
+          "2c: emit oversized expected merged ents");
+    std::vector<uint8_t> big_after;
+    check(read_file(p3, &big_after) && big_after.size() < big_before.size() &&
+              verify_entitled_slice(big_after.data(), big_after.size(), "com.example.app",
+                                    "IDROIDAPPS", big_mx, big_mx_len, big_md, big_md_len, 1),
+          "2c: oversized signature shrank cleanly with valid hashes and __LINKEDIT");
+    adhoc_plist_free(big_exp);
+    adhoc_plist_free(app_dict2);
+    unlink(p3.c_str());
+
+    // 2c-5: XML parsing edge cases:
+    //   (a) Existing XML keychain entitlements (even without DER) -> SKIPPED.
+    //   (b) Alternate valid formatting (<key >application-identifier</key>) -> SKIPPED.
+    //   (c) Commented-out <!-- <key>application-identifier</key> --> -> NOT mistaken; re-signed!
+    uint8_t *orig_xml = nullptr, *orig_der = nullptr;
+    size_t orig_xml_len = 0, orig_der_len = 0;
+    check(adhoc_app_entitlements("ORIGTEAM1", "com.example.app", &orig_xml, &orig_xml_len, &orig_der,
+                                 &orig_der_len),
+          "2c: build original XML keychain entitlements");
+    std::string p4 = std::string(dir) + "/HasXmlKeychain";
+    check(write_file(p4, raw1.data(), raw1.size()), "2c: write MH_EXECUTE for existing XML ents");
+    struct AdhocSignInfo xml_only_info = {"com.example.app", "ORIGTEAM1", orig_xml, orig_xml_len,
+                                          nullptr, 0, false};
+    check(adhoc_sign_file_info(p4.c_str(), &xml_only_info) == ADHOC_SIGN_SIGNED,
+          "2c: sign with XML-only application-identifier entitlement");
+    std::vector<uint8_t> xml_before, xml_after;
+    check(read_file(p4, &xml_before), "2c: read XML-only signed binary");
+    check(adhoc_sign_file_info(p4.c_str(), &app_info) == ADHOC_SIGN_SKIPPED,
+          "2c: skip binary that already carries XML application-identifier");
+    check(read_file(p4, &xml_after) && xml_after == xml_before,
+          "2c: XML-only keychain binary bytes left untouched");
+    unlink(p4.c_str());
+
+    std::string p4_ws = std::string(dir) + "/HasXmlWsKeychain";
+    check(write_file(p4_ws, raw1.data(), raw1.size()), "2c: write MH_EXECUTE for <key > test");
+    static const char kWsXml[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\"><dict><key >application-identifier</key>"
+        "<string>ORIGTEAM1.com.example.app</string></dict></plist>\n";
+    struct AdhocSignInfo ws_info = {
+        "com.example.app", "ORIGTEAM1", reinterpret_cast<const uint8_t*>(kWsXml), strlen(kWsXml),
+        nullptr, 0, false};
+    check(adhoc_sign_file_info(p4_ws.c_str(), &ws_info) == ADHOC_SIGN_SIGNED,
+          "2c: sign with <key >application-identifier</key>");
+    std::vector<uint8_t> ws_before, ws_after;
+    check(read_file(p4_ws, &ws_before), "2c: read <key > signed binary");
+    check(adhoc_sign_file_info(p4_ws.c_str(), &app_info) == ADHOC_SIGN_SKIPPED,
+          "2c: recognize <key >application-identifier</key> as existing keychain entitlement");
+    check(read_file(p4_ws, &ws_after) && ws_after == ws_before,
+          "2c: <key > binary bytes left untouched");
+    unlink(p4_ws.c_str());
+
+    std::string p4_cmt = std::string(dir) + "/CommentedKeychain";
+    check(write_file(p4_cmt, raw1.data(), raw1.size()), "2c: write MH_EXECUTE for comment test");
+    static const char kCommentXml[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\"><dict>\n"
+        "<!-- <key>application-identifier</key><string>fake</string> -->\n"
+        "<key>get-task-allow</key><true/>\n"
+        "</dict></plist>\n";
+    struct AdhocSignInfo cmt_info = {
+        "com.example.app", nullptr, reinterpret_cast<const uint8_t*>(kCommentXml),
+        strlen(kCommentXml), nullptr, 0, false};
+    check(adhoc_sign_file_info(p4_cmt.c_str(), &cmt_info) == ADHOC_SIGN_SIGNED,
+          "2c: sign with commented-out application-identifier");
+    check(adhoc_sign_file_info(p4_cmt.c_str(), &app_info) == ADHOC_SIGN_SIGNED,
+          "2c: commented-out keychain key does not block re-signing");
+    std::vector<uint8_t> cmt_after;
+    check(read_file(p4_cmt, &cmt_after) &&
+              verify_entitled_slice(cmt_after.data(), cmt_after.size(), "com.example.app",
+                                    "IDROIDAPPS", big_mx, big_mx_len, big_md, big_md_len, 1),
+          "2c: commented-out keychain test merged real get-task-allow + keychain entitlements");
+    free(big_mx);
+    free(big_md);
+    unlink(p4_cmt.c_str());
+
+    // 2c-5d: DER-only entitlements (both with and without keychain entitlements).
+    std::string p4_der = std::string(dir) + "/DerOnlyKeychain";
+    check(write_file(p4_der, raw1.data(), raw1.size()), "2c: write MH_EXECUTE for DER-only test");
+    struct AdhocSignInfo der_only_info = {"com.example.app", "ORIGTEAM1", nullptr, 0, orig_der,
+                                          orig_der_len, false};
+    check(adhoc_sign_file_info(p4_der.c_str(), &der_only_info) == ADHOC_SIGN_SIGNED,
+          "2c: sign with DER-only keychain entitlements");
+    std::vector<uint8_t> der_before, der_after;
+    check(read_file(p4_der, &der_before), "2c: read DER-only signed binary");
+    check(adhoc_sign_file_info(p4_der.c_str(), &app_info) == ADHOC_SIGN_SKIPPED,
+          "2c: skip binary with DER-only keychain entitlements");
+    check(read_file(p4_der, &der_after) && der_after == der_before,
+          "2c: DER-only keychain binary bytes left untouched");
+    unlink(p4_der.c_str());
+
+    struct AdhocPlistVal* der_non_kc_ast = nullptr;
+    check(adhoc_plist_parse_xml(reinterpret_cast<const uint8_t*>(kOtherXml), strlen(kOtherXml),
+                                &der_non_kc_ast),
+          "2c: parse kOtherXml for DER-only merge");
+    adhoc_plist_sort(der_non_kc_ast);
+    uint8_t *tmp_xml = nullptr, *only_other_der = nullptr;
+    size_t tmp_xml_len = 0, only_other_der_len = 0;
+    check(adhoc_plist_emit(der_non_kc_ast, &tmp_xml, &tmp_xml_len, &only_other_der,
+                           &only_other_der_len),
+          "2c: emit DER for non-keychain capabilities");
+    std::string p4_der_merge = std::string(dir) + "/DerOnlyMerge";
+    check(write_file(p4_der_merge, raw1.data(), raw1.size()),
+          "2c: write MH_EXECUTE for DER-only merge");
+    struct AdhocSignInfo der_non_kc_info = {"com.example.app", nullptr, nullptr, 0,
+                                            only_other_der, only_other_der_len, false};
+    check(adhoc_sign_file_info(p4_der_merge.c_str(), &der_non_kc_info) == ADHOC_SIGN_SIGNED,
+          "2c: pre-sign with DER-only non-keychain entitlements");
+    check(adhoc_sign_file_info(p4_der_merge.c_str(), &app_info) == ADHOC_SIGN_SIGNED,
+          "2c: merge keychain entitlements into DER-only binary");
+    std::vector<uint8_t> dm_after;
+    struct AdhocPlistVal* app_dict3 = nullptr;
+    check(adhoc_plist_parse_xml(xml, xml_len, &app_dict3), "2c: parse app_dict3");
+    for (size_t i = 0; i < app_dict3->u.dict.count; ++i) {
+      struct AdhocPlistVal* cl = adhoc_plist_clone(app_dict3->u.dict.entries[i].val);
+      check(cl && adhoc_plist_dict_put(der_non_kc_ast, app_dict3->u.dict.entries[i].key, cl),
+            "2c: merge der_non_kc_ast");
+    }
+    adhoc_plist_sort(der_non_kc_ast);
+    uint8_t *dm_mx = nullptr, *dm_md = nullptr;
+    size_t dm_mx_len = 0, dm_md_len = 0;
+    check(adhoc_plist_emit(der_non_kc_ast, &dm_mx, &dm_mx_len, &dm_md, &dm_md_len),
+          "2c: emit DER-only merged expected");
+    check(read_file(p4_der_merge, &dm_after) &&
+              verify_entitled_slice(dm_after.data(), dm_after.size(), "com.example.app",
+                                    "IDROIDAPPS", dm_mx, dm_mx_len, dm_md, dm_md_len, 1),
+          "2c: DER-only binary merged existing + keychain entitlements cleanly");
+    adhoc_plist_free(der_non_kc_ast);
+    adhoc_plist_free(app_dict3);
+    free(tmp_xml);
+    free(only_other_der);
+    free(dm_mx);
+    free(dm_md);
+    free(orig_xml);
+    free(orig_der);
+    unlink(p4_der_merge.c_str());
+
+    // 2c-7: Trailing non-zero bytes after LC_CODE_SIGNATURE (both inside and outside __LINKEDIT)
+    //       must return ADHOC_SIGN_SKIPPED (never abort installation) and leave the binary untouched.
+    std::string p5 = std::string(dir) + "/NonZeroTail";
+    check(write_file(p5, raw1.data(), raw1.size()), "2c: write MH_EXECUTE for trailing-byte test");
+    check(adhoc_sign_file(p5.c_str(), "com.example.app") == ADHOC_SIGN_SIGNED,
+          "2c: sign for trailing-byte test");
+    std::vector<uint8_t> raw_trail_bytes;
+    check(read_file(p5, &raw_trail_bytes), "2c: read signed bytes for trailing-byte test");
+    raw_trail_bytes.push_back(0xAA);
+    // (a) Outside __LINKEDIT (file size > le_fileoff + le_filesize) -> ADHOC_SIGN_SKIPPED.
+    check(write_file(p5, raw_trail_bytes.data(), raw_trail_bytes.size()),
+          "2c: write binary with non-zero tail outside __LINKEDIT");
+    check(adhoc_sign_file_info(p5.c_str(), &app_info) == ADHOC_SIGN_SKIPPED,
+          "2c: skip re-signing when trailing bytes sit outside __LINKEDIT");
+    std::vector<uint8_t> out_le_after;
+    check(read_file(p5, &out_le_after) && out_le_after == raw_trail_bytes,
+          "2c: trailing-byte outside __LINKEDIT binary untouched");
+    // (b) Inside __LINKEDIT (extend __LINKEDIT filesize/vmsize by 1 byte) -> ADHOC_SIGN_SKIPPED.
+    std::vector<uint8_t> trail_bytes = raw_trail_bytes;
+    for (size_t off = 32, i = 0, nc = adhoc_le32(&trail_bytes[16]); i < nc; ++i) {
+      uint32_t cmd = adhoc_le32(&trail_bytes[off]);
+      uint32_t csz = adhoc_le32(&trail_bytes[off + 4]);
+      if (cmd == ADHOC_LC_SEGMENT_64 &&
+          strncmp(reinterpret_cast<const char*>(&trail_bytes[off + 8]), "__LINKEDIT", 16) == 0) {
+        uint64_t fsz = adhoc_le64(&trail_bytes[off + 48]) + 1u;
+        adhoc_put_le64(&trail_bytes[off + 48], fsz);
+        adhoc_put_le64(&trail_bytes[off + 32], adhoc_align_up(fsz, ADHOC_PAGE_SIZE));
+        break;
+      }
+      off += csz;
+    }
+    check(write_file(p5, trail_bytes.data(), trail_bytes.size()),
+          "2c: write binary with non-zero tail inside __LINKEDIT");
+    check(adhoc_sign_file_info(p5.c_str(), &app_info) == ADHOC_SIGN_SKIPPED,
+          "2c: skip re-signing when non-zero trailing bytes exist inside __LINKEDIT");
+    std::vector<uint8_t> trail_after;
+    check(read_file(p5, &trail_after) && trail_after == trail_bytes,
+          "2c: non-zero trailing-byte inside __LINKEDIT binary untouched");
+    unlink(p5.c_str());
+
+    // 2c-6: FAT binary (x86_64 + already-signed-no-entitlements arm64) re-signs arm64 slice cleanly.
+    std::string p6 = std::string(dir) + "/FatSignedNoEnts";
+    auto x86 = make_macho(0x01000007u, ADHOC_MH_EXECUTE, 0x4000, 0x40);
+    auto arm_raw = make_macho(ADHOC_CPU_TYPE_ARM64, ADHOC_MH_EXECUTE, 0x8000, 0x94);
+    uint8_t* arm_presigned = nullptr;
+    size_t arm_presigned_len = 0;
+    check(adhoc_sign_buffer(arm_raw.data(), arm_raw.size(), nullptr, &arm_presigned,
+                            &arm_presigned_len) == ADHOC_SIGN_SIGNED,
+          "2c: pre-sign fat arm64 slice without entitlements");
+    uint32_t off0 = 0x4000;
+    uint32_t off1 = static_cast<uint32_t>(adhoc_align_up(off0 + x86.size(), 0x4000));
+    std::vector<uint8_t> fat(off1 + arm_presigned_len, 0);
+    adhoc_put_be32(&fat[0], ADHOC_FAT_MAGIC_BE);
+    adhoc_put_be32(&fat[4], 2);
+    adhoc_put_be32(&fat[8], 0x01000007u);
+    adhoc_put_be32(&fat[12], 3);
+    adhoc_put_be32(&fat[16], off0);
+    adhoc_put_be32(&fat[20], static_cast<uint32_t>(x86.size()));
+    adhoc_put_be32(&fat[24], 14);
+    adhoc_put_be32(&fat[28], ADHOC_CPU_TYPE_ARM64);
+    adhoc_put_be32(&fat[32], 0);
+    adhoc_put_be32(&fat[36], off1);
+    adhoc_put_be32(&fat[40], static_cast<uint32_t>(arm_presigned_len));
+    adhoc_put_be32(&fat[44], 14);
+    memcpy(&fat[off0], x86.data(), x86.size());
+    memcpy(&fat[off1], arm_presigned, arm_presigned_len);
+    free(arm_presigned);
+    check(write_file(p6, fat.data(), fat.size()), "2c: write fat binary");
+    check(adhoc_sign_file_info(p6.c_str(), &app_info) == ADHOC_SIGN_SIGNED,
+          "2c: re-sign fat binary missing keychain entitlements");
+    std::vector<uint8_t> fat_after;
+    check(read_file(p6, &fat_after) && adhoc_be32(&fat_after[4]) == 2, "2c: read re-signed fat binary");
+    uint32_t new_off0 = adhoc_be32(&fat_after[16]), new_sz0 = adhoc_be32(&fat_after[20]);
+    uint32_t new_off1 = adhoc_be32(&fat_after[36]), new_sz1 = adhoc_be32(&fat_after[40]);
+    check(new_sz0 == x86.size() && memcmp(&fat_after[new_off0], x86.data(), x86.size()) == 0,
+          "2c: fat x86_64 slice untouched");
+    check(verify_entitled_slice(&fat_after[new_off1], new_sz1, "com.example.app", "IDROIDAPPS", xml,
+                                xml_len, der, der_len, 1),
+          "2c: fat arm64 slice re-signed with XML+DER entitlements");
+    unlink(p6.c_str());
+
+    free(xml);
+    free(der);
   }
 
   // 3. Thin unsigned arm64 MH_DYLIB + zero-sized LC_CODE_SIGNATURE placeholder

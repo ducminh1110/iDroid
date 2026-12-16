@@ -66,10 +66,24 @@ class DisplayOut {
     return link_ >= 0 && showing_ && !retired_;
   }
 
-  // A second's count, for the log: frames sent, and since the start.
+  // A second's count, for the log: frames sent, and since the start. A present shows the
+  // layer again.
   void note_presented() {
     std::lock_guard<std::mutex> hold(lock_);
     ++presented_;
+    hidden_ = false;
+  }
+
+  // The layer hides until the next present: the screen is the panel link's (a picture the CPU
+  // made, which the device holds no texture of). A frame of an earlier present that comes after
+  // this is not sent: it would show the layer again.
+  void hide() {
+    std::lock_guard<std::mutex> hold(lock_);
+    if (hidden_) return;
+    hidden_ = true;
+    if (link_ < 0 || !showing_) return;
+    DisplayPacket p = {kDisplayFrame, 0, 0, 0, 0};
+    if (send(link_, &p, sizeof p, MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof p)) shutdown(link_, SHUT_RDWR);
   }
 
  private:
@@ -144,6 +158,11 @@ class DisplayOut {
 
   static double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
+  void reset_counts_locked(double since) {
+    since_ = since;
+    frames_ = presented_ = released_ = dropped_ = waited_ = 0;
   }
 
   static void release_buffers(const std::vector<AHardwareBuffer*>& buffers) {
@@ -230,7 +249,7 @@ class DisplayOut {
       fence = -1;
     }
     AHardwareBuffer* buffer = nullptr;
-    if (link_ < 0 || !showing_ || AImage_getHardwareBuffer(image, &buffer) != AMEDIA_OK || !buffer) {
+    if (link_ < 0 || !showing_ || hidden_ || AImage_getHardwareBuffer(image, &buffer) != AMEDIA_OK || !buffer) {
       AImage_deleteAsync(image, fence);
       ++dropped_;
       return;
@@ -290,7 +309,7 @@ class DisplayOut {
       say_("the display: %u frames to the app in %.2f s (%u presents asked, %u released, %u dropped, %u waits "
           "for release, %zu held)",
           frames_, t - since_, presented_, released_, dropped_, waited_, held_.size());
-      since_ = t, frames_ = presented_ = released_ = dropped_ = waited_ = 0;
+      reset_counts_locked(t);
     }
   }
 
@@ -372,6 +391,8 @@ class DisplayOut {
           if (showing != showing_) say_("the display: the app %s", showing ? "shows it" : "has no surface");
           // Losing the layer does not release submitted images. The app can still acknowledge them.
           release_fences_ = compatible && p.b != 0;
+          // 重新取得显示层后从首帧开始计时，同一层的重复通知保留当前统计。
+          if (showing && !showing_) reset_counts_locked(0);
           showing_ = showing;
         }
         if (fence >= 0) close(fence);
@@ -431,6 +452,7 @@ class DisplayOut {
   bool showing_ = false;
   bool release_fences_ = false;
   bool retired_ = false;
+  bool hidden_ = false;  // the app's layer is hidden (hide), until the next present
   std::set<uint64_t> sent_;          // the buffers this link's app knows
   std::map<std::pair<AImageReader*, AHardwareBuffer*>, uint64_t> fallback_ids_;
   uint64_t next_fallback_id_ = 1;

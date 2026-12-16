@@ -30,9 +30,9 @@ on:
   push:
     branches: [main]
     tags: ['v*']
-    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
+    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   pull_request:
-    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
+    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   workflow_dispatch:
 
 # A pull request's newer push ends its older run. A run on main or a tag goes to its end: it is
@@ -51,6 +51,8 @@ permissions:
 # paths and times differ from runner to runner (gpu/README.md).
 env:
   RVG_COMMITTED_METALLIBS: 1
+  NDK_VERSION: 29.0.14206865
+  XCODE_VERSION: "27.2"
 
 jobs:
   ios-kept:
@@ -68,10 +70,9 @@ jobs:
           INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh \
             scripts/build-audio.sh scripts/build-installer.sh scripts/build-dns.sh \
             scripts/build-location.sh \
-            scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle \
-            .github/workflows/apk.yml)
+            scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle)
           [ -n "$INPUTS" ]
-          echo "key=ios-$(echo "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "key=ios-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
         id: kept
         with:
@@ -84,12 +85,13 @@ jobs:
     if: needs.ios-kept.outputs.hit != 'true'
     runs-on: xcode-27
     timeout-minutes: 30
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@v7
       - name: Xcode
-        run: xcrun --sdk iphoneos --show-sdk-version
+        run: |
+          DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk iphoneos --show-sdk-version
 
       # The Metal bundles are built from reims-vgpu's guest sources and gpu/bundle alone: kept by
       # themselves as well, so that a change to guest/ does not build them again.
@@ -100,7 +102,7 @@ jobs:
             build/gpu/bundle/reims-graphics.bundle
             build/gpu/bundle-watch/reims-graphics.bundle
             build/gpu/bundle-mac/reims-graphics.bundle
-          key: bundle-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh', '.github/workflows/apk.yml') }}
+          key: bundle-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
 
       - name: Camera provider, speaker driver, IPA installer, DNS bridge and location daemon
         run: |
@@ -142,8 +144,6 @@ jobs:
     outputs:
       signed: ${{ steps.key.outputs.signed }}
       version: ${{ steps.apk.outputs.version }}
-    env:
-      NDK_VERSION: 29.0.14206865
     steps:
       - uses: actions/checkout@v7
         with:
@@ -156,8 +156,8 @@ jobs:
           [ -d "$NDK" ] || yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
           test -d "$NDK"
           echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
-          JAR="$ANDROID_HOME/platforms/android-36/android.jar"
-          [ -f "$JAR" ] || yes | "$SDKMANAGER" "platforms;android-36" >/dev/null
+          JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
+          [ -f "$JAR" ] || yes | "$SDKMANAGER" "platforms;android-37.0" >/dev/null
           test -f "$JAR"
           command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
 
@@ -166,17 +166,28 @@ jobs:
           go-version-file: tools/fwprep/go.mod
           cache-dependency-path: tools/fwprep/go.sum
 
-      # reims-vgpu's build (Rust) is most of the time: its dependencies, its target directory and
-      # the two working copies themselves are kept between runs, per pinned sources (gpu/sources.lock)
-      # and their patches. scripts/gpu-sources.sh is in no key: a change to it changes no source,
-      # and it brings a kept working copy to what it would make anew.
-      # The working copies are kept because cargo goes by the sources' times: a new clone is
-      # newer than a kept target directory, and every crate of the two is built again.
+      # The built GPU library, compile helper and headers (build/gpu/dist, ~10 MB with DWARF
+      # stripped): kept per pinned sources, patches and build script. Where it hits (most runs),
+      # the 460 MB Rust target cache, source checkout, rustup and reims-vgpu's build are all
+      # skipped, and only gpu-host.cpp is compiled against the kept library and headers.
+      - uses: actions/cache/restore@v6
+        id: gpu-dist
+        with:
+          path: build/gpu/dist
+          key: gpu-dist-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
+
+      # reims-vgpu's build (Rust) is most of the time when gpu-dist misses: its dependencies, its
+      # target directory and the two working copies themselves are kept between runs, per pinned
+      # sources (gpu/sources.lock) and their patches. scripts/gpu-sources.sh is in no key: a
+      # change to it changes no source, and it brings a kept working copy to what it would make
+      # anew. The working copies are kept because cargo goes by the sources' times: a new clone
+      # is newer than a kept target directory, and every crate of the two is built again.
       # Only main, a tag and a run by hand keep theirs (below): a pull request reads main's and
       # keeps none of its own, as one is some 460 MB and the pull requests' together would push
       # main's out of the repository's 10 GB of caches.
       - uses: actions/cache/restore@v6
         id: gpu
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
         with:
           path: |
             ~/.cargo/registry
@@ -188,17 +199,15 @@ jobs:
 
       # Turnip and what loads it (scripts/build-gpu.sh driver), built from the pinned Mesa and
       # libadrenotools: kept, and not built again where neither the pins, the shim nor what writes
-      # its notices changed.
-      - uses: actions/cache@v6
+      # its notices changed. Only non-PR runs save it (below).
+      - uses: actions/cache/restore@v6
         id: driver
         with:
           path: build/gpu/driver
-          key: driver-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh', '.github/workflows/apk.yml') }}
+          key: driver-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh') }}
 
       - name: GPU sources
-        env:
-          # Mesa and libadrenotools only where Turnip is built: a kept one needs neither.
-          SOURCES: ${{ steps.driver.outputs.cache-hit == 'true' && 'reims-vgpu metal2vulkan' || '' }}
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
         run: |
           # Working copies kept from another pin or other patches (restore-keys) get the patches
           # applied anew in place, which leaves the files no patch changed their times. One that
@@ -211,7 +220,7 @@ jobs:
           IDX=work/src/reims-vgpu/.git/index
           WAS=$(git -C work/src/reims-vgpu rev-parse -q --verify HEAD 2>/dev/null || true)
           if [ -f $IDX ]; then touch -r $IDX "$RUNNER_TEMP/index-time"; fi
-          if scripts/gpu-sources.sh $SOURCES; then
+          if scripts/gpu-sources.sh reims-vgpu metal2vulkan; then
             if [ -f "$RUNNER_TEMP/index-time" ] && [ "$(git -C work/src/reims-vgpu rev-parse HEAD)" = "$WAS" ]; then
               touch -r "$RUNNER_TEMP/index-time" $IDX
             fi
@@ -221,7 +230,7 @@ jobs:
               git -C $d log --oneline -30 | cat || true
             done
             find work/src/reims-vgpu work/src/metal2vulkan -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
-            scripts/gpu-sources.sh $SOURCES
+            scripts/gpu-sources.sh reims-vgpu metal2vulkan
           fi
           cd work/src/reims-vgpu
           rustup toolchain install   # the one its rust-toolchain.toml names
@@ -254,10 +263,21 @@ jobs:
           tar -xf build/ios/ios.tar -C build
           tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u
 
-      - name: GPU library and host
-        run: scripts/build-gpu.sh lib host
+      - name: GPU library
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        run: |
+          scripts/build-gpu.sh lib
+          # Strip DWARF before caching build/gpu/dist: build-apk.sh strips these anyway, and
+          # keeping .dynsym/.symtab lets gpu-host link against the cached library.
+          STRIP=$(echo "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip)
+          "$STRIP" --strip-debug build/gpu/dist/lib/libreims_vgpu.so build/gpu/dist/bin/reims-vgpu-compile
       - uses: actions/cache/save@v6
-        if: github.event_name != 'pull_request' && steps.gpu.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.gpu-dist.outputs.cache-hit != 'true'
+        with:
+          path: build/gpu/dist
+          key: ${{ steps.gpu-dist.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v6
+        if: github.event_name != 'pull_request' && steps.gpu-dist.outputs.cache-hit != 'true' && steps.gpu.outputs.cache-hit != 'true'
         with:
           path: |
             ~/.cargo/registry
@@ -265,15 +285,23 @@ jobs:
             work/src/reims-vgpu
             work/src/metal2vulkan
           key: ${{ steps.gpu.outputs.cache-primary-key }}
+      - name: GPU host
+        run: scripts/build-gpu.sh host
 
       - name: Turnip and libadrenotools (gpu-host --driver)
         if: steps.driver.outputs.cache-hit != 'true'
         run: |
+          scripts/gpu-sources.sh libadrenotools mesa
           sudo apt-get update -q
           sudo apt-get install -y -q bison flex glslang-tools
           # Ubuntu's Meson is older than the one Mesa's meson.build asks for.
           python3 -m pip install --user --break-system-packages meson mako packaging pyyaml
           PATH="$HOME/.local/bin:$PATH" scripts/build-gpu.sh driver
+      - uses: actions/cache/save@v6
+        if: github.event_name != 'pull_request' && steps.driver.outputs.cache-hit != 'true'
+        with:
+          path: build/gpu/driver
+          key: ${{ steps.driver.outputs.cache-primary-key }}
 
       - name: Signing key
         id: key
@@ -305,7 +333,7 @@ jobs:
 
       - name: GPU driver selection
         run: |
-          CP="build/apk/classes:$ANDROID_HOME/platforms/android-36/android.jar"
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
           mkdir -p build/gpu-tests
           javac --release 8 -Xlint:-options -cp "$CP" -d build/gpu-tests tests/android/GpuDriverTest.java
           java -cp "build/gpu-tests:$CP" dev.idroid.panel.GpuDriverTest
@@ -325,12 +353,16 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write   # to start the Issues workflow's look at what the release fixed
     steps:
       - uses: actions/download-artifact@v8
         with:
           pattern: iDroid-*   # the APK's, not ios's parts
           path: out
           merge-multiple: true
+      # A release this job publishes raises no release event (GitHub starts no workflow for
+      # what github.token does, except a dispatch), so it asks the Issues workflow itself. One
+      # a person published has raised that event already.
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -342,6 +374,8 @@ jobs:
           else
             gh release create "$TAG" out/*.apk --title "iDroid ${TAG#v}" --latest --generate-notes \
               --verify-tag
+            gh workflow run issues.yml --ref "${{ github.event.repository.default_branch }}" -f release_tag="$TAG" \
+              || echo "::warning::could not start the Issues workflow for $TAG"
           fi
 
   # A build of main as the beta: the APK first, then the name that says its version, so the

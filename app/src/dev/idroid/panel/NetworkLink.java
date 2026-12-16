@@ -4,7 +4,6 @@ package dev.idroid.panel;
 
 import android.content.Context;
 import android.net.ConnectivityManager;
-import android.os.Build;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
@@ -125,7 +124,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         }
     }
 
-    private static boolean privateDnsActive(LinkProperties properties) {
+    static boolean privateDnsActive(LinkProperties properties) {
         return Build.VERSION.SDK_INT >= 28
                 && (properties.getPrivateDnsServerName() != null || properties.isPrivateDnsActive());
     }

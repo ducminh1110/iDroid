@@ -630,6 +630,18 @@ static int needs_layout_copy(const VkWriteDescriptorSet* w) {
     return 0;
 }
 
+static VkDescriptorImageInfo* translate_descriptor_images(VkWriteDescriptorSet* write,
+                                                          VkDescriptorImageInfo* next) {
+    const VkDescriptorImageInfo* src = write->pImageInfo;
+    write->pImageInfo = next;
+    for (uint32_t j = 0; j < write->descriptorCount; j++, next++) {
+        *next = src[j];
+        if (is_new_layout(next->imageLayout))
+            next->imageLayout = layout_for(next->imageLayout, aspects_of(view_facts(next->imageView).format));
+    }
+    return next;
+}
+
 static void VKAPI_CALL UpdateDescriptorSets(VkDevice dev, uint32_t nw,
                                             const VkWriteDescriptorSet* w, uint32_t nc,
                                             const VkCopyDescriptorSet* c) {
@@ -637,8 +649,13 @@ static void VKAPI_CALL UpdateDescriptorSets(VkDevice dev, uint32_t nw,
     // Only image descriptors use imageLayout. Other descriptor types may leave
     // pImageInfo unspecified. Count just the arrays that need translating.
     size_t images_needed = 0;
-    for (uint32_t i = 0; i < nw; i++)
-        if (needs_layout_copy(&w[i])) images_needed += w[i].descriptorCount;
+    uint64_t translated = 0;
+    const int use_mask = nw <= 64;
+    for (uint32_t i = 0; i < nw; i++) {
+        if (!needs_layout_copy(&w[i])) continue;
+        images_needed += w[i].descriptorCount;
+        if (use_mask) translated |= UINT64_C(1) << i;
+    }
     if (!images_needed) {
         d->UpdateDescriptorSets(dev, nw, w, nc, c);
         return;
@@ -649,14 +666,17 @@ static void VKAPI_CALL UpdateDescriptorSets(VkDevice dev, uint32_t nw,
     VkDescriptorImageInfo* infos = images_needed <= 32 ? local_images : malloc(images_needed * sizeof *infos);
     memcpy(ws, w, nw * sizeof *ws);
     VkDescriptorImageInfo* next = infos;
-    for (uint32_t i = 0; i < nw; i++) {
-        if (!needs_layout_copy(&w[i])) continue;
-        ws[i].pImageInfo = next;
-        for (uint32_t j = 0; j < w[i].descriptorCount; j++, next++) {
-            *next = w[i].pImageInfo[j];
-            if (is_new_layout(next->imageLayout))
-                next->imageLayout = layout_for(next->imageLayout, aspects_of(view_facts(next->imageView).format));
+    if (use_mask) {
+        // The count pass already found these writes. Do not scan unchanged
+        // writes or their image arrays again on the way to the driver.
+        while (translated) {
+            unsigned i = (unsigned)__builtin_ctzll(translated);
+            translated &= translated - 1;
+            next = translate_descriptor_images(&ws[i], next);
         }
+    } else {
+        for (uint32_t i = 0; i < nw; i++)
+            if (needs_layout_copy(&w[i])) next = translate_descriptor_images(&ws[i], next);
     }
     d->UpdateDescriptorSets(dev, nw, ws, nc, c);
     if (infos != local_images) free(infos);

@@ -1,5 +1,8 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
+    <string name="net_lan">Local network</string>
+    <string name="net_lan_on">Allowed · Manage access in Android settings</string>
+    <string name="net_lan_off">Allow guest apps to connect to devices on your local network</string>
     <string name="net_check">Network diagnostics</string>
     <string name="net_check_detail">Check Android connectivity, guest DNS and HTTPS</string>
     <string name="net_host">Android · %s</string>
@@ -21,4 +24,7 @@
     <string name="net_skipped">Not tested</string>
     <string name="net_http">Connected, server returned a non-2xx status</string>
     <string name="net_tls">TLS or certificate error</string>
+    <string name="net_context">VPN · %1$s\nPrivate DNS · %2$s</string>
+    <string name="net_enabled">On</string>
+    <string name="net_disabled">Off</string>
 </resources>

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <!-- One overlay shape for alert dialogs and floating sheets (M3 extra-large corner). -->
+    <dimen name="overlay_corner">28dp</dimen>
+    <dimen name="dialog_padding_h">24dp</dimen>
+    <dimen name="dialog_title_size">22sp</dimen>
+    <dimen name="dialog_message_size">14sp</dimen>
+    <dimen name="dialog_button_size">14sp</dimen>
+    <dimen name="dialog_input_corner">12dp</dimen>
+</resources>

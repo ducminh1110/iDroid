@@ -1,0 +1,30 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="net_lan">Yerel ağ</string>
+    <string name="net_lan_on">İzin verildi · Erişimi Android ayarlarından yönetin</string>
+    <string name="net_lan_off">Konuk uygulamaların yerel ağınızdaki aygıtlara bağlanmasına izin verin</string>
+    <string name="net_check">Ağ tanılama</string>
+    <string name="net_check_detail">Android bağlantısını, konuk DNS\'ini ve HTTPS\'yi denetle</string>
+    <string name="net_host">Android · %s</string>
+    <string name="net_validated">İnternet doğrulandı</string>
+    <string name="net_unverified">İnternet doğrulanmadı</string>
+    <string name="net_unknown">Durum bilinmiyor</string>
+    <string name="net_offline">Etkin ağ yok</string>
+    <string name="net_consent">Konuk ağ henüz test edilmedi. %1$s içinde bir denetim çalıştırılsın mı? Arayüz denetlenir, example.com çözümlenir ve https://example.com/ adresine çerez, kimlik bilgisi veya dosya olmadan bir HTTPS HEAD isteği gönderilir. Site genel IP adresinizi görebilir.</string>
+    <string name="net_run">Denetimi çalıştır</string>
+    <string name="net_not_running">Konuk test edilmedi. Seçili sistemi başlatıp yeniden deneyin.</string>
+    <string name="net_unavailable">Konuk sonucu yok. Konuğun iDroid yardımcısının güncel sürümünü çalıştırdığını kontrol edin.</string>
+    <string name="net_in_progress">%s denetleniyor…</string>
+    <string name="net_busy">%s içinde önceki bir denetim hâlâ çalışıyor. Daha sonra yeniden deneyin.</string>
+    <string name="net_previous">Önceki denetim\n\n%s</string>
+    <string name="net_report">%1$s · example.com\nArayüz (en0 IPv4) · %2$s\nDNS · %3$s\nHTTPS · %4$s</string>
+    <string name="net_ok">Başarılı</string>
+    <string name="net_failed">Başarısız</string>
+    <string name="net_timeout">Zaman aşımı</string>
+    <string name="net_skipped">Test edilmedi</string>
+    <string name="net_http">Bağlandı, sunucu 2xx dışı bir durum döndürdü</string>
+    <string name="net_tls">TLS veya sertifika hatası</string>
+    <string name="net_context">VPN · %1$s\nÖzel DNS · %2$s</string>
+    <string name="net_enabled">Açık</string>
+    <string name="net_disabled">Kapalı</string>
+</resources>

@@ -30,7 +30,8 @@ app and links are structured, and where everything lives in the repository.
   Armv8.3 features (RCpc, JSCVT, PAuth), authenticated branches and loads
   are rewritten to plain forms (and `LDAPR` to `LDAR` when RCpc is absent); remaining
   unsupported instructions trap and are handled in software by `ikernel` (`isa_compat.cpp`,
-  experimental).
+  experimental). A shared-cache `pacga` that traps is rewritten to a branch into a stub
+  that computes the same keyed code without a signal ([pacga.md](pacga.md)).
 - **Hardware is described, not emulated.** The IOKit registry is generated from the phone's
   own device tree (`fwprep registry`). Without GPU acceleration, the display is a
   framebuffer service that Core Animation's software renderer draws into; touch, buttons,
@@ -137,8 +138,10 @@ and the phone's code patches (chosen by the cache's UUID; the functions are the 
   server at every change of the display's state and SpringBoard's backlight watchdog ends
   SpringBoard every 100 seconds. `fwprep registry` adds an `AppleARMBacklight` under the
   tree's `backlight` node where the node has an LCD's current table, with the brightness
-  range and calibration from the tree's own product values. The brightness the guest sets
-  goes nowhere: the host's screen has its own.
+  range and calibration from the tree's own product values. The phone publishes the same
+  virtual control on its OLED panel so CoreBrightness can track the slider. The last word
+  of IDPW carries its 16.16 position plus one (zero means unavailable). An opt-in setting
+  applies it to the iDroid window only, leaving Android system brightness alone.
 
 From the shell, boot an iPad's root with `ikernel` itself, as the app does:
 
@@ -164,7 +167,8 @@ presenting each swap's surface via `AHardwareBuffer` straight to the app's layer
 copy, at the screen's refresh rate. When the APK is built after `scripts/gpu-sources.sh` and
 `scripts/build-gpu.sh`, the app carries `libgpuhost.so`, `libreims_vgpu.so`,
 `libreims_vgpu_compile.so`, and `reims-graphics.bundle` and starts `gpu-host` automatically
-(`Gpu.java`); otherwise it falls back to CPU rendering.
+(`Gpu.java`). Where the host does not start, the app boots iOS on the CPU only if the user
+chose CPU rendering in the setup guide (`Gpu.cpuAllowed`).
 
 See [gpu/README.md](../gpu/README.md) for the GPU architecture, build/test instructions, and
 benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep dives.
@@ -174,11 +178,18 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
 `app/` (package `dev.idroid.panel`, plain Java + JNI, built without Gradle via
 `scripts/build-apk.sh`):
 
-- **Display & input (`PanelView.java`, `DisplayLink.java`, `PanelLink.java`).** Shows the
+- **Display & input (`PanelView.java`, `DisplayLink.java`, `PanelLink.java`, `OrientationLockSync.java`).** Shows the
   panel full-screen under Android's hidden system bars and around camera cutouts (sized as
   large as fits when aspect ratios differ). There are no on-screen hardware buttons:
   Android's volume keys map to iOS's volume keys, Android's ringer mode is the position of
-  iOS's ring/silent switch (silent or vibrate is silent), and with no lock screen the side
+  iOS's ring/silent switch (silent or vibrate is silent), Android's auto-rotate lock and
+  iOS's Control Center orientation lock stay synchronized through `idroid-installd`
+  (`/dev/idroid-orientation-lock` and `AXSpringBoardServer`, updating only the app window's
+  orientation without `WRITE_SETTINGS`; iPadOS locks the way SpringBoard faces, so a
+  tablet's lock is lifted first and set once SpringBoard faces the panel's way, after iOS
+  confirmed the lift and, when it is not upright, the panel has re-sent its orientation (again
+  if it went while the lock held), and iPadOS's own lock is put back
+  so after a respring and for an app process that finds iOS running), and with no lock screen the side
   button does not lock (tapping wakes the panel if iOS turns it off). Edge swipes forward
   directly to iOS (Home, Control Center); Android briefly overlays system bars when a swipe
   starts at an edge.
@@ -292,8 +303,10 @@ the app's network access:
 
 In launcher Settings for an iPhone or iPad, **Network diagnostics** first shows
 Android's validation and VPN state. Only **Run check** asks the running guest's
-`idroid-installd` to check IPv4 on `en0`, resolve `example.com.` and, on success,
-send a single HTTPS HEAD to `https://example.com/`. The session uses no cookies,
+`idroid-installd` to check IPv4 on `en0`, resolve `example.com.` with libc and
+send a single HTTPS HEAD to `https://example.com/` even if libc returns no address.
+URLSession can resolve independently. A lookup taking ten seconds or more still
+ends the check before HTTPS. The session uses no cookies,
 credentials or cache and declines redirects. The site can see the public source IP.
 The guest writes one status byte per stage to a fresh private file beside the
 root through `/dev/idroid-network-report`. The report contains no addresses.
@@ -309,12 +322,18 @@ and malformed names. A standalone guest does not run the system daemons.
 
 ## Host links (panel & audio)
 
-- **Panel link (`kernel/hostlink.h`).** A TCP socket on `127.0.0.1:27042` served by the
-  guest process owning the framebuffer (`backboardd`). Frames (when the picture changes, at
-  most 30 FPS on the CPU path), panel power state and the motion sensors' rates go out;
-  touches, button events and sensor samples come in. Serves multiple clients simultaneously
-  (both the Android app and `tools/panel.py`).
-- **Audio link.** A second TCP socket on `127.0.0.1:27043`. The driver in iOS's audio server
+- **Panel link (`kernel/hostlink.h`).** Served by the guest process owning the framebuffer
+  (`backboardd`). The app's system serves it on a Unix socket in the app's private
+  directory (`--panel-socket`, `files/panel.sock` for the phone), which only the app's own
+  processes can reach, and checks each client's user (`SO_PEERCRED`). A system booted from
+  the shell serves it on `127.0.0.1:27042` (`--panel-port`) for `tools/panel.py`; the app
+  passes `--panel-port 0`, as a TCP port on the loopback interface is open to every program
+  on the phone (#1521) and may be taken by another (#114). Frames (when the picture
+  changes, at most 30 FPS on the CPU path), panel power state and the motion sensors' rates
+  go out; touches, button events and sensor samples come in. Serves multiple clients
+  simultaneously.
+- **Audio link.** A second socket: `--audio-socket` (`files/audio.sock`), or TCP on the
+  port after the panel's (`127.0.0.1:27043`). The driver in iOS's audio server
   (`guest/audio/idroid_audio.c`: an `AudioServerPlugIn` exposing an output device named
   `Speaker`, matching the firmware's built-in speaker routing) writes each mixed cycle to
   `/dev/idroid-audio` (a synthetic device exposed by `ikernel`), which streams 16-bit stereo
@@ -334,7 +353,7 @@ and malformed names. A standalone guest does not run the system daemons.
 | `kernel/threads.cpp`, `kevent.cpp` | pthreads, the workqueue, semaphores; `kqueue`, `kevent`, workloops |
 | `kernel/proc.cpp`, `shm.cpp`, `vm.cpp`, `memobj.cpp` | processes; the shared arena and its locks; the guest address space; memory entries |
 | `kernel/iokit.cpp`, `iosurface.cpp`, `hostlink.cpp` | IOKit registry and user clients (framebuffer, HID, keybag); IOSurface; the panel link and the audio link |
-| `kernel/isa_compat.cpp`, `codesign.cpp`, `gpu.cpp` | software fallbacks for missing Armv8.3 instructions; code-signing stubs; GPU IOKit transport |
+| `kernel/isa_compat.cpp`, `pacga.cpp`, `codesign.cpp`, `gpu.cpp` | software fallbacks for missing Armv8.3 instructions (and the stubs that replace a trapping `pacga`); code-signing stubs; GPU IOKit transport |
 | `kernel/gen/` | trap and MIG routine names, generated from XNU's tables (`tools/gen_*_names.py`) |
 | `fw/` | `isa_census.py` (which instructions the firmware's cache uses) |
 | `tools/fwprep/` | firmware preparation (Go), on device and host alike: AEA/APFS extraction, shared cache (`cache.go`), IOKit registry (`registry.go`), Data volume (`data.go`), launchd job cache (`launchd.go`); built by `scripts/build-fwprep.sh` |

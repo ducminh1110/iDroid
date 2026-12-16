@@ -126,7 +126,7 @@ func applyLocale(root string, want localeSettings) error {
 		kbs := append([]any{}, have...)
 		for _, k := range want.Keyboards {
 			found := false
-			for _, h := range have {
+			for _, h := range kbs {
 				if hs, ok := h.(string); ok && (hs == k || strings.HasPrefix(hs, k+"@")) {
 					found = true
 					break

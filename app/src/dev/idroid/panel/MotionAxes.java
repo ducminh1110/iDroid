@@ -21,6 +21,10 @@ final class MotionAxes {
 
     private MotionAxes() { }
 
+    static int portraitRotation(int physicalWidth, int physicalHeight) {
+        return physicalWidth > physicalHeight ? ROTATION_270 : ROTATION_0;
+    }
+
     /** Screen-frame X component from natural sensor (x, y) at `rotation` (Surface.ROTATION_*). */
     static float remapX(int rotation, float x, float y) {
         switch (rotation) {

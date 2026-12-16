@@ -1,0 +1,1050 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weishu <twsxtd@gmail.com>
+Date: Thu, 10 Dec 2026 20:20:20 +0800
+Subject: [PATCH] RGB10A8_2P_XR10's alpha plane is fetched through an input
+ attachment
+
+Core Animation renders translucent wide-colour layers into [RGB10A8_2P_XR10, RGBA16Float,
+R32Float] and reads color(0) with its alpha plane. Without
+VK_EXT_attachment_feedback_loop_layout the own inputs form now takes a second plane whose
+attachment index is below IN_PLACE_COLORS as an input attachment in the general layout, read by
+subpassLoad. A pipeline that compiles with own inputs alone has no bare variant
+(Draws::needs_own_inputs), and its draws in a pass without inputs are refused.
+
+Check both planes after a draw into a render-only surface. On Adreno 840,
+both the rounded and padded row pitches take input attachments and the
+fetch reads each texel's alpha. A pass without the two inputs must still
+refuse the draw and leave the surface unchanged.
+
+iDroid: 51a400f (#128)
+Upstream-Status: Pending
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/pass.rs       |  14 ++-
+ crates/metal2vulkan-runtime/src/render.rs     |  83 ++++++++++---
+ .../src/render_encoder.rs                     |  46 +++++--
+ .../metal2vulkan-runtime/src/render_pass.rs   |  21 ++--
+ .../src/tests/indirect.rs                     |   1 +
+ .../src/tests/render_pass.rs                  |   4 +-
+ .../src/tests/two_plane_targets.rs            | 114 +++++++++---------
+ crates/metal2vulkan-runtime/src/texture.rs    |  57 ++++++---
+ .../metal2vulkan/src/lower/fragment/color.rs  |  62 +++++++---
+ .../metal2vulkan/src/pipeline/color_writes.rs |  44 ++++---
+ .../src/pipeline/extended_blend/tests.rs      |  22 ++--
+ .../metal2vulkan/src/tests/engine_fragment.rs |  61 ++++++++++
+ 12 files changed, 370 insertions(+), 159 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 1d9357c512dd98dce5564751f56cdf49a1031eaf..869e2099f40ff1cb5fb7c485907ad7598eae8e04 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1419,8 +1419,12 @@ impl Pass {
+                     if texture.emulation() == FormatEmulation::ExtendedRangeUnorm =>
+                 {
+                     vk::ClearValue {
+-                        color: clear_color(pf, texture.emulation(), ClearColor::new(0.0, 0.0, 0.0, 0.0))
+-                            .unwrap_or_default(),
++                        color: clear_color(
++                            pf,
++                            texture.emulation(),
++                            ClearColor::new(0.0, 0.0, 0.0, 0.0),
++                        )
++                        .unwrap_or_default(),
+                     }
+                 }
+                 LoadAction::Load | LoadAction::DontCare => vk::ClearValue::default(),
+@@ -1691,6 +1695,12 @@ impl Pass {
+                 t.layout = vk::ImageLayout::GENERAL;
+             }
+         }
++        let metal = self.colors.len();
++        for (j, t) in self.planes.iter_mut().enumerate() {
++            if metal + j < bound && crate::render_pass::own_input(t) {
++                t.layout = vk::ImageLayout::GENERAL;
++            }
++        }
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 3da40ff9b4f80fd4a3c82b77aec54154bf5f2707..e36a580609b624c9f3daa31e39f3df75e8fd6759 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -430,6 +430,10 @@ pub(crate) struct Draws {
+     /// (`crate::pipeline::reads_input_attachments`): the content's pipelines are made with the
+     /// device's layout of them, and a draw of it binds its pass's set 3 first.
+     pub(crate) inputs: bool,
++    /// Whether this content only compiles with input attachments (e.g. an `RGB10A8_2P_XR10`
++    /// alpha-plane framebuffer fetch on a device without `VK_EXT_attachment_feedback_loop_layout`)
++    /// and therefore has no `bare` no-inputs variant: draws of a no-inputs pass are refused.
++    pub(crate) needs_own_inputs: bool,
+     /// Whether a function writes through an address that is not one of its slots.
+     pub(crate) writes_unbound: bool,
+     /// Whether a function may reach a texture through its storage image through something other
+@@ -1954,6 +1958,7 @@ fn draws(
+         handle_float_images: translated.handle_float_images,
+         planes: reads_second_planes(&pipeline.layout.sets),
+         inputs: reads_input_attachments(&pipeline.layout.sets),
++        needs_own_inputs: false,
+         writes_unbound: translated.writes_unbound_resources,
+         unbound_storage: translated.unbound_storage_textures,
+         reaches_unbound: translated.reaches_unbound_handles,
+@@ -2367,6 +2372,26 @@ struct Content {
+     mesh: Option<MeshThreads>,
+ }
+ 
++/// Whether `error` is the translator refusing a `bare` (no-inputs) lowering because an
++/// `RGB10A8_2P_XR10` alpha-plane framebuffer fetch needs `VK_EXT_attachment_feedback_loop_layout`
++/// without input attachments: the own-inputs lowering already lowered it through set 3's input
++/// attachments, so the content keeps its own-inputs form alone (`Draws::needs_own_inputs`).
++fn is_in_place_plane_fetch_refusal(error: &Error) -> bool {
++    let Error::Translation { error: inner, .. } = error else {
++        return false;
++    };
++    let metal2vulkan::error::Error::Unsupported(u) = inner else {
++        return false;
++    };
++    u.feature == metal2vulkan::error::Feature::FramebufferFetch
++        && u.needs
++            == metal2vulkan::error::Needs::AnyOf(vec![vec![
++                metal2vulkan::error::Capability::Feature(
++                    metal2vulkan::device::VkFeature::AttachmentFeedbackLoopLayout,
++                ),
++            ]])
++}
++
+ impl RenderCompiled {
+     /// The translation of `lowered`, a descriptor whose `Function` stages are lowered
+     /// ([`lower_stages`], [`recorded`]) for `content` ([`content`](Self::content)), its fragment
+@@ -2388,13 +2413,16 @@ impl RenderCompiled {
+         })
+         .map_err(Error::translation)?;
+         let bare = match !core.feedback_loop && reads_input_attachments(&pipeline.layout.sets) {
+-            true => {
+-                let bare = bare()?;
+-                let compiled = translating(core, of, || {
+-                    translator.compile_render_pipeline(&bare, budget)
+-                });
+-                Some(compiled.map_err(Error::translation)?)
+-            }
++            true => match bare() {
++                Ok(bare) => {
++                    let compiled = translating(core, of, || {
++                        translator.compile_render_pipeline(&bare, budget)
++                    });
++                    Some(compiled.map_err(Error::translation)?)
++                }
++                Err(error) if is_in_place_plane_fetch_refusal(&error) => None,
++                Err(error) => return Err(error),
++            },
+             false => None,
+         };
+         // Metal makes no pipeline of a vertex function that writes `[[point_size]]` under the line
+@@ -2496,7 +2524,7 @@ impl RenderCompiled {
+             .supports_non_zero_first_instance;
+         let window = translator.profile().push_window();
+         let window = (nonzero_first_instance, window);
+-        let (draws, (numbered, constexprs)) =
++        let (mut draws, (numbered, constexprs)) =
+             draws(pipeline, window, content.made_for.0, mesh.is_some())?;
+         // Set 2 is in a pipeline's layout only on a device that holds its layout, whose profile
+         // makes such a texture.
+@@ -2576,20 +2604,35 @@ impl RenderCompiled {
+             let pass = passes.compat(core, &fixed.form(), true)?;
+             let bare_pass = passes.compat(core, &fixed.form(), false)?;
+             let twin = words.is_some();
+-            let modules = match (draws.inputs, bare) {
+-                (false, _) => None,
+-                (true, Some(bare)) => {
+-                    Some(Bare::modules(core, bare, &draws, (window, twin), &content)?)
++            let bare = match (draws.inputs, bare) {
++                (true, None) => {
++                    // The fragment stage requires in-place input attachments (no `bare` variant
++                    // exists without `VK_EXT_attachment_feedback_loop_layout`); draws on a
++                    // no-inputs pass are refused at encode time.
++                    draws.needs_own_inputs = true;
++                    None
++                }
++                (inputs_used, bare_pipe) => {
++                    let modules = match (inputs_used, bare_pipe) {
++                        (false, _) => None,
++                        (true, Some(bare_pipe)) => Some(Bare::modules(
++                            core,
++                            bare_pipe,
++                            &draws,
++                            (window, twin),
++                            &content,
++                        )?),
++                        (true, None) => unreachable!(),
++                    };
++                    Some(Box::new(Bare {
++                        pass: bare_pass,
++                        modules,
++                        cells: Cells::default(),
++                        word_cells: Cells::default(),
++                    }))
+                 }
+-                (true, None) => return Err(draw_input(DrawInputCause::DescriptorSet)),
+-            };
+-            let bare = Bare {
+-                pass: bare_pass,
+-                modules,
+-                cells: Cells::default(),
+-                word_cells: Cells::default(),
+             };
+-            Ok((Some(pass), Some(Box::new(bare))))
++            Ok((Some(pass), bare))
+         })();
+         let (pass, bare) = match made {
+             Ok(made) => made,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index d0aa423e68b2be75d16c7a33e9d44fcea19eb150..19aa0ef3df9e5bdf1e4fdb79b9f90bee6ed70fe4 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3052,10 +3052,10 @@ impl RenderCommandEncoder {
+             .expect("an encoder holds its command buffer's recording until it ends");
+         if self.inputs.is_none() {
+             let set = building.input_set(core)?;
+-            // Binding `c` the view of colour `c` where the pass renders it as its own input, in
+-            // the general layout it renders it in; the others stay unwritten, as no read takes
+-            // them (a partially bound binding).
+-            let infos: Vec<(u32, [vk::DescriptorImageInfo; 1])> = (self.pass.colors.iter())
++            // Binding `c` the view of colour `c` (including second planes below `IN_PLACE_COLORS`)
++            // where the pass renders it as its own input, in the general layout it renders it in;
++            // the others stay unwritten, as no read takes them (a partially bound binding).
++            let mut infos: Vec<(u32, [vk::DescriptorImageInfo; 1])> = (self.pass.colors.iter())
+                 .take(IN_PLACE_COLORS as usize)
+                 .enumerate()
+                 .filter_map(|(color, t)| {
+@@ -3066,6 +3066,18 @@ impl RenderCommandEncoder {
+                     Some((color as u32, [info]))
+                 })
+                 .collect();
++            let metal = self.pass.colors.len();
++            for (j, t) in self.pass.planes.iter().enumerate() {
++                if metal + j >= IN_PLACE_COLORS as usize {
++                    break;
++                }
++                if crate::render_pass::own_input(t) {
++                    let info = vk::DescriptorImageInfo::default()
++                        .image_view(t.attachment.view)
++                        .image_layout(vk::ImageLayout::GENERAL);
++                    infos.push(((metal + j) as u32, [info]));
++                }
++            }
+             let writes: Vec<vk::WriteDescriptorSet> = (infos.iter())
+                 .map(|(color, info)| {
+                     vk::WriteDescriptorSet::default()
+@@ -5224,6 +5236,11 @@ impl RenderCommandEncoder {
+                 .texture(slot)
+                 .is_some_and(|t| t.held_as_words())
+         });
++        if !self.own_inputs() && draws.needs_own_inputs {
++            return Err(Error::Unsupported(Gap::Draw {
++                kind: DrawKind::FetchedAttachment,
++            }));
++        }
+         let pipeline = compiled.pipeline(topology, self.raster, words, self.own_inputs())?;
+         let shapes = indirect.shapes(
+             &self.core,
+@@ -5405,6 +5422,9 @@ impl RenderCommandEncoder {
+                     kind: DrawKind::FetchedAttachment,
+                 }))
+             };
++            if !self.own_inputs() && draws.needs_own_inputs {
++                return fetched();
++            }
+             let Some(target) = (self.pass.colors.get(color as usize)).and_then(Option::as_ref)
+             else {
+                 return fetched();
+@@ -5412,11 +5432,19 @@ impl RenderCommandEncoder {
+             // Without the loop, a colour the pass renders as its own input attachment, which the
+             // function reads through that input where its word says so, is read in place: where
+             // its image holds the format itself, so the input, an attachment view, reads what the
+-            // element reads (or its alpha in red, which the read moves to alpha). On a device with
+-            // coherent tile-image reads (`Core::tile_image_color_read`), a colour attachment the
+-            // pass renders itself, not through a stand-in, of one plane, is read so through its
+-            // tile image, which needs no usage and no layout of its image.
++            // element reads (or its alpha in red, which the read moves to alpha, or `BGR10_XR` /
++            // `RGB10A8_2P_XR10`'s identity-ordered 10-bit UNORM codes, with `RGB10A8_2P_XR10`'s
++            // alpha plane read from its own input attachment).
++            // A supported tile image can also supply the value without a layout change.
+             let held = target.texture.emulation();
++            let pf = target.texture.descriptor().pixel_format;
++            let in_place_emulation =
++                matches!(held, FormatEmulation::Direct | FormatEmulation::AlphaInRed)
++                    || (held == FormatEmulation::ExtendedRangeUnorm
++                        && matches!(
++                            pf,
++                            crate::PixelFormat::BGR10XR | crate::PixelFormat::RGB10A82PXR10
++                        ));
+             let in_place_pass = (self.own_inputs() && crate::render_pass::own_input(target))
+                 || (self.core.tile_image_color_read
+                     && target.stand_in.is_none()
+@@ -5424,7 +5452,7 @@ impl RenderCommandEncoder {
+                     && draws.planes_fetched.binary_search(&color).is_err());
+             if in_place_pass
+                 && draws.in_place_colors.binary_search(&color).is_ok()
+-                && matches!(held, FormatEmulation::Direct | FormatEmulation::AlphaInRed)
++                && in_place_emulation
+             {
+                 found.in_place.colors.push(color);
+                 continue;
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 3eb5b666a524d5f898a094713ad1ebd74f49f35e..42a296fdd1664e8ac4f91939f4b2a60829e3e619 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -167,8 +167,7 @@ impl Shape {
+                 })
+             })
+             .collect();
+-        let metal = form.colors.len() - form.planes;
+-        let inputs = inputs.then(|| colors[..metal.min(IN_PLACE_COLORS as usize)].to_vec());
++        let inputs = inputs.then(|| colors[..colors.len().min(IN_PLACE_COLORS as usize)].to_vec());
+         let format = match form.depth {
+             vk::Format::UNDEFINED => form.stencil,
+             depth => depth,
+@@ -690,12 +689,16 @@ pub(crate) fn own_input(t: &Target) -> bool {
+         && t.attachment.input()
+ }
+ 
+-/// Whether `pass` renders through the own inputs form: each colour attachment it attaches below
+-/// [`IN_PLACE_COLORS`] is its own input ([`own_input`]).
++/// Whether `pass` renders through the own inputs form: each colour attachment (including any
++/// second plane) below [`IN_PLACE_COLORS`] is its own input ([`own_input`]).
+ pub(crate) fn own_inputs(pass: &Pass) -> bool {
+-    (pass.colors.iter().take(IN_PLACE_COLORS as usize))
+-        .flatten()
+-        .all(own_input)
++    let bound = IN_PLACE_COLORS as usize;
++    let metal = pass.colors.len();
++    let colors_ok = (pass.colors.iter().take(bound)).flatten().all(own_input);
++    let planes_ok = (pass.planes.iter().enumerate())
++        .take_while(|&(j, _)| metal + j < bound)
++        .all(|(_, t)| own_input(t));
++    colors_ok && planes_ok
+ }
+ 
+ /// What a pass's begins name: its render pass object, and the twin that loads every attachment,
+@@ -942,9 +945,9 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+             stencil_resolve.map_or(vk::ResolveModeFlags::NONE, |r| r.mode),
+         )
+     });
+-    // Of the own inputs form, each colour attachment below the bound is its own input.
++    // Of the own inputs form, each colour attachment (and second plane) below the bound is its own input.
+     let inputs = own_inputs(pass);
+-    let bound = metal.min(IN_PLACE_COLORS as usize);
++    let bound = colors.len().min(IN_PLACE_COLORS as usize);
+     let input_refs = inputs.then(|| colors[..bound].to_vec());
+     let mut kept = lock(&passes.kept);
+     let shape = Shape {
+diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+index be8d83b2a7adf39391e7eb7a1987df1e1e04211e..c3063723f60a5bf4141025cebe58f2b47ed2fe26 100644
+--- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
++++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+@@ -114,6 +114,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+         handle_float_images: false,
+         planes: false,
+         inputs: false,
++        needs_own_inputs: false,
+         writes_unbound: false,
+         unbound_storage: false,
+         reaches_unbound: false,
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index 4dc15755e5585fb43011e92bc9986fdfb4126344..4d58e16d4b4a2f24a9144d4e4f7eb3bcf676f2f5 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -64,10 +64,10 @@ fn the_own_inputs_form_takes_each_colour_below_four_as_its_own_input() {
+     let (_, inputs) = own.references();
+     assert!(inputs == Some(vec![each(A), None, each(B), each(A)]));
+     assert!(own.inputs_are_colors());
+-    // Two colours and a plane: the plane is no input.
++    // Two colours and a plane: the plane below `IN_PLACE_COLORS` is its own input too.
+     let (_, inputs) =
+         Shape::of(&form(&[A, B, vk::Format::R8_UNORM], 1, NONE, NONE), true).references();
+-    assert!(inputs == Some(vec![each(A), each(B)]));
++    assert!(inputs == Some(vec![each(A), each(B), each(vk::Format::R8_UNORM)]));
+     // No colour: no input, the form still its own.
+     let (_, inputs) = Shape::of(&form(&[], 0, D, NONE), true).references();
+     assert!(inputs == Some(Vec::new()));
+diff --git a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
+index 85fc08d9902d4d67797e474169589aeeea8412fe..740199c44615c96627b96c54ac0f49c6eb033948 100644
+--- a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
++++ b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
+@@ -30,10 +30,9 @@
+ //!   each plane so, with nothing copied, and elsewhere with its copies counted;
+ //! - such a texture of render-target usage alone, which shaders do not read, is no element of set
+ //!   2: a kernel a guest gives it to anyway is refused at a slot that reads it
+-//!   (`Refusal::TextureUsageAtSlot`) and reads the null elements through a handle, and a fragment
+-//!   function's read of its alpha (`[[color(n)]]`) is refused, at the draw on a device with the
+-//!   attachment feedback loop (`Gap::Draw` of `FetchedAttachment`) and at the state's make on one
+-//!   without it;
++//!   (`Refusal::TextureUsageAtSlot`) and reads the null elements through a handle. A fragment
++//!   function reads the alpha through an input attachment where the pass takes both planes as
++//!   inputs. Otherwise the draw is refused (`Gap::Draw` of `FetchedAttachment`).
+ //! - no texture or view of the `_sRGB` twins inside the translator's extended-range format range,
+ //!   `RGB10A8_2P_XR10_sRGB` and `BGRA10_XR_sRGB`, is made, so no word names either.
+ //!
+@@ -47,7 +46,6 @@ mod on_device {
+     use crate::tests::command::on_device::each_device;
+     use crate::tests::draw::on_device::{library, read, run, state, Buffers, SIDE};
+     use crate::tests::labels::Label;
+-    use crate::tests::no_constexpr_samplers;
+     use crate::texture::TextureObject;
+     use crate::{
+         BufferLayout, ClearColor, ColorAttachmentDescriptor, ComputePipelineDescriptor, Device,
+@@ -58,7 +56,6 @@ mod on_device {
+         TextureSwizzleChannels, TextureType, TextureUsage,
+     };
+     use ash::vk::Handle;
+-    use metal2vulkan::error::Feature;
+     use metal2vulkan::metal::format::ExtendedRange;
+     use metal2vulkan::metal::BlendFactor;
+     use metal2vulkan_devtools::{engine_dir, fixtures_dir};
+@@ -954,13 +951,13 @@ mod on_device {
+     /// plane's rows at the device's linear row rounding for its format, in place where the
+     /// device's linear image lies there, or, where `apart`, one rounding past it, which every
+     /// device holds in an image of its own (`OverCause::Pitch`, asserted); the second plane at its
+-    /// linear image's memory alignment. The buffer, and the texture.
++    /// linear image's memory alignment. Returns the buffer, texture, plane offsets and pitches.
+     fn surface_texture(
+         name: &str,
+         device: &Device,
+         usage: TextureUsage,
+         (index, apart): (u32, bool),
+-    ) -> (crate::Buffer, Texture) {
++    ) -> (crate::Buffer, Texture, [u64; 2], [u64; 2]) {
+         use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
+         let align = |format| {
+             (device.minimum_linear_texture_alignment(format))
+@@ -1003,7 +1000,7 @@ mod on_device {
+                 "{name}: a plane one rounding past its pitch is in place"
+             );
+         }
+-        (buffer, texture)
++        (buffer, texture, at, rows)
+     }
+ 
+     /// The forms of [`surface_texture`]'s planes, each at a texture index of its own: in place
+@@ -1059,7 +1056,7 @@ mod on_device {
+             // reaches a texture through a handle then reads set 2 there.
+             let planed = || device.counters().gauges().two_plane_textures;
+             let unplaned = planed();
+-            let (read_buffer, readable) = surface_texture(name, &device, TARGET, (3, false));
++            let (read_buffer, readable, ..) = surface_texture(name, &device, TARGET, (3, false));
+             assert_eq!(
+                 planed(),
+                 unplaned + 1,
+@@ -1070,7 +1067,7 @@ mod on_device {
+             let mut buffers = Buffers::new(&device);
+             for form in FORMS {
+                 let before = planed();
+-                let (buffer, surfaced) =
++                let (buffer, surfaced, ..) =
+                     surface_texture(name, &device, TextureUsage::RENDER_TARGET, form);
+                 assert_eq!(
+                     planed(),
+@@ -1142,19 +1139,12 @@ mod on_device {
+         });
+     }
+ 
+-    /// A fragment function that reads its `RGB10A8_2P_XR10` colour 0 whole (`exf_fetch_blend`,
+-    /// whose alpha lane the translator reads from the attachment's alpha plane through its set-2
+-    /// element, `PushField::FetchedPlane`), in a pass into a surface's texture of the format of
+-    /// render-target usage alone, in each of [`FORMS`] ([`surface_texture`]). That alpha plane, a
+-    /// texture over the surface's second plane, is never at home in the attachment feedback
+-    /// layout, the only layout the read takes a plane in, so the read takes no route: a device
+-    /// with the loop makes the state and refuses the draw (`Gap::Draw` of `FetchedAttachment`),
+-    /// the pass then ending and its command buffer completing; a device without it refuses the
+-    /// state at its make (`Feature::FramebufferFetch`, needing
+-    /// `VkFeature::AttachmentFeedbackLoopLayout`). Under the validation layer, a job's
+-    /// synchronization validation among it, neither raises a message.
++    /// `exf_fetch_blend` averages the loaded texel with `(position.xy, 1, -0.5)`.
++    /// A render-only surface has no sampled alpha plane. It can still fetch both planes
++    /// in place where the pass can use both as input attachments. Check both row pitches,
++    /// including the surface whose images require copies.
+     #[test]
+-    fn every_device_refuses_a_read_of_a_surface_s_two_plane_target_s_alpha() {
++    fn every_device_fetches_a_surface_s_two_plane_alpha_only_through_its_own_inputs() {
+         let Some(groups) = library(&engine_dir().join("color_groups.ll")) else {
+             return;
+         };
+@@ -1171,31 +1161,15 @@ mod on_device {
+         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(TWO));
+         each_device(Label::TwoPlaneSurfaceFetch, |name, _, device| {
+             let looped = device.core().feedback_loop;
+-            let state = match device.new_render_pipeline_state(&d, no_constexpr_samplers) {
+-                Ok(state) => state,
+-                Err(Error::Translation {
+-                    error: metal2vulkan::error::Error::Unsupported(u),
+-                    ..
+-                }) if !looped => {
+-                    assert_eq!(u.feature, Feature::FramebufferFetch, "{name}: {u:?}");
+-                    println!(
+-                        "two_plane_surface_fetch: {name}: no attachment feedback loop: the state \
+-                         that reads an RGB10A8_2P_XR10 colour's alpha is refused: {u:?}"
+-                    );
+-                    return;
+-                }
+-                Err(error) => panic!("{name}: {error}"),
+-            };
+-            assert!(
+-                looped,
+-                "{name}: a state that reads an alpha plane, made without the loop"
+-            );
++            let state = state(name, &device, &d);
+             let _textures = (device.grant_indices(IndexClass::Texture, 1, 2))
+                 .unwrap_or_else(|e| panic!("{name}: {e}"));
+             let queue = device.new_command_queue(1).expect("a queue");
+             for form in FORMS {
+-                let (buffer, surfaced) =
++                let (buffer, surfaced, at, rows) =
+                     surface_texture(name, &device, TextureUsage::RENDER_TARGET, form);
++                let alpha = surfaced.object().alpha_plane().expect("its alpha plane");
++                let inputs = !looped && surfaced.takes_input() && alpha.takes_input();
+                 let command_buffer = queue.command_buffer().expect("a command buffer");
+                 let mut encoder = (command_buffer
+                     .render_command_encoder(&pass(&[Some(&surfaced)], None)))
+@@ -1203,24 +1177,46 @@ mod on_device {
+                 (encoder.set_render_pipeline_state(&state))
+                     .unwrap_or_else(|e| panic!("{name}: {e}"));
+                 let drew = encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0);
+-                assert!(
+-                    matches!(
+-                        drew,
+-                        Err(Error::Unsupported(Gap::Draw {
+-                            kind: DrawKind::FetchedAttachment
+-                        }))
+-                    ),
+-                    "{name}: {form:?}: the draw that reads the alpha of a surface's two-plane \
+-                     texture: {drew:?}"
+-                );
++                if inputs {
++                    drew.unwrap_or_else(|e| panic!("{name}: {form:?}: fetch: {e}"));
++                } else {
++                    assert!(
++                        matches!(
++                            drew,
++                            Err(Error::Unsupported(Gap::Draw {
++                                kind: DrawKind::FetchedAttachment
++                            }))
++                        ),
++                        "{name}: {form:?}: a fetch without two inputs: {drew:?}"
++                    );
++                }
+                 encoder.end_encoding();
+                 run(name, &command_buffer);
+-                println!(
+-                    "two_plane_surface_fetch: {name}: planes apart from their pitch {}: the draw \
+-                     that reads the alpha of a surface's RGB10A8_2P_XR10 texture of RenderTarget \
+-                     usage alone is refused: {drew:?}",
+-                    form.1
+-                );
++                let (words, bytes) = surface_planes(&buffer, at, rows);
++                for (i, &byte) in bytes.iter().enumerate() {
++                    let (x, y) = (i as u32 % SIDE, i as u32 / SIDE);
++                    let (initial, a) = surface_texel(x, y);
++                    let (d, _) = word(&initial.to_le_bytes(), 0);
++                    let (color, top) = word(&words, i);
++                    assert_eq!(top, 0, "{name}: {form:?}: high bits at ({x}, {y})");
++                    let got = (color, u32::from(byte));
++                    if inputs {
++                        let [r, g, b] = d.map(|c| (c as f32 - 384.0) / 510.0);
++                        let want = codes([
++                            (x as f32 + 0.5 + r) * 0.5,
++                            (y as f32 + 0.5 + g) * 0.5,
++                            (1.0 + b) * 0.5,
++                            (f32::from(a) / 255.0 - 0.5) * 0.5,
++                        ]);
++                        assert!(
++                            near(got, want),
++                            "{name}: {form:?}: ({x}, {y}): {got:?} vs {want:?}"
++                        );
++                    } else {
++                        assert_eq!(got, (d, u32::from(a)), "{name}: {form:?}: ({x}, {y})");
++                    }
++                }
++                println!("two_plane_surface_fetch: {name}: {form:?}: own inputs {inputs}, both planes checked");
+                 drop((command_buffer, surfaced, buffer));
+             }
+             drop((state, queue));
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index eddecf7e28e8dddba2dafa3523b428e52f1abe30..05082d94a03c5df95111e638b8abb2019dc32d83 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2946,6 +2946,11 @@ pub(crate) struct Plan {
+     /// query makes the plane with the sampled and feedback usages at the texture's extent
+     /// ([`planned`]).
+     plane_loop: bool,
++    /// Without the feedback loop, the second plane of a texture a pass renders (`RGB10A8_2P_XR10`'s
++    /// alpha plane) takes the input attachment usage where the device's image format query makes it
++    /// so at the texture's extent ([`Plan::second_plane`]), so a render pass object of the own
++    /// inputs form takes it as its own input attachment too (`crate::render_pass`).
++    plane_inputs: bool,
+ }
+ 
+ impl Plan {
+@@ -3020,6 +3025,8 @@ impl Plan {
+             linear_resolves: false,
+             linear_loop: false,
+             linear_inputs: false,
++            plane_loop: false,
++            plane_inputs: false,
+             view_formats: self.view_formats.clone(),
+             ..*self
+         }
+@@ -3036,6 +3043,8 @@ impl Plan {
+             linear_resolves: false,
+             linear_loop: false,
+             linear_inputs: false,
++            plane_loop: false,
++            plane_inputs: false,
+             ..self.unextended()
+         }
+     }
+@@ -3052,6 +3061,7 @@ impl Plan {
+     fn second_plane(&self, format: vk::Format, components: vk::ComponentMapping) -> Plan {
+         let render = self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
+         let looped = render && self.plane_loop;
++        let inputs = render && self.plane_inputs;
+         let sampled = self.read || looped;
+         let mut usage = vk::ImageUsageFlags::TRANSFER_DST;
+         if sampled {
+@@ -3063,6 +3073,9 @@ impl Plan {
+         if looped {
+             usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
+         }
++        if inputs {
++            usage |= vk::ImageUsageFlags::INPUT_ATTACHMENT;
++        }
+         Plan {
+             format,
+             usage,
+@@ -3071,10 +3084,11 @@ impl Plan {
+             storage: false,
+             alias: None,
+             storage_reads: false,
+-            home: match (looped, self.read) {
+-                (true, _) => vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+-                (false, true) => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+-                (false, false) => vk::ImageLayout::ATTACHMENT_OPTIMAL,
++            home: match (looped, self.read, inputs) {
++                (true, _, _) => vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
++                (false, true, _) => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++                (false, false, true) => vk::ImageLayout::GENERAL,
++                (false, false, false) => vk::ImageLayout::ATTACHMENT_OPTIMAL,
+             },
+             extended: false,
+             attachment_word: None,
+@@ -3089,6 +3103,8 @@ impl Plan {
+             linear_resolves: false,
+             linear_loop: false,
+             linear_inputs: false,
++            plane_loop: false,
++            plane_inputs: false,
+             ..*self
+         }
+     }
+@@ -3228,6 +3244,7 @@ impl Plan {
+             linear_loop,
+             linear_inputs,
+             plane_loop,
++            plane_inputs,
+         } = self;
+         let mapping = |m: &vk::ComponentMapping| [m.r, m.g, m.b, m.a];
+         let sampled_of = |s: &Option<(vk::ComponentMapping, vk::ImageAspectFlags)>| {
+@@ -3263,6 +3280,7 @@ impl Plan {
+             ("linear_loop", *linear_loop == asked.linear_loop),
+             ("linear_inputs", *linear_inputs == asked.linear_inputs),
+             ("plane_loop", *plane_loop == asked.plane_loop),
++            ("plane_inputs", *plane_inputs == asked.plane_inputs),
+         ];
+         let differ: Vec<&str> = (fields.iter())
+             .filter(|(_, same)| !same)
+@@ -4330,22 +4348,30 @@ fn planned(
+     plan.attachment_reads = attachment_reads;
+     plan.cube = cube;
+     plan.resolves = resolves;
++    let plane_fits = |second: Plan| {
++        let query = crate::facts::ImageQuery {
++            format: second.format,
++            ty: shape.image_type,
++            tiling: vk::ImageTiling::OPTIMAL,
++            usage: second.usage,
++            flags: second.flags(shape),
++            view_formats: Vec::new(),
++        };
++        fits(&ask(&query))
++    };
+     // The second plane of a render target whose own image reads attachments through the loop is
+     // at home in the feedback layout, where the device's image format query makes it so at the
+     // texture's extent (`Plan::plane_loop`).
+     if attachment_reads && looped {
+         plan.plane_loop = true;
+-        if let Some(second) = plan.second_of(d) {
+-            let query = crate::facts::ImageQuery {
+-                format: second.format,
+-                ty: shape.image_type,
+-                tiling: vk::ImageTiling::OPTIMAL,
+-                usage: second.usage,
+-                flags: second.flags(shape),
+-                view_formats: Vec::new(),
+-            };
+-            plan.plane_loop = fits(&ask(&query));
+-        }
++        plan.plane_loop = plan.second_of(d).is_none_or(plane_fits);
++    }
++    // Without the loop, the second plane of a colour render target takes the input attachment
++    // usage where the device's image format query makes it so at the texture's extent
++    // (`Plan::plane_inputs`), so an own-inputs render pass can read it in place via `subpassLoad`.
++    if !core.feedback_loop && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
++        plan.plane_inputs = true;
++        plan.plane_inputs = plan.second_of(d).is_some_and(plane_fits);
+     }
+     if !plan.read && !attachment_reads {
+         plan.sampled = None;
+@@ -4739,6 +4765,7 @@ fn form(
+         linear_loop: false,
+         linear_inputs: false,
+         plane_loop: false,
++        plane_inputs: false,
+     })
+ }
+ 
+diff --git a/crates/metal2vulkan/src/lower/fragment/color.rs b/crates/metal2vulkan/src/lower/fragment/color.rs
+index ba04e32e446e7690f6ae61e91f70ce21299bb612..7ff3284cfb8eed586d7840bbc5397f746de2a180 100644
+--- a/crates/metal2vulkan/src/lower/fragment/color.rs
++++ b/crates/metal2vulkan/src/lower/fragment/color.rs
+@@ -116,6 +116,10 @@ pub struct ColorInput {
+     /// The read takes its alpha lane from the attachment's alpha plane (`RGB10A8_2P_XR10`,
+     /// [`plane_alpha`]).
+     pub plane: bool,
++    /// When reading the alpha plane in place through an input attachment (`VariantKey::input_attachments`,
++    /// without `VK_EXT_attachment_feedback_loop_layout`), the alpha plane's Vulkan input
++    /// attachment index.
++    pub plane_input: Option<u32>,
+ }
+ 
+ /// The form of a color value of AIR type `ty`, read or written: a scalar or 2 to 4 lanes of
+@@ -161,12 +165,12 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
+         let refused = Unsupported::not_implemented(Feature::Format);
+         return Err(refused.at_attachment(Attachment::Color(color)).into());
+     }
+-    let (codes, plane) = match cx.inputs.extended_unorm_colors.get(&color).copied() {
++    let (codes, plane, plane_input) = match cx.inputs.extended_unorm_colors.get(&color).copied() {
+         Some(e) => {
+-            let (fields, plane) = extended_unorm_read(cx, b, (color, form), e)?;
+-            (Some(fields), plane)
++            let (fields, plane, plane_input) = extended_unorm_read(cx, b, (color, form), e)?;
++            (Some(fields), plane, plane_input)
+         }
+-        None => (None, false),
++        None => (None, false, None),
+     };
+     // A fetch of a bfloat attachment is unmeasured (its draws are built; what a fetch reads of the
+     // `half`s Metal's tile holds is not).
+@@ -192,6 +196,7 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
+         form,
+         codes,
+         plane,
++        plane_input,
+     };
+     // No descriptor holds the attachment: the function reads it through the sampled-texture
+     // array's element the consumer pushes for it (`PushField::FetchedColor`), a view of the
+@@ -227,11 +232,12 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
+         cx.facts.insert(RuntimeFact::FramebufferFetch { color });
+     }
+     // Read in place where the render pass takes the color as its input attachment: a 2D
+-    // element's read of the input's class (`fragment::input`). An alpha-plane read takes its
+-    // element, which the attachment feedback loop alone holds at home.
++    // element's read of the input's class (`fragment::input`).
+     let class = cx.families.fragment.texture_fetches.get(&color).copied();
+     if let (Some(class), Some(&input)) = (class, cx.inputs.input_attachments.get(&color)) {
+-        if !class.arrayed && !plane && class.sampled_type == input {
++        // A two-plane colour can read in place only when its alpha is an input too.
++        // With the feedback loop the alpha comes from the second-plane array instead.
++        if !class.arrayed && (!plane || plane_input.is_some()) && class.sampled_type == input {
+             let alpha_in_red = cx.inputs.alpha_in_red_colors.contains(&color);
+             cx.families
+                 .fragment
+@@ -240,10 +246,16 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
+             cx.families.fragment.inputs.insert(color, input);
+         }
+     }
+-    // The alpha plane's element, of the second-plane array the texture family declares.
++    // The alpha plane's input attachment (without `AttachmentFeedbackLoopLayout`, on the own
++    // inputs path) or its element of the second-plane array (`PushField::FetchedPlane`).
+     if plane {
+-        cx.families.fragment.plane_fetches.insert(color);
+-        cx.push.insert(PushField::FetchedPlane { color });
++        if let Some(slot) = plane_input {
++            cx.families.fragment.inputs.insert(slot, SampledType::Float);
++        }
++        if plane_input.is_none() {
++            cx.families.fragment.plane_fetches.insert(color);
++            cx.push.insert(PushField::FetchedPlane { color });
++        }
+     }
+     // A read in place through the attachment's tile image (`VK_EXT_shader_tile_image`) is
+     // coherent, in rasterization order, as Metal's is, and undefined in a helper invocation on a
+@@ -280,7 +292,7 @@ fn extended_unorm_read(
+     b: &ParamBinding,
+     (color, form): (u32, Form),
+     e: ExtendedUnormColor,
+-) -> Result<(Fields, bool), Error> {
++) -> Result<(Fields, bool, Option<u32>), Error> {
+     let Some(fields) = Fields::of(e.pixel_format) else {
+         return Err(cx.invariant("an extended-range color whose fields are not known"));
+     };
+@@ -297,14 +309,18 @@ fn extended_unorm_read(
+         return Err(refused.at_attachment(Attachment::Color(color)).into());
+     }
+     let looped = VkFeature::AttachmentFeedbackLoopLayout;
+-    if plane && !cx.profile.fields().enabled.features.contains(&looped) {
++    let plane_input = (plane && !cx.profile.fields().enabled.features.contains(&looped))
++        .then_some(e.plane)
++        .flatten()
++        .filter(|slot| cx.inputs.input_attachments.get(slot) == Some(&SampledType::Float));
++    if plane && !cx.profile.fields().enabled.features.contains(&looped) && plane_input.is_none() {
+         let refused = Unsupported::needs(Feature::FramebufferFetch, Capability::Feature(looped));
+         return Err(refused.at_attachment(Attachment::Color(color)).into());
+     }
+     cx.precision.insert(PrecisionNote::ExtendedRangeFetch);
+     let io = &mut cx.families.stage_io.interface;
+     io.extended_unorm_colors.insert(color, e);
+-    Ok((fields, plane))
++    Ok((fields, plane, plane_input))
+ }
+ 
+ /// Whether the entry may use lane 3 (alpha) of the four-lane color input parameter `param`: any
+@@ -450,7 +466,7 @@ pub(super) fn value(
+         None => texel,
+     };
+     let texel = match c.plane {
+-        true => plane_alpha(cx, fb, c.color, texel)?,
++        true => plane_alpha(cx, fb, c.color, c.plane_input, texel)?,
+         false => texel,
+     };
+     let x = match c.form.lanes {
+@@ -475,8 +491,22 @@ fn plane_alpha(
+     cx: &mut EmitCx<'_>,
+     fb: &mut FunctionBuilder<'_>,
+     color: u32,
++    plane_input: Option<u32>,
+     texel: SValue,
+ ) -> BResult<SValue> {
++    let half = Form {
++        held: Held::Float(FloatFmt::Half),
++        lanes: 4,
++    };
++    // Without `AttachmentFeedbackLoopLayout`, the alpha plane is read directly through its
++    // input attachment (`subpassLoad`) on the own-inputs render pass.
++    if let Some(slot) = plane_input {
++        if !cx.plan.families.fragment.plane_fetches.contains(&color) {
++            let byte = super::input::texel(cx, fb, slot)?;
++            let byte = narrow::round(fb, half, byte)?;
++            return fb.vector_shuffle(texel, byte, &[0, 1, 2, 4]);
++        }
++    }
+     let Some(planes) = cx.decl.families.texture.planes else {
+         return Err(cx.fail(format!(
+             "the second-plane array of fetched color {color} is not declared"
+@@ -497,10 +527,6 @@ fn plane_alpha(
+         ..ImageOperands::default()
+     };
+     let byte = fb.fetch(img, coord, &ops)?;
+-    let half = Form {
+-        held: Held::Float(FloatFmt::Half),
+-        lanes: 4,
+-    };
+     let byte = narrow::round(fb, half, byte)?;
+     fb.vector_shuffle(texel, byte, &[0, 1, 2, 4])
+ }
+diff --git a/crates/metal2vulkan/src/pipeline/color_writes.rs b/crates/metal2vulkan/src/pipeline/color_writes.rs
+index 8ad4283f17a7a3cd9a840234c42c857d4dd4b7cc..52bbd6d434f4d6fb07cf2216059a8492a2b2e48b 100644
+--- a/crates/metal2vulkan/src/pipeline/color_writes.rs
++++ b/crates/metal2vulkan/src/pipeline/color_writes.rs
+@@ -559,8 +559,9 @@ pub(crate) fn word_colors(
+ /// alpha where `alpha_to_coverage`) on `p` that its render pass object takes as input attachments
+ /// of their own index, with the numeric class each one's image reads as
+ /// (`LoweringInputs::input_attachments`): those below `IN_PLACE_COLORS` whose image is of its
+-/// pixel format's own class, so no word attachment ([`word_colors`]), no extended-range or bfloat
+-/// format (held raw in an integer format), and no format of two planes or of YCbCr codes.
++/// pixel format's own class (or `RGB10A8_2P_XR10`'s colour plane and its alpha plane below
++/// `IN_PLACE_COLORS`), so no word attachment ([`word_colors`]), no extended-range or bfloat
++/// format (held raw in an integer format), and no format of YCbCr codes.
+ pub(crate) fn input_attachments(
+     colors: &[Option<ColorAttachmentDescriptor>],
+     alpha_to_coverage: bool,
+@@ -568,19 +569,27 @@ pub(crate) fn input_attachments(
+ ) -> BTreeMap<u32, crate::pipeline::sym::SampledType> {
+     let words = word_colors(colors, alpha_to_coverage, p);
+     let bound = crate::pipeline::IN_PLACE_COLORS as usize;
+-    (colors.iter().enumerate().take(bound))
+-        .filter_map(|(i, c)| {
+-            let pf = c.as_ref()?.pixel_format;
+-            let held_otherwise = words.contains_key(&(i as u32))
+-                || metal::format::ExtendedRange::of(pf).is_some()
+-                || metal::format::second_plane(pf).is_some()
+-                || metal::format::ycbcr_format(pf).is_some();
+-            match held_otherwise {
+-                true => None,
+-                false => Some((i as u32, metal::format::sampled_type(pf)?)),
+-            }
+-        })
+-        .collect()
++    let mut out: BTreeMap<u32, crate::pipeline::sym::SampledType> =
++        (colors.iter().enumerate().take(bound))
++            .filter_map(|(i, c)| {
++                let pf = c.as_ref()?.pixel_format;
++                let held_otherwise = words.contains_key(&(i as u32))
++                    || metal::format::ExtendedRange::of(pf).is_some()
++                    || metal::format::ycbcr_format(pf).is_some();
++                match held_otherwise {
++                    true => None,
++                    false => Some((i as u32, metal::format::sampled_type(pf)?)),
++                }
++            })
++            .collect();
++    let formats: Vec<Option<metal::PixelFormat>> =
++        colors.iter().map(|c| c.map(|c| c.pixel_format)).collect();
++    for (_, place) in metal::format::second_plane_attachments(&formats) {
++        if (place as usize) < bound {
++            out.insert(place, crate::pipeline::sym::SampledType::Float);
++        }
++    }
++    out
+ }
+ 
+ /// The word attachments the fragment stage `fragment` writes through output variables of
+@@ -753,9 +762,8 @@ pub(crate) fn rotated_factors(
+                 }
+                 let first_alpha =
+                     crate::pipeline::extended_blend::bgr10_uses_first_alpha(i as u32, colors, p);
+-                let blend =
+-                    crate::pipeline::extended_blend::extended_blend_for(c, first_alpha, p)
+-                        .ok()??;
++                let blend = crate::pipeline::extended_blend::extended_blend_for(c, first_alpha, p)
++                    .ok()??;
+                 return blend.lanes.map(|lanes| (i as u32, lanes));
+             }
+             if !metal::format::rotated_channels(c.pixel_format) {
+diff --git a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
+index 75e23f4e3a3ecc06110039d9c5ebf1f5f5844ae0..d2edb17776bf6bbba0573c7063024c4750e7acec 100644
+--- a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
+@@ -413,7 +413,11 @@ fn bgr10_multi_attachment_uses_first_alpha_without_dual_source() {
+     assert!(bgr10_uses_first_alpha(0, &three, &p));
+ 
+     for (name, dst_f, want_dst) in [
+-        ("source-over", F::OneMinusSourceAlpha, V::ONE_MINUS_SRC_ALPHA),
++        (
++            "source-over",
++            F::OneMinusSourceAlpha,
++            V::ONE_MINUS_SRC_ALPHA,
++        ),
+         ("dst-in", F::SourceAlpha, V::SRC_ALPHA),
+     ] {
+         let mut c = bgr;
+@@ -429,7 +433,13 @@ fn bgr10_multi_attachment_uses_first_alpha_without_dual_source() {
+                 b.state.dst_alpha,
+                 b.state.alpha_op,
+             ),
+-            (V::ONE, want_dst, V::ONE, V::ONE_MINUS_SRC_ALPHA, vk::BlendOp::ADD),
++            (
++                V::ONE,
++                want_dst,
++                V::ONE,
++                V::ONE_MINUS_SRC_ALPHA,
++                vk::BlendOp::ADD
++            ),
+             "{name}"
+         );
+         assert!(!b.state.reads_second_output(), "{name}");
+@@ -437,11 +447,9 @@ fn bgr10_multi_attachment_uses_first_alpha_without_dual_source() {
+     }
+ 
+     // Without dual_src_blend, even a single BGR10_XR attachment uses first_alpha and succeeds.
+-    let floor = crate::pipeline::testing::profile_without(
+-        "runtime-floor",
+-        &[VkFeature::DualSrcBlend],
+-    )
+-    .expect("profile");
++    let floor =
++        crate::pipeline::testing::profile_without("runtime-floor", &[VkFeature::DualSrcBlend])
++            .expect("profile");
+     assert!(!floor.fields().fragment.dual_src_blend);
+     assert!(bgr10_uses_first_alpha(0, &single, &floor));
+     let b = extended_blend_for(&bgr, true, &floor)
+diff --git a/crates/metal2vulkan/src/tests/engine_fragment.rs b/crates/metal2vulkan/src/tests/engine_fragment.rs
+index 39d4793c781c6a68a1b6d3be75f2de26d17fb717..ad3342fd2026730cba517aed788e98d793e0fe33 100644
+--- a/crates/metal2vulkan/src/tests/engine_fragment.rs
++++ b/crates/metal2vulkan/src/tests/engine_fragment.rs
+@@ -651,6 +651,67 @@ fn a_fetched_extended_range_attachment_is_refused() {
+     }
+ }
+ 
++/// On a profile without `AttachmentFeedbackLoopLayout` (`moltenvk-m3`), an `RGB10A8_2P_XR10`
++/// alpha-plane framebuffer fetch (`exf_fetch_blend`) still refuses without input attachments, but
++/// succeeds when `LoweringInputs::input_attachments` includes both color 0 and its second plane
++/// (below `IN_PLACE_COLORS`): the fragment declares two `SubpassData` images (color 0 and its
++/// alpha plane at slot 3), pushes no `FetchedPlane`, and validates under `spirv-val`.
++#[test]
++fn a_fetched_two_plane_attachment_reads_its_alpha_plane_through_input_attachments() {
++    use crate::pipeline::sym::PushField;
++    let Some(blend) = fixture("exf_fetch_blend") else {
++        return;
++    };
++    let stem = "moltenvk-m3";
++    let p = profile(stem).expect("profile");
++    assert!(!(p.fields().enabled.features).contains(&VkFeature::AttachmentFeedbackLoopLayout));
++    // [RGB10A8_2P_XR10, RGBA16Float, R32Float] -> alpha plane sits at Vulkan attachment 3 < 4.
++    let attachments = vec![
++        Some(ColorAttachmentDescriptor::new(PixelFormat::RGB10A82PXR10)),
++        Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float)),
++        Some(ColorAttachmentDescriptor::new(PixelFormat::R32Float)),
++    ];
++    let mut inputs = fetch_inputs(&attachments, &p);
++    inputs.input_attachments =
++        crate::pipeline::color_writes::input_attachments(&attachments, false, &p);
++    assert!(
++        inputs.input_attachments.contains_key(&0) && inputs.input_attachments.contains_key(&3),
++        "{stem}: expected input attachments 0 and 3, got {:?}",
++        inputs.input_attachments
++    );
++    let a = compile_with(&blend, "exf_fetch_blend", &p, &inputs)
++        .unwrap_or_else(|e| panic!("{stem}: {e}"));
++    assert_eq!(a.interface.in_place_colors, [0u32], "{stem}");
++    assert!(
++        a.precision.contains(&PrecisionNote::ExtendedRangeFetch),
++        "{stem}: missing ExtendedRangeFetch note"
++    );
++    let fields: Vec<PushField> = (a.interface.push.fields.iter()).map(|f| f.field).collect();
++    assert!(
++        !fields
++            .iter()
++            .any(|f| matches!(f, PushField::FetchedPlane { .. })),
++        "{stem}: own-inputs two-plane fetch should not push FetchedPlane: {fields:?}"
++    );
++    let (_, words) = link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
++    assert_eq!(
++        subpass_images(&words),
++        1,
++        "{stem}: shared SubpassData float image type"
++    );
++    let has_input = |slot| {
++        a.interface
++            .descriptors
++            .iter()
++            .any(|d| d.slot.kind == crate::pipeline::sym::ResourceKind::InputAttachment(slot))
++    };
++    assert!(
++        has_input(0) && has_input(3),
++        "{stem}: expected InputAttachment(0) and InputAttachment(3) in {:?}",
++        a.interface.descriptors
++    );
++}
++
+ /// A read of an `RGB10A8_2P_XR10` color 0 whose function may use its alpha lane
+ /// (`exf_fetch_blend`'s `float4`, read whole into its blend) builds on every committed profile
+ /// with the attachment feedback loop: the function pushes the attachment's set-2 element

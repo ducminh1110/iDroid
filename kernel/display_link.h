@@ -18,6 +18,10 @@
 //   a frame:   'IDFR', id low, id high, sequence, flags. Bit 0 says the packet carries an
 //              acquire fence. Bit 1 says this host accepts release fences and retains frames
 //              until they are released even if the app's layer goes away.
+//              Buffer id 0 (no buffer has it), sequence 0, flags 0: the GPU's layer hides, so
+//              the panel link's pictures under it show, until the next frame. The frame on the
+//              layer stays there and is released as before. (An app before this finds no
+//              buffer 0 and answers a release of sequence 0, which no frame has.)
 // App to host:
 //   released:  'IDRL', sequence, flags. Bit 0 says exactly one release fence is attached.
 //              With flags 0 the frame is already safe to reuse. A mismatched packet never

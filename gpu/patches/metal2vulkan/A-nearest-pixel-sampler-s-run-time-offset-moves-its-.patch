@@ -1,0 +1,622 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marne Kismann <marne.kismann@gmail.com>
+Date: Mon, 14 Dec 2026 12:18:09 +0100
+Subject: [PATCH] A nearest pixel sampler's run-time offset moves its texel's
+ centre
+
+A sample at a texel offset the shader computes takes the Offset operand
+where the device has maintenance8, and a switch over the offset's values
+(256 arms for two lanes) where it does not. Past 512 arms in one function
+the translation is refused: "TexelOffset, needing Maintenance8". So a
+kernel of three such samples makes no pipeline on a driver without
+VK_KHR_maintenance8 (Qualcomm's for the Adreno 830, for one).
+
+Through a constexpr pixel sampler that filters nearest (clamp to zero or
+to a border; clamp to edge is a fetch already) neither is needed. The
+sample is handed its texel's centre, (floor(x) + 0.5) / N; the offset, as
+Metal reads it (its low four bits, signed), is now added to that centre.
+Vulkan adds an Offset operand to the texel the coordinate selects and
+then applies the address mode; the moved centre, half a texel from every
+edge, selects that same sum under the same address mode and border, so
+the texel is the operand's, inside the texture and outside it. The sum is
+exact in f32 below 2^22. One form on every device, with no arms to count.
+
+A runtime sampler's, an argument buffer's, a linear and a normalized
+sampler's sample keep the operand or the arms, and their bound.
+
+SEMANTICS_VERSION 2476 -> 2477. The series regenerates the shader table
+after this change.
+
+Upstream-Status: Pending
+Signed-off-by: Marne Kismann <marne.kismann@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KF7RSURXhJPw1Ap1nCg61w
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  3 +-
+ .../src/tests/filter_nest.rs                  | 75 +++++++++++++---
+ .../metal2vulkan-runtime/src/tests/labels.rs  |  2 +
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ .../metal2vulkan/src/lower/sampler/chroma.rs  |  2 +-
+ crates/metal2vulkan/src/lower/sampler/emit.rs | 31 +++++--
+ crates/metal2vulkan/src/lower/sampler/mod.rs  | 19 +++-
+ .../metal2vulkan/src/lower/sampler/select.rs  | 65 +++++++++++---
+ .../src/tests/engine_offset_arms.rs           | 87 ++++++++++++++++++-
+ 9 files changed, 254 insertions(+), 32 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 06b5383552d8071c60d9739f047179936cc113c8..688d81eb3e617438a4080da554c0a96cc2e1e3fb 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -5808,7 +5808,8 @@ cache is answered compile-required on both.
+   compile time: on NVIDIA's driver one fragment function's 255 branches took 193 s to create on an
+   RTX 3090, against 80 ms with the operand. Intel's Windows driver for the UHD 630 (101.2145)
+   does not list `VK_KHR_maintenance8`, so it takes the branch; its compile time there is not
+-  measured. Test: `tests::filter_nest`.
++  measured. A nearest sample through a constexpr pixel sampler has no branch on any device: the
++  offset moves the coordinate by whole texels. Test: `tests::filter_nest`.
+ - A narrow integer's high bits (an 8- or 16-bit value held in a 32-bit word) are cleared by
+   `OpBitwiseAnd` by the width's mask on every device. NVIDIA's driver 615.71.09 on Ampere GA10x
+   dropped that mask after a signed clamp to exactly the narrow range, so such a kernel answered the
+diff --git a/crates/metal2vulkan-runtime/src/tests/filter_nest.rs b/crates/metal2vulkan-runtime/src/tests/filter_nest.rs
+index cebfa9f662f787e35d10dd698b7440426776e23c..5f31cabf6897b31fee55e4be25b163fe1be6e690 100644
+--- a/crates/metal2vulkan-runtime/src/tests/filter_nest.rs
++++ b/crates/metal2vulkan-runtime/src/tests/filter_nest.rs
+@@ -7,7 +7,9 @@
+ //! switch over its values where it did not, which a translator told of no `maintenance8` (the
+ //! tests' description of the device) shows on a device that has it. Every form writes the same
+ //! sums, the nearest filter's, and the cache directory keeps the operand's and the switch's
+-//! lowerings apart.
++//! lowerings apart. Through a nearest pixel sampler that clamps to zero the same run-time offsets move
++//! each sample's texel centre, in one form on every device, and the sums are the nearest filter's with
++//! nothing from outside the texture.
+ //!
+ //! `llvm-as` assembles the kernels; without it the test skips visibly.
+ 
+@@ -36,6 +38,8 @@ mod on_device {
+     const SIDE: u32 = 8;
+     /// A constexpr sampler's words: nearest, clamp to edge, normalized.
+     const NEAREST_WORDS: u64 = 34_901_797_601_017_929;
++    /// A constexpr sampler's words: nearest, clamp to zero, pixel coordinates.
++    const PIXEL_ZERO_WORDS: u64 = (NEAREST_WORDS & !0x1ff) | 1 << 15;
+     /// The constexpr sampler's index the test gives each state.
+     const CONSTEXPR: u32 = 1;
+ 
+@@ -46,13 +50,18 @@ mod on_device {
+ 
+     /// The kernel: thread `tid` samples at texel `(tid % 8, tid / 8)`'s centre at offsets
+     /// `int2(x, y)` of the nest, `x` leaving at `x_end` (an `i32` operand; `%end` is the first word
+-    /// of buffer 0), and stores the red channels' sum at `out[tid]` (buffer 1).
+-    fn kernel(x_end: &str) -> String {
++    /// of buffer 0), and stores the red channels' sum at `out[tid]` (buffer 1). `pixel`: through the
++    /// pixel sampler, whose coordinate is the texel's centre itself.
++    fn kernel(x_end: &str, pixel: bool) -> String {
++        let (words, scale) = match pixel {
++            true => (PIXEL_ZERO_WORDS, "1.000000e+00"),
++            false => (NEAREST_WORDS, "1.250000e-01"),
++        };
+         format!(
+             r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+ target triple = "air64_v28-apple-macosx26.0.0"
+ 
+-@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 {NEAREST_WORDS}, i64 0], align 8
++@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 {words}, i64 0], align 8
+ 
+ define void @filter_nest(ptr addrspace(1) %t, ptr addrspace(1) %offs, ptr addrspace(1) %out, i32 %tid) {{
+ entry:
+@@ -64,8 +73,8 @@ entry:
+   %fy = uitofp i32 %ty to float
+   %cx = fadd float %fx, 5.000000e-01
+   %cy = fadd float %fy, 5.000000e-01
+-  %ux = fmul float %cx, 1.250000e-01
+-  %uy = fmul float %cy, 1.250000e-01
++  %ux = fmul float %cx, {scale}
++  %uy = fmul float %cy, {scale}
+   %uv0 = insertelement <2 x float> poison, float %ux, i64 0
+   %uv = insertelement <2 x float> %uv0, float %uy, i64 1
+   br label %ys
+@@ -112,8 +121,8 @@ declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr
+     }
+ 
+     /// The kernel's library, or None where `llvm-as` is missing.
+-    fn library(x_end: &str) -> Option<Library> {
+-        match llvm_assemble_text(&kernel(x_end)) {
++    fn library(x_end: &str, pixel: bool) -> Option<Library> {
++        match llvm_assemble_text(&kernel(x_end, pixel)) {
+             Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
+             Err(AssembleError::Missing(why)) => {
+                 eprintln!("SKIPPED: {why}");
+@@ -218,7 +227,7 @@ declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr
+     /// kernel takes the switch, and writes the same sums as the operand.
+     #[test]
+     fn every_device_samples_a_filter_nest_alike_unrolled_by_operand_and_switched() {
+-        let (Some(decided), Some(loaded)) = (library("2"), library("%end")) else {
++        let (Some(decided), Some(loaded)) = (library("2", false), library("%end", false)) else {
+             return;
+         };
+         let mut dynamic = BTreeMap::new();
+@@ -285,6 +294,52 @@ declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr
+         });
+     }
+ 
++    /// Through the nearest, clamp-to-zero pixel sampler the loaded kernel moves each sample's texel
++    /// centre by its run-time offset: no `Offset` operand and no switch, with `maintenance8` and
++    /// with a translator told of none, and the nearest filter's sums, a texel outside the texture
++    /// adding nothing.
++    #[test]
++    fn every_device_moves_a_pixel_sampler_s_texel_by_a_run_time_offset() {
++        let Some(loaded) = library("%end", true) else {
++            return;
++        };
++        for (label, described) in [
++            (Label::FilterNestPixel, None),
++            (
++                Label::FilterNestPixelSwitched,
++                Some(no_offset_operand as fn(_) -> _),
++            ),
++        ] {
++            let options = || DeviceOptions {
++                described,
++                ..DeviceOptions::default()
++            };
++            each_device_with(label, options, |name, _, device| {
++                let _textures = (device.grant_indices(IndexClass::Texture, 3, 1))
++                    .unwrap_or_else(|error| panic!("{name}: {error}"));
++                let _samplers = (device.grant_indices(IndexClass::Sampler, CONSTEXPR, 1))
++                    .unwrap_or_else(|error| panic!("{name}: {error}"));
++                assert_eq!(form(name, &device, &loaded), (false, 0), "{name}");
++                for (tid, sum) in sums(name, &device, &loaded, 3).iter().enumerate() {
++                    let (tx, ty) = (tid as i32 % 8, tid as i32 / 8);
++                    let mut want = 0.0f32;
++                    for (x, y) in (-1..=1).flat_map(|y| (-1..=1).map(move |x| (tx + x, ty + y))) {
++                        let inside = 0..SIDE as i32;
++                        if inside.contains(&x) && inside.contains(&y) {
++                            want += f32::from(red(x as u32, y as u32)) / 255.0;
++                        }
++                    }
++                    let got = f32::from_bits(*sum);
++                    assert!(
++                        (got - want).abs() < 1e-4,
++                        "{name}: thread {tid}: {got} against {want}"
++                    );
++                }
++                println!("filter nest: {name}: the moved centre reads the 64 sums");
++            });
++        }
++    }
++
+     /// One cache directory, three devices of one physical device in turn: a translator told of no
+     /// `maintenance8` lowers the loaded kernel (the switch); a default one, which takes the `Offset`
+     /// operand where creation enabled `maintenance8`, lowers it again and loads nothing, as the
+@@ -293,7 +348,7 @@ declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr
+     /// default one loads the switch's.
+     #[test]
+     fn every_device_keeps_the_operand_s_and_the_switch_s_lowerings_apart() {
+-        let Some(loaded) = library("%end") else {
++        let Some(loaded) = library("%end", false) else {
+             return;
+         };
+         let instance = crate::tests::validation::instance(&[]);
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 74a57d8496512617355752b311b914edb27aba1d..008dfc7589b91a6edd3f9987e0ae775aea79128f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -499,6 +499,8 @@ labels! {
+     FetchStorage = "fetch_storage",
+     FetchSurface = "fetch_surface",
+     FilterNest = "filter_nest",
++    FilterNestPixel = "filter_nest_pixel",
++    FilterNestPixelSwitched = "filter_nest_pixel_switched",
+     FilterNestSwitched = "filter_nest_switched",
+     FlatCenter = "flat_center",
+     FloatDepthUpload = "float_depth_upload",
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index a2cd9dbf6af957d881959312e3a9d224fc11ff06..5f937cd0eb897920b4ae82b863afbf702bb25267 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2476;
++pub const SEMANTICS_VERSION: u32 = 2477;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/sampler/chroma.rs b/crates/metal2vulkan/src/lower/sampler/chroma.rs
+index 6fabc3ec2d7b241021c961198d0f78ca8c3a3269..355428af5ad5ec93e28d356dc8ae42a94ca78021 100644
+--- a/crates/metal2vulkan/src/lower/sampler/chroma.rs
++++ b/crates/metal2vulkan/src/lower/sampler/chroma.rs
+@@ -236,7 +236,7 @@ pub(super) fn offsets<'a>(
+     Ok(match offset {
+         None => (None, None),
+         Some(Offset::Const(k)) => (Some(k.as_slice()), None),
+-        Some(Offset::Dynamic(v, _)) => (
++        Some(Offset::Dynamic(v, _) | Offset::Centred(v)) => (
+             None,
+             Some((super::emit::metal_offset(cx, fb, *v, lanes)?, lanes)),
+         ),
+diff --git a/crates/metal2vulkan/src/lower/sampler/emit.rs b/crates/metal2vulkan/src/lower/sampler/emit.rs
+index 9a11c55aa89646cfbe86580394b798daed287961..8b697539cf6d1fd8589d222b24fec775208ee683 100644
+--- a/crates/metal2vulkan/src/lower/sampler/emit.rs
++++ b/crates/metal2vulkan/src/lower/sampler/emit.rs
+@@ -1370,6 +1370,9 @@ pub(super) enum Centre {
+     None,
+     /// Its texel's centre, `floor(x) + 0.5`.
+     Texel,
++    /// The centre of the texel a dynamic offset (as floats, one a plane lane) moves its texel to
++    /// ([`Offset::Centred`]), `floor(x) + offset + 0.5`.
++    Moved(SValue),
+     /// Its texel's centre where `bool` `c` holds, else the coordinate as given.
+     TexelWhere(SValue),
+ }
+@@ -1385,7 +1388,18 @@ pub(super) fn centre(
+ ) -> BResult<Centre> {
+     Ok(match s.position {
+         PixelPosition::Scaled => Centre::None,
+-        PixelPosition::Texel => Centre::Texel,
++        PixelPosition::Texel => match &s.op {
++            SampleOp::Sample {
++                offset: Some(Offset::Centred(v)),
++                ..
++            } => {
++                let o = metal_offset(cx, fb, *v, s.lanes)?;
++                let f = f32_ty(fb)?;
++                let ty = vec(fb, f, s.lanes)?;
++                Centre::Moved(fb.convert(ConvOp::ConvertSToF, o, ty)?)
++            }
++            _ => Centre::Texel,
++        },
+         PixelPosition::TexelBySpec => {
+             let Pixel::Spec(_) = s.pixel else {
+                 return Err(cx.fail("a specialized texel centre without a runtime sampler slot"));
+@@ -1428,7 +1442,7 @@ fn f32_splat(fb: &mut FunctionBuilder<'_>, bits: u32, lanes: u8) -> BResult<SVal
+ }
+ 
+ /// The plane coordinate `x` (`lanes` floats) placed at `centre`: `floor(x) + 0.5` is exact wherever
+-/// a texel can be, below `2^23`.
++/// a texel can be, below `2^23`, and so is a moved one below `2^22`.
+ fn placed(fb: &mut FunctionBuilder<'_>, x: SValue, lanes: u8, centre: Centre) -> BResult<SValue> {
+     let half = |fb: &mut FunctionBuilder<'_>| f32_splat(fb, 0.5f32.to_bits(), lanes);
+     match centre {
+@@ -1438,6 +1452,12 @@ fn placed(fb: &mut FunctionBuilder<'_>, x: SValue, lanes: u8, centre: Centre) ->
+             let h = half(fb)?;
+             fb.binary(BinOp::FAdd, floor, h)
+         }
++        Centre::Moved(offset) => {
++            let floor = fb.glsl(GlslOp::Floor, &[x])?;
++            let texel = fb.binary(BinOp::FAdd, floor, offset)?;
++            let h = half(fb)?;
++            fb.binary(BinOp::FAdd, texel, h)
++        }
+         Centre::TexelWhere(c) => {
+             let at = placed(fb, x, lanes, Centre::Texel)?;
+             fb.select(c, at, x)
+@@ -1495,7 +1515,8 @@ pub(super) fn layered(
+ /// The texel offset operand of `o` on a `lanes`-component plane: a constant's `ConstOffset`, a
+ /// dynamic one's `Offset` as Metal reads it, which an armed offset arms
+ /// (`FunctionBuilder::arm_offset`, [`arm_selector`]): every access it is the operand of becomes
+-/// the switch over its values.
++/// the switch over its values. An offset that moves the texel's centre is in the coordinate
++/// already ([`Centre::Moved`]) and has none.
+ pub(super) fn offset_operands(
+     cx: &mut EmitCx<'_>,
+     fb: &mut FunctionBuilder<'_>,
+@@ -1519,7 +1540,7 @@ pub(super) fn offset_operands(
+             }
+             ops.offset = Some(value);
+         }
+-        None => {}
++        Some(Offset::Centred(_)) | None => {}
+     }
+     Ok(())
+ }
+@@ -1973,7 +1994,7 @@ fn pixel_fetch(
+             let k = const_offset(fb, k)?;
+             texel = fb.binary(BinOp::IAdd, texel, k)?;
+         }
+-        Some(Offset::Dynamic(v, _)) => {
++        Some(Offset::Dynamic(v, _) | Offset::Centred(v)) => {
+             let v = metal_offset(cx, fb, *v, lanes)?;
+             texel = fb.binary(BinOp::IAdd, texel, v)?;
+         }
+diff --git a/crates/metal2vulkan/src/lower/sampler/mod.rs b/crates/metal2vulkan/src/lower/sampler/mod.rs
+index c527615784941b79d081b6ccf556019d0a01fb97..dedcfac2289833b0441b58b2d14a3e1729315f91 100644
+--- a/crates/metal2vulkan/src/lower/sampler/mod.rs
++++ b/crates/metal2vulkan/src/lower/sampler/mod.rs
+@@ -89,14 +89,18 @@
+ //!
+ //! A constexpr pixel sampler with nearest filtering and clamp-to-edge addressing instead fetches
+ //! its texel, `OpImageFetch(clamp(floor(coord) + offset))` ([`SampleOp::PixelFetch`]), which also
+-//! takes a dynamic offset on any profile.
++//! takes a dynamic offset on any profile. A constexpr pixel sampler's sample handed its texel's
++//! centre ([`PixelPosition::Texel`]: nearest filtering under any other addressing, clamp to zero
++//! among them) takes a dynamic offset on any profile too: the offset moves the centre
++//! ([`Offset::Centred`]), `(floor(x) + offset + 0.5) / N`.
+ //!
+ //! **Texel offsets**. Metal reads each component of an offset as the two's-complement value of its
+ //! low four bits ([`metal_offset`]), which is the identity on its documented range
+ //! [`METAL_TEXEL_OFFSET`]. A constant offset is that value as `ConstOffset` within the device's
+ //! range. A dynamic offset is the `Offset` operand of that value (`OpBitFieldSExtract(v, 0, 4)`):
+ //! on a gather it needs `shaderImageGatherExtended`, on a sample also `maintenance8`
+-//! (`VK_KHR_maintenance8`); a nearest pixel fetch adds it to the texel coordinate on any profile.
++//! (`VK_KHR_maintenance8`); a nearest pixel fetch adds it to the texel coordinate, and a constexpr
++//! pixel sampler's sample at its texel's centre to that centre, on any profile.
+ //! Without those features the access takes the offset's arms ([`OffsetArms`]): a switch over the
+ //! values Metal reads on its dynamic lanes, each arm the access with its value as `ConstOffset`,
+ //! which reads what the `Offset` operand of that value reads; a fragment's implicit-level sample
+@@ -459,6 +463,15 @@ pub enum Offset {
+     /// operand's features its [`OffsetArms`]; a pixel fetch adds the value to the texel
+     /// coordinate.
+     Dynamic(ValueId, Option<OffsetArms>),
++    /// A dynamic offset of a sample handed its texel's centre through a constexpr pixel sampler
++    /// ([`PixelPosition::Texel`]), read as [`metal_offset`] reads it and added to that centre, with
++    /// no image operand and so on any profile. It reads the texel the `Offset` operand reads:
++    /// Vulkan adds the operand to the texel the coordinate selects and applies the address mode to
++    /// the sum, and the moved centre, half a texel from every edge, selects that sum itself, inside
++    /// the texture or outside it, under the same address mode and border. The sum is exact in `f32`
++    /// wherever a texel can be, below `2^22`. Such a sampler has no mip filter and one filter for
++    /// minification and magnification, so derivatives of the moved coordinate select nothing.
++    Centred(ValueId),
+ }
+ 
+ /// A dynamic texel offset on a profile without the `Offset` operand's features: the access is a
+@@ -794,6 +807,8 @@ impl Sampling {
+         // selector and arms (each swizzled gather's own, `words`).
+         let wrap = match offset {
+             Some(Offset::Dynamic(_, None)) => 24,
++            // Also the conversion and the addition.
++            Some(Offset::Centred(_)) => 24 + 12,
+             Some(Offset::Dynamic(_, Some(a))) => 24 + 16 + a.arms() * OFFSET_ARM_WORDS,
+             _ => 0,
+         };
+diff --git a/crates/metal2vulkan/src/lower/sampler/select.rs b/crates/metal2vulkan/src/lower/sampler/select.rs
+index 155ce488977d6862e4da8c15b1f92dbb26eb5de4..14c81c3d5cd750d56802e5c6bfc700325c29d784 100644
+--- a/crates/metal2vulkan/src/lower/sampler/select.rs
++++ b/crates/metal2vulkan/src/lower/sampler/select.rs
+@@ -738,7 +738,8 @@ fn offset(
+ /// [`super::METAL_TEXEL_OFFSET`], and Vulkan requires the runtime value, and a constant, within the
+ /// device's range (VUID-RuntimeSpirv-OpImageSample-06435/06436, gathers 06376/06377), so the
+ /// device's range must contain all of Metal's. A nearest pixel sampler's fetch adds the offset to
+-/// the texel coordinate instead (`fetch_offset`).
++/// the texel coordinate instead (`fetch_offset`), and a constexpr pixel sampler's sample handed its
++/// texel's centre to that centre (`sample_offset`).
+ fn dynamic_offset(
+     cx: &mut SelectCx<'_>,
+     v: Value,
+@@ -758,6 +759,28 @@ fn dynamic_offset(
+     Ok(Offset::Dynamic(value, Some(arms)))
+ }
+ 
++/// The texel offset of a sample ([`offset`]): through a static sampler `stat` whose texel's centre
++/// the sample is handed ([`texel_centre`]), a dynamic one moves the centre, on any profile
++/// ([`Offset::Centred`]). A cube takes no offset and scales no coordinate.
++fn sample_offset(
++    cx: &mut SelectCx<'_>,
++    ops: &Operands<'_>,
++    present: bool,
++    (stat, integer): (Option<SamplerRef>, bool),
++) -> Result<Option<Offset>, Error> {
++    let dim = ops.t.image.dim;
++    let lanes = plane(dim);
++    if let Some(v) = ops.get(TexRole::Offset).filter(|_| present) {
++        if dim != ImageDim::Cube
++            && metal_const_offset(cx, v, lanes).is_none()
++            && texel_centre(stat, integer)?
++        {
++            return Ok(Some(Offset::Centred(id(cx, v)?)));
++        }
++    }
++    offset(cx, ops, present, lanes, false)
++}
++
+ /// The features a dynamic offset's `Offset` operand needs that the profile lacks: on a gather
+ /// `shaderImageGatherExtended`, on a sample also `maintenance8`.
+ fn offset_features_missing(cx: &SelectCx<'_>, gather: bool) -> Vec<Capability> {
+@@ -1156,7 +1179,7 @@ fn select_extended(
+     let offset = match fetch_offset(cx, &ops, has_offset, plane(shape.dim))? {
+         None => None,
+         Some(Offset::Const(k)) => Some(k),
+-        Some(Offset::Dynamic(..)) => return Err(refused()),
++        Some(_) => return Err(refused()),
+     };
+     let (texel_form, class) = texel(t, 4)?;
+     let half = match texel_form.conv {
+@@ -1492,7 +1515,7 @@ fn select_one(
+             let offset = match fetch_offset(cx, &ops, has_offset, lanes)? {
+                 None => None,
+                 Some(Offset::Const(k)) => Some(k),
+-                Some(Offset::Dynamic(..)) => return Err(bicubic_refused()),
++                Some(_) => return Err(bicubic_refused()),
+             };
+             let b = super::bicubic::plan(state, index, shape.dim, offset)?;
+             let (form, class) = texel(t, 4)?;
+@@ -1581,7 +1604,7 @@ fn select_one(
+                 _ => None,
+             };
+             let dref = compare_ref(cx, &ops, compare)?;
+-            let off = offset(cx, &ops, has_offset, lanes, false)?;
++            let off = sample_offset(cx, &ops, has_offset, (stat.map(|(r, _)| r), integer))?;
+             // An armed offset's switch holds no implicit level: the sample takes the fragment's
+             // derivatives in its own position as gradients, Metal's bias scaling them
+             // (`emit::sample_operands`).
+@@ -1614,7 +1637,7 @@ fn select_one(
+                 _ => return Err(cx.invariant("a gradient sample without gradients")),
+             };
+             let dref = compare_ref(cx, &ops, compare)?;
+-            let off = offset(cx, &ops, has_offset, lanes, false)?;
++            let off = sample_offset(cx, &ops, has_offset, (stat.map(|(r, _)| r), integer))?;
+             let (form, class) = texel(t, if shape.depth { 1 } else { 4 })?;
+             // A cube's gradients are sampled with Metal's footprint, a near-equivalent: an
+             // isotropic sampler's as its length, an anisotropic one's as its face gradients, a
+@@ -1808,7 +1831,15 @@ fn select_one(
+     // 0 (`centre_denormals`).
+     let when = centre_denormals(pixel, position, stat.map(|(r, _)| r))?;
+     cx.note_when(PrecisionNote::DeviceDenormals, when);
+-    if matches!(op, SampleOp::PixelFetch { offset: Some(_) }) {
++    // So does a centre a dynamic offset moves.
++    if matches!(
++        op,
++        SampleOp::PixelFetch { offset: Some(_) }
++            | SampleOp::Sample {
++                offset: Some(Offset::Centred(_)),
++                ..
++            }
++    ) {
+         cx.precision.insert(PrecisionNote::DeviceDenormals);
+     }
+     // A `half` texel's NaN is the device's decode, a bicubic sample's taps included: where the
+@@ -2113,6 +2144,21 @@ fn centre_parts(mode: AddressMode) -> bool {
+     }
+ }
+ 
++/// Whether a sample through static sampler `stat`, of a texture whose texels are `integer` or not,
++/// is handed its texel's centre ([`PixelPosition::Texel`]): a constexpr pixel sampler that filters
++/// nearest (any filter of an integer texture), without a mip filter or anisotropy.
++fn texel_centre(stat: Option<SamplerRef>, integer: bool) -> Result<bool, Error> {
++    let Some(SamplerRef::Constexpr(words)) = stat else {
++        return Ok(false);
++    };
++    let s = super::state_of(words)?;
++    let nearest = integer || (s.min_filter == Filter::Nearest && s.mag_filter == Filter::Nearest);
++    Ok(s.coordinates == Coordinates::Pixel
++        && nearest
++        && s.mip_filter == MipFilter::None
++        && s.max_anisotropy <= 1)
++}
++
+ /// What the device's normalized sampler is handed of the pixel coordinate of `op` through a sampler
+ /// of pixel coordinates `pixel` (the static sampler `stat`, of a texture whose texels are `integer`
+ /// or not):
+@@ -2133,11 +2179,8 @@ fn pixel_position(
+ ) -> Result<PixelPosition, Error> {
+     Ok(match (op, pixel, stat) {
+         (_, Pixel::None, _) => PixelPosition::Scaled,
+-        (SampleOp::Sample { .. }, Pixel::Always, Some(SamplerRef::Constexpr(words))) => {
+-            let s = super::state_of(words)?;
+-            let nearest =
+-                integer || (s.min_filter == Filter::Nearest && s.mag_filter == Filter::Nearest);
+-            match nearest && s.mip_filter == MipFilter::None && s.max_anisotropy <= 1 {
++        (SampleOp::Sample { .. }, Pixel::Always, Some(SamplerRef::Constexpr(_))) => {
++            match texel_centre(stat, integer)? {
+                 true => PixelPosition::Texel,
+                 false => PixelPosition::Scaled,
+             }
+diff --git a/crates/metal2vulkan/src/tests/engine_offset_arms.rs b/crates/metal2vulkan/src/tests/engine_offset_arms.rs
+index fb551c4579ca779396bea23da46734219fb6d289..6d141a96ffe4bb45102bb3ecc7bc3d82eb241cf1 100644
+--- a/crates/metal2vulkan/src/tests/engine_offset_arms.rs
++++ b/crates/metal2vulkan/src/tests/engine_offset_arms.rs
+@@ -10,7 +10,8 @@
+ //! a constant is not switched on. A fragment's implicit-level sample takes its derivatives in its
+ //! own position and samples with them in every arm (`PrecisionNote::GradFromBias`): the switch
+ //! holds no implicit level. Past `OFFSET_ARMS_PER_FUNCTION` arms in one function the access is
+-//! refused as without the arms. A filter loop nest whose counters the constants decide, and that
++//! refused as without the arms. A constexpr pixel sampler's nearest sample takes neither the operand
++//! nor the arms on any profile: the offset moves its texel's centre. A filter loop nest whose counters the constants decide, and that
+ //! runs at most 25 times, is unrolled before lowering, so its offsets are constants on every
+ //! profile; one past that, or whose runs are not decided, keeps its arms.
+ //!
+@@ -42,12 +43,21 @@ const NEAREST_WORDS: u64 = 34_901_797_601_017_929;
+ /// `a2_fragment_bias_clamp`'s with a linear magnify and mip filter.
+ const MIPMAPPED_WORDS: u64 = 34_901_797_601_036_946;
+ 
++/// A constexpr pixel sampler: nearest, clamp to zero (a transparent-black border), no mip filter.
++const PIXEL_ZERO_WORDS: u64 = (NEAREST_WORDS & !0x1ff) | 1 << 15;
++/// [`PIXEL_ZERO_WORDS`]'s with linear minify and magnify filters.
++const PIXEL_ZERO_LINEAR_WORDS: u64 = PIXEL_ZERO_WORDS | 1 << 9 | 1 << 11;
++
++/// `GLSL.std.450`'s `Floor`.
++const GLSL_FLOOR: u32 = 8;
++const OP_EXT_INST: u16 = 12;
+ const OP_DPDX: u16 = 207;
+ const OP_DPDY: u16 = 208;
+ const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
+ const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+ const OP_IMAGE_GATHER: u16 = 96;
+ const OP_SWITCH: u16 = 251;
++const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
+ 
+ /// The image-operand mask bits of `ConstOffset` and `Offset`.
+ const CONST_OFFSET: u32 = 0x8;
+@@ -455,6 +465,81 @@ fn a_function_past_the_arms_bound_is_refused() {
+     }
+ }
+ 
++/// The kernel of `n` samples at loaded `int2` offsets ([`samples_kernel`]) through the constexpr
++/// sampler of words `words`.
++fn pixel_kernel(n: u32, words: u64) -> String {
++    let nearest = format!("[i64 {NEAREST_WORDS}, i64 0]");
++    let k = samples_kernel(n, OffsetShape::Loaded);
++    assert!(k.contains(&nearest));
++    k.replace(&nearest, &format!("[i64 {words}, i64 0]"))
++}
++
++/// A nearest, clamp-to-zero constexpr pixel sampler's sample with a dynamic offset moves its
++/// texel's centre by the offset's low four bits: no `Offset` operand, no switch and neither
++/// feature, on every profile, so a function takes any number of them, here sixty-four (an
++/// `8x8` block's reads), past `OFFSET_ARMS_PER_FUNCTION` arms many times over. The sample still
++/// reads the border through the device's own address mode (no fetch), and the moved centre's
++/// `floor` of a subnormal coordinate is noted. The same sampler filtering linearly has no texel's
++/// centre: its offset stays the operand, or its arms.
++#[test]
++fn a_nearest_pixel_sampler_s_offset_moves_its_texel_s_centre() {
++    let Some(bc) = assemble("pixel", &pixel_kernel(64, PIXEL_ZERO_WORDS)) else {
++        return;
++    };
++    let with_operand_features = profile("amd-780m-radv").expect("radv");
++    let profiles = armed_profiles()
++        .into_iter()
++        .chain([("amd-780m-radv", with_operand_features.clone())]);
++    for (name, p) in profiles {
++        let a = compile(&bc, "k", &p).unwrap_or_else(|e| panic!("{name}: {e}"));
++        assert!(
++            !a.requirements.features.contains(&VkFeature::Maintenance8),
++            "{name}"
++        );
++        assert!(
++            a.precision.contains(&PrecisionNote::DeviceDenormals),
++            "{name}"
++        );
++        assert!(
++            !a.precision.contains(&PrecisionNote::PixelSamplerScaling),
++            "{name}"
++        );
++        let (_, words) = link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{name}: {e}"));
++        let all = insts(&words);
++        let count = |op: u16| all.iter().filter(|(o, _)| *o == op).count();
++        assert!(!has_offset_operand(&words), "{name}");
++        assert_eq!(count(OP_SWITCH), 0, "{name}");
++        assert_eq!(
++            with_operand(&words, OP_IMAGE_SAMPLE_EXPLICIT_LOD, 5, CONST_OFFSET),
++            0,
++            "{name}"
++        );
++        assert_eq!(count(OP_IMAGE_SAMPLE_EXPLICIT_LOD), 64, "{name}");
++        // The offset as Metal reads it, `OpBitFieldSExtract(v, 0, 4)`, once a sample.
++        assert_eq!(count(OP_BIT_FIELD_S_EXTRACT), 64, "{name}");
++        let floors = all
++            .iter()
++            .filter(|(o, i)| *o == OP_EXT_INST && i.get(4) == Some(&GLSL_FLOOR))
++            .count();
++        assert!(floors > 0, "{name}");
++    }
++    let Some(bc) = assemble("linear", &pixel_kernel(1, PIXEL_ZERO_LINEAR_WORDS)) else {
++        return;
++    };
++    let a = compile(&bc, "k", &with_operand_features).expect("linear");
++    let (_, words) = link_and_validate(&a, &with_operand_features).expect("linear");
++    assert!(has_offset_operand(&words));
++    for (name, p) in armed_profiles() {
++        let a = compile(&bc, "k", &p).unwrap_or_else(|e| panic!("{name}: {e}"));
++        let (_, words) = link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{name}: {e}"));
++        assert_eq!(
++            with_operand(&words, OP_IMAGE_SAMPLE_EXPLICIT_LOD, 5, CONST_OFFSET),
++            255,
++            "{name}"
++        );
++    }
++}
++
+ /// A function lowered for a texture held as its planes at its slot
+ /// (`LoweringInputs::two_plane_slots`) samples an `RGB10A8_2P_XR10` texture's alpha plane again
+ /// with the site's operands: an armed offset's switch again, whose arms count among the

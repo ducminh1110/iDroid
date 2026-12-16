@@ -10,7 +10,7 @@
 # IDROID_HOST_OS stands in for the host's `uname -s` where a test cannot change it.
 set -u
 # the repository root, two levels up from gpu/tests/
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/../.." || exit 1
 
 fail=0
 ok()  { echo "  ok   $1"; }

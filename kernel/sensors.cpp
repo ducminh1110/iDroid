@@ -50,6 +50,7 @@ void report_location(const Report& r) {
     g_shared->fix_at_ns = at;
     g_shared->fix_generation.fetch_add(1, std::memory_order_release);
   }
+  shm::futex_wake_all(&g_shared->fix_generation);
   // Never log coordinates; only note when the first fix arrives.
   if (first) logf("ikernel: location: first fix (accuracy %.0f m)", f.horizontal_accuracy);
 }
@@ -59,6 +60,31 @@ bool location(Fix* out, uint32_t* generation, int64_t* age_ms) {
   shm::Hold hold(g_shared->lock);
   const uint32_t g = g_shared->fix_generation.load(std::memory_order_relaxed);
   if (g == 0) return false;
+  *out = g_shared->fix;
+  *generation = g;
+  const int64_t age = boottime_ns() - g_shared->fix_at_ns;
+  *age_ms = age > 0 ? age / 1000000 : 0;
+  return true;
+}
+
+bool wait_location(uint32_t seen_generation, int timeout_ms, Fix* out, uint32_t* generation,
+                   int64_t* age_ms) {
+  if (!g_shared) return false;
+  uint32_t cur = g_shared->fix_generation.load(std::memory_order_acquire);
+  if (cur == 0 || cur == seen_generation) {
+    if (timeout_ms < 0) {
+      bool interrupted = false;
+      while ((cur == 0 || cur == seen_generation) && !interrupted) {
+        shm::wait(&g_shared->fix_generation, cur, -1, &interrupted);
+        cur = g_shared->fix_generation.load(std::memory_order_acquire);
+      }
+    } else if (timeout_ms > 0) {
+      shm::wait(&g_shared->fix_generation, cur, static_cast<int64_t>(timeout_ms) * 1000000LL);
+    }
+  }
+  shm::Hold hold(g_shared->lock);
+  const uint32_t g = g_shared->fix_generation.load(std::memory_order_relaxed);
+  if (g == 0 || g == seen_generation) return false;
   *out = g_shared->fix;
   *generation = g;
   const int64_t age = boottime_ns() - g_shared->fix_at_ns;

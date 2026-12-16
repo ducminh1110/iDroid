@@ -4,6 +4,8 @@
 
 #include <linux/futex.h>
 #include <pthread.h>
+#include <semaphore.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -26,6 +28,44 @@
 namespace idroid::threads {
 
 Registration g_reg;
+bool g_qos_nice = true;
+
+namespace {
+int g_base_nice = 0;           // the process's niceness at its start (inherited by forks)
+bool g_nice_usable = false;    // qos_nice_init found it may go back to g_base_nice
+thread_local int t_nice = INT_MIN;  // the delta this thread has (INT_MIN: not set here)
+
+void set_nice_delta(int delta) {
+  if (!g_nice_usable || delta == t_nice) return;
+  if (setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), g_base_nice + delta) == 0) t_nice = delta;
+}
+}  // namespace
+
+void qos_nice_init() {
+  errno = 0;
+  const int base = getpriority(PRIO_PROCESS, 0);
+  if (base == -1 && errno) return;
+  // Going back up to the base takes RLIMIT_NICE (Android's init gives every process 40).
+  struct rlimit rl = {};
+  if (getrlimit(RLIMIT_NICE, &rl) != 0) return;
+  const bool back = rl.rlim_cur == RLIM_INFINITY || 20 - static_cast<long>(rl.rlim_cur) <= base;
+  g_base_nice = base;
+  g_nice_usable = g_qos_nice && back;
+  if (g_qos_nice && !back)
+    logf("ikernel: QoS niceness off: RLIMIT_NICE %ld would not let a thread back to nice %d",
+         static_cast<long>(rl.rlim_cur), base);
+}
+
+// Milder than Android's own background (+10): XNU lends a waiter's QoS to the thread it waits
+// on, which nothing here does, so a screen thread waiting on background work still gets it
+// done at a third of a processor's share under full load, not a tenth.
+constexpr int kNiceBackground = 6, kNiceUtility = 2;
+
+void qos_nice_apply(uint32_t qos) {
+  set_nice_delta(qos == 1 || qos == 2 ? kNiceBackground : qos == 3 ? kNiceUtility : 0);
+}
+
+void qos_nice_background(bool background) { set_nice_delta(background ? kNiceBackground : 0); }
 
 namespace {
 
@@ -42,6 +82,8 @@ struct Start {
   uint32_t kevent_flags = 0;  // workqueue start: registers are built on the new thread
   Worker* worker = nullptr;
   uint32_t sigmask = 0;       // creator's Darwin signal mask (0 for workqueue threads)
+  sem_t* ready = nullptr;     // only bsdthread_create waits for a live thread port
+  bool suspended = false;     // PTHREAD_START_SUSPENDED: held until thread_resume
 };
 void park_until_request(Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
@@ -55,6 +97,9 @@ void* host_thread_main(void* arg) {
   th->thread_port_key = s.port_key;
   __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
+  // A thread made by a background worker has its niceness: a plain thread starts at the
+  // process's own (a worker's is set as it takes its work).
+  if (!s.worker) qos_nice_apply(0);
   if (s.worker) {
     t_worker = s.worker;
     // A new workqueue thread: build its upcall here, where waiting is allowed.
@@ -70,6 +115,15 @@ void* host_thread_main(void* arg) {
   th->tsd = s.regs.x18;
   // XNU writes the thread's port into its TSD slot along with the TSD base.
   *reinterpret_cast<uint32_t*>(s.regs.x18 + g_reg.mach_thread_self_offset) = th->thread_port;
+  // pthread_create_suspended_np: the creator sets the thread up and thread_resume's it. The
+  // count is up before the creator learns of the thread, so its thread_resume finds it. A thread
+  // the live table has no room for cannot be found, so it could never be resumed: it starts at
+  // once (as every thread did before), rather than wait for ever.
+  const bool hold = s.suspended && thread_registered(th);
+  if (hold) __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  if (s.ready) sem_post(s.ready);
+  for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;)
+    futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
   idroid_enter_guest_regs(&s.regs.x[0]);
 }
 
@@ -190,8 +244,9 @@ bool wq_regs(const Worker& w, uint32_t flags, bool reuse, GuestRegs* out, uint64
       }
     } else {
       g_kevent_requested[0].store(false);
-      n = kevent::workq_collect(changes, nchanges, list, data, kKeventDataSize, &left, false);
-      if (kevent::workq_pending(false)) kevent_request(false);
+      bool pending;
+      n = kevent::workq_collect(changes, nchanges, list, data, kKeventDataSize, &left, false, &pending);
+      if (pending) kevent_request(false);
       if (n <= 0) return false;
     }
     r.x[3] = list;
@@ -203,6 +258,9 @@ bool wq_regs(const Worker& w, uint32_t flags, bool reuse, GuestRegs* out, uint64
   r.x[4] = flags | 0x00200000 /*TSD_BASE_SET*/ | (reuse ? 0x00020000 /*REUSE*/ : 0);
   r.x18 = self + g_reg.tsd_offset;
   *out = r;
+  // (On the worker's own thread: its start, or its return for more work.) The manager
+  // thread carries no QoS: the process's own niceness.
+  qos_nice_apply((flags & 0x00004000 /*PRIO_QOS*/) ? (flags & 0xfff) : 0);
   return true;
 }
 
@@ -391,6 +449,9 @@ void workloop_request(uint64_t id, int32_t qos) {
 
 void reset_after_fork() {
   t_worker = nullptr;
+  // The child's one thread may be a background worker's copy: the process's own niceness.
+  t_nice = INT_MIN;
+  qos_nice_apply(0);
   new (&g_wq_lock) Lock();
   g_idle = nullptr;
   g_nworkers = 0;
@@ -417,23 +478,39 @@ void kevent_request(bool manager) {
                                : (0x00040000 | 0x00004000 | 4 | kFlagKevent)});
 }
 
-void spawn(const GuestRegs& r, uint32_t port) {
+int spawn(const GuestRegs& r, uint32_t port, bool suspended) {
+  sem_t ready;
+  if (sem_init(&ready, 0, 0)) return errno;
   auto* s = new Start{r, port, ipc::kobject_key(port, mig::Kobj::kThread)};
+  s->ready = &ready;
+  s->suspended = suspended;
   if (ThreadHost* cur = current_thread()) s->sigmask = cur->guest_sigmask;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   pthread_attr_setstacksize(&attr, 64 * 1024);
   pthread_t t;
-  create_host_thread(&t, &attr, host_thread_main, s);
+  int err = create_host_thread(&t, &attr, host_thread_main, s);
   pthread_attr_destroy(&attr);
+  if (err) {
+    delete s;
+  } else {
+    // A decoder may query the port as soon as pthread_create returns. The host pthread
+    // existing is not enough: thread_prepare must have registered it and the child must
+    // have published both its port and the TSD slot pthread_join reads.
+    while (sem_wait(&ready))
+      if (errno != EINTR) fatal("waiting for guest thread");
+  }
+  sem_destroy(&ready);
+  return err;
 }
 
 // bsdthread_create(func, func_arg, stack, pthread, flags)
 trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   uint32_t flags = static_cast<uint32_t>(a[4]);
   if (!(flags & 0x01000000)) return trap::Sys::fail(darwin::EINVAL_);  // PTHREAD_START_CUSTOM
-  flags &= ~0x20000000u;                                               // SUSPENDED
+  const bool suspended = flags & 0x20000000u;                          // PTHREAD_START_SUSPENDED
+  flags &= ~0x20000000u;
   flags |= 0x10000000;                                                 // TSD_BASE_SET
   uint32_t port = ipc::kobject_port(mig::Kobj::kThread, 0);
   GuestRegs r{};
@@ -446,12 +523,13 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   r.x[5] = flags;
   r.sp = a[2];
   r.x18 = a[3] + g_reg.tsd_offset;
-  // The port is in the new thread's TSD before the call returns: pthread_join reads it
-  // to tell a running thread from an exited one.
-  *reinterpret_cast<uint32_t*>(r.x18 + g_reg.mach_thread_self_offset) = port;
-  spawn(r, port);
   ILOG(kTrap, "  bsdthread_create: port %#x pthread %#llx sig %#llx flags %#x", port,
        (unsigned long long)a[3], (unsigned long long)*reinterpret_cast<uint64_t*>(a[3]), flags);
+  if (int err = spawn(r, port, suspended)) {
+    ipc::kobject_destroy(port);
+    ipc::port_deallocate(port);
+    return trap::Sys::fail(darwin::err(err));
+  }
   return trap::Sys::ok(a[3]);
 }
 

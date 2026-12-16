@@ -6,13 +6,16 @@
 // 2. Simultaneous owner pidfd death + new ON command wake in TorchSession::handle_poll.
 // 3. Inherited writable /dev/idroid-torch descriptors across fork() and dup().
 // 4. O_WRONLY packet-mode (O_DIRECT) framing preserved with O_NONBLOCK.
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -452,6 +455,172 @@ static void test_wronly_packet_mode() {
   check(wait_desired(torch::kRequestRelease, 0, 0.0f), "O_WRONLY close released ON");
 }
 
+static uint64_t monotonic_ms() {
+  struct timespec ts {};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000 + static_cast<uint64_t>(ts.tv_nsec) / 1000000;
+}
+
+static int pick_loopback_port() {
+  int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return -1;
+  sockaddr_in sa{};
+  sa.sin_family = AF_INET;
+  sa.sin_port = 0;
+  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t len = sizeof sa;
+  int port = -1;
+  if (bind(fd, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0 &&
+      getsockname(fd, reinterpret_cast<sockaddr*>(&sa), &len) == 0) {
+    port = ntohs(sa.sin_port);
+  }
+  close(fd);
+  return port;
+}
+
+static int connect_loopback(int port) {
+  for (int i = 0; i < 100; ++i) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(static_cast<uint16_t>(port));
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0) return fd;
+    close(fd);
+    usleep(10000);
+  }
+  return -1;
+}
+
+static bool recv_exact_timeout(int fd, void* out, size_t n, int timeout_ms) {
+  uint8_t* p = static_cast<uint8_t*>(out);
+  size_t have = 0;
+  while (have < n) {
+    pollfd pfd = {fd, POLLIN, 0};
+    if (poll(&pfd, 1, timeout_ms) <= 0) return false;
+    ssize_t r = recv(fd, p + have, n - have, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return false;
+    have += static_cast<size_t>(r);
+  }
+  return true;
+}
+
+static pthread_mutex_t g_scan_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t g_scan_bgra[4 * 4 * 4] = {};
+static uint8_t g_scan_seq = 1;
+
+static bool test_lock_scanout(hostlink::Picture* pic) {
+  pthread_mutex_lock(&g_scan_lock);
+  g_scan_bgra[0] = ++g_scan_seq;
+  pic->pixels = g_scan_bgra;
+  pic->width = 4;
+  pic->height = 4;
+  pic->bytes_per_row = 16;
+  pic->rgba16f = false;
+  return true;
+}
+
+static void test_unlock_scanout() { pthread_mutex_unlock(&g_scan_lock); }
+
+// Covers panel cursor protocol compatibility ('IDCU' opt-in) and immediate timedwait wakeup
+// of cursor packets during the 30 Hz CPU scanout interval.
+static void test_panel_cursor_protocol() {
+  int port = pick_loopback_port();
+  check(port > 0, "ephemeral panel port picked");
+  if (port <= 0) return;
+
+  hostlink::g_port = port;
+  hostlink::set_scanout(test_lock_scanout, test_unlock_scanout);
+  const uint8_t c_rgba[16] = {0x10, 0x20, 0x30, 0xff, 0x40, 0x50, 0x60, 0x80,
+                              0x70, 0x80, 0x90, 0xff, 0xa0, 0xb0, 0xc0, 0x40};
+  hostlink::cursor_image(2, 2, c_rgba);
+  hostlink::cursor_pos(10, 20, 2, 2, 1920, 1080, true);
+
+  // Client A omits 'IDCU' (simulates tools/panel.py): must receive IDPW and IDFB, never IDCB/IDCP.
+  int fd_a = connect_loopback(port);
+  check(fd_a >= 0, "Client A connected to hostlink");
+  if (fd_a >= 0) {
+    uint32_t hdr[4] = {};
+    check(recv_exact_timeout(fd_a, hdr, sizeof hdr, 1000) && hdr[0] == 0x57504449u,
+          "Client A received IDPW");
+    check(recv_exact_timeout(fd_a, hdr, sizeof hdr, 1000) && hdr[0] == 0x42464449u,
+          "Client A received IDFB instead of cursor");
+    uint8_t fbuf[4 * 4 * 4] = {};
+    check(recv_exact_timeout(fd_a, fbuf, sizeof fbuf, 1000), "Client A read full IDFB payload");
+    hostlink::cursor_pos(11, 22, 2, 2, 1920, 1080, true);
+    pollfd pfd = {fd_a, POLLIN, 0};
+    check(poll(&pfd, 1, 60) == 0, "Client A without IDCU never receives IDCB/IDCP");
+    close(fd_a);
+  }
+
+  // Client B sends 'IDCU' opt-in and verifies IDCB, IDCP, and immediate wakeup during scanout gap.
+  int fd_b = connect_loopback(port);
+  check(fd_b >= 0, "Client B connected to hostlink");
+  if (fd_b >= 0) {
+    uint32_t opt_in[5] = {0x55434449u, 1u, 0u, 0u, 0u};
+    check(send(fd_b, opt_in, sizeof opt_in, 0) == static_cast<ssize_t>(sizeof opt_in),
+          "Client B sent IDCU opt-in");
+    bool saw_pw = false, saw_cb = false, saw_cp = false;
+    for (int i = 0; i < 6 && !(saw_pw && saw_cb && saw_cp); ++i) {
+      uint32_t hdr[4] = {};
+      if (!recv_exact_timeout(fd_b, hdr, sizeof hdr, 1000)) break;
+      if (hdr[0] == 0x57504449u) {
+        saw_pw = true;
+      } else if (hdr[0] == 0x42434449u) {
+        check(hdr[1] == 2 && hdr[2] == 2, "IDCB 2x2 dimensions");
+        uint8_t got_rgba[16] = {};
+        check(recv_exact_timeout(fd_b, got_rgba, sizeof got_rgba, 1000) &&
+                  memcmp(got_rgba, c_rgba, sizeof c_rgba) == 0,
+              "IDCB payload matches");
+        saw_cb = true;
+      } else if (hdr[0] == 0x50434449u) {
+        int16_t x = static_cast<int16_t>(hdr[1] & 0xFFFFu);
+        int16_t y = static_cast<int16_t>((hdr[1] >> 16) & 0xFFFFu);
+        check(x == 11 && y == 22 && (hdr[3] & 0x80000000u) != 0, "IDCP coords & visible");
+        saw_cp = true;
+      } else if (hdr[0] == 0x42464449u) {
+        uint8_t fbuf[4 * 4 * 4] = {};
+        check(recv_exact_timeout(fd_b, fbuf, sizeof fbuf, 1000), "Client B drained IDFB");
+      } else {
+        check(false, "unexpected packet magic on Client B");
+        break;
+      }
+    }
+    check(saw_pw && saw_cb && saw_cp, "Client B received IDPW, IDCB, and IDCP");
+
+    // Ensure a fresh scan just occurred so the next changed() enters the 30 Hz timed wait.
+    hostlink::changed();
+    bool got_frame = false;
+    for (int i = 0; i < 4; ++i) {
+      uint32_t hdr[4] = {};
+      if (!recv_exact_timeout(fd_b, hdr, sizeof hdr, 1000)) break;
+      if (hdr[0] == 0x42464449u) {
+        uint8_t fbuf[4 * 4 * 4] = {};
+        got_frame = recv_exact_timeout(fd_b, fbuf, sizeof fbuf, 1000);
+        break;
+      }
+    }
+    check(got_frame, "Client B synced on IDFB before cooldown wake test");
+
+    hostlink::changed();
+    usleep(3000);
+    const uint64_t t0 = monotonic_ms();
+    hostlink::cursor_pos(42, 84, 2, 2, 1920, 1080, true);
+    uint32_t hdr[4] = {};
+    check(recv_exact_timeout(fd_b, hdr, sizeof hdr, 500) && hdr[0] == 0x50434449u,
+          "Client B woke out of scanout timedwait with IDCP before IDFB");
+    const uint64_t elapsed = monotonic_ms() - t0;
+    int16_t wx = static_cast<int16_t>(hdr[1] & 0xFFFFu);
+    int16_t wy = static_cast<int16_t>((hdr[1] >> 16) & 0xFFFFu);
+    check(wx == 42 && wy == 84 && elapsed < 25, "IDCP woke immediately during scanout gap");
+    close(fd_b);
+  }
+
+  hostlink::set_scanout(nullptr, nullptr);
+}
+
 int main() {
   shm::init();
   torch::init();
@@ -460,6 +629,7 @@ int main() {
   test_owner_watch_without_pidfd();
   test_inherited_descriptor_writes();
   test_wronly_packet_mode();
+  test_panel_cursor_protocol();
   if (failures != 0) {
     fprintf(stderr, "%d torchtest failure(s)\n", failures);
     return 1;

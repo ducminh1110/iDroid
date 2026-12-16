@@ -1,0 +1,15 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="gpu_required">iOS 需要能為它繪製的 GPU，這臺裝置的 GPU 不行。已安裝的內容會保留。</string>
+    <string name="gpu_unsupported">GPU 無法為 iOS 繪製：不支援這臺裝置。</string>
+    <string name="gpu_required_android">硬體渲染需要 Android 11 或更新版本：不支援這臺裝置。</string>
+    <string name="gpu_required_build">這個版本的 App 不帶 GPU 支援。</string>
+    <string name="gpu_required_report">回報這臺裝置的 GPU 時，請複製下面的詳情。</string>
+    <string name="gpu_cpu_anyway">仍然使用 CPU 渲染</string>
+    <string name="gpu_cpu_title">使用 CPU 渲染？</string>
+    <string name="gpu_cpu_detail">這臺裝置不受支援。iOS 用處理器代替 GPU 繪製時會卡頓、幀率很低，部分介面和應用程式顯示異常。\n\n這是預期行為，不是 bug：這臺裝置上的速度和顯示問題不會被處理。</string>
+    <string name="gpu_cpu_confirm">仍然使用</string>
+    <string name="gpu_cpu_wait">仍然使用（%1$d）</string>
+    <string name="settings_cpu_rendering">CPU 渲染（不受支援）</string>
+    <string name="settings_cpu_rendering_detail">這臺裝置的 GPU 無法為 iOS 繪製，iOS 仍然啟動。很慢；速度和顯示問題屬於預期。</string>
+</resources>

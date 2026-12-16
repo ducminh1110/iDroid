@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sasavn <51678283+Sasavn@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 11:39:43 +0300
+Subject: [PATCH] Declaring an escaped import alone takes no cache maintenance
+
+An escaped non-coherent import is declared only when a command may
+reach it through an address. Check that a private fill performs no
+extra cache maintenance. Keep the checks for an unbound read and a
+possible write, which require different cache operations.
+
+Upstream-Status: Pending
+Signed-off-by: Sasavn <51678283+Sasavn@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ .../reims-vgpu-vulkan/src/rt_platform/buffer.rs  | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index aeff24912d6a6675f584ecf1a54726ba053e58be..b5e573728de98b281a62ac308aa7c5dffee9a991 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -8733,9 +8733,9 @@ mod tests {
+         }
+     }
+ 
+-    /// A direct non-coherent host-pointer import whose buffer escapes (`escaped_copy`) is
+-    /// declared to rt via `use_heap` at commits with unbound writes (so address-only GPU accesses
+-    /// receive full submission flush and completion invalidate) without triggering CPU copy-in.
++    /// A private fill does no cache maintenance for an escaped non-coherent import. An
++    /// address-only read flushes the import. A possible write also invalidates it. None of
++    /// these commits needs a CPU copy.
+     #[test]
+     fn an_escaped_non_coherent_import_is_declared_to_rt_at_commit_on_vulkan() {
+         use super::super::copied::{COMMITS_CODES, DECLARATIONS_CODE, DECLARING_COMMITS_CODE};
+@@ -8778,6 +8778,11 @@ mod tests {
+         escapes.add(&escaped.expect("non-coherent import escaped handle"));
+         let codes = [DECLARATIONS_CODE, DECLARING_COMMITS_CODE];
+         let before_blit = codes.map(counted);
++        let maintenance = || {
++            let m = device.rt().counters().metrics();
++            (m.shared_flushed_bytes, m.shared_invalidated_bytes)
++        };
++        let before_fill = maintenance();
+         let fill = BlitCmd::FillBuffer {
+             buffer: &private,
+             range: NsRange::new(0, 64),
+@@ -8789,6 +8794,11 @@ mod tests {
+             before_blit,
+             "a private fill reaches no escaped block"
+         );
++        assert_eq!(
++            maintenance(),
++            before_fill,
++            "an import that no command reaches by address takes no cache maintenance"
++        );
+ 
+         let (sum_args, argwrite) = unbound_pipelines(&device);
+         let address = buffer.gpu_address().to_le_bytes();

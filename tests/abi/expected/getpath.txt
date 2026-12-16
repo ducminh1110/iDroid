@@ -1,0 +1,3 @@
+data: literal=1 same after unlink=1
+data (deleted): literal=1 same after unlink=1
+end: reached

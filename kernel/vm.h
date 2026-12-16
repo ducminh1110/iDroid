@@ -45,6 +45,8 @@ void reserve_all();
 
 // Drops every guest mapping and starts over (exec).
 void reset();
+void before_fork();
+void after_fork();
 
 struct Range { uint64_t lo, hi; };  // page-aligned [lo, hi)
 // Drops every guest mapping except the sorted, non-overlapping `kept` ranges (inherited
@@ -76,11 +78,25 @@ int map_anon(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, int p
 int protect(uint64_t addr, uint64_t size, int prot);
 int deallocate(uint64_t addr, uint64_t size);
 
+// Per-process deferred reclamation ring buffer (mach_vm_deferred_reclamation_buffer_* and
+// mach_vm_reclaim_update_kernel_accounting_trap). Returns a kern_return_t / mach_error_t.
+int reclaim_allocate(uint32_t len, uint32_t max_len, uint64_t* addr_out,
+                     uint64_t* timestamp_out);
+int reclaim_flush(uint32_t max_entries, uint64_t* bytes_reclaimed_out,
+                  uint64_t* timestamp_out);
+int reclaim_resize(uint32_t new_len, uint64_t* bytes_reclaimed_out,
+                   uint64_t* timestamp_out);
+int reclaim_query(uint64_t* addr_out, uint64_t* size_out);
+int reclaim_update_accounting(uint64_t* bytes_reclaimed_out, uint64_t* timestamp_out);
+void reset_reclaim_lock_after_fork();
+
 // Writes n bytes over executable guest code and leaves the pages readable and executable.
 // In place where the host lets a mapping be writable and executable at once; else the
 // pages become memory of the process's own with the same bytes, put there in one step
-// (other threads may be running in them). False if neither can be done.
-bool write_code(uint64_t addr, const void* bytes, size_t n);
+// (other threads may be running in them). False if neither can be done. A write the
+// shared cache keeps across exec (cache_kept: the next program may run the bytes as they
+// are) does not count as one that makes the cache's kept pages dirty.
+bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept = false);
 
 // Makes the private anonymous memory [addr, addr + len) memory that can be mapped a second
 // time (share_at): its bytes go into a memory file, which takes their place at the same

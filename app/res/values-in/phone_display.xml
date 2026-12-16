@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="phone_display">Layar</string>
+    <string name="display_next_boot">Berlaku saat iPhone dimulai berikutnya.</string>
+    <string name="phone_zoom">Ukuran antarmuka</string>
+    <string name="phone_quality">Kualitas render</string>
+    <string name="phone_quality_no_clock">tanpa jam di bilah status</string>
+    <string name="phone_pixel_perfect">Tampilan presisi piksel</string>
+    <string name="phone_pixel_perfect_detail">Memosisikan layar iPhone di tengah dengan skala 1:1 dan bilah hitam jika muat. Memperkecilnya agar pas di jendela yang lebih kecil.</string>
+    <string name="phone_points">Lebar %1$d pt · makin kecil angkanya, makin besar antarmuka</string>
+    <string name="phone_next_boot">Disimpan. Paksa berhenti iDroid di Pengaturan aplikasi Android lalu buka lagi untuk menerapkannya. Bawaannya 390 pt pada 3×.</string>
+    <string name="phone_quality_auto">Otomatis · 2× jika Penghemat Baterai Android aktif saat mulai, jika tidak 3×</string>
+</resources>

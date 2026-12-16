@@ -86,13 +86,13 @@ copy, not with what a frame changed:
   result buffer and a texture over a buffer reached every byte of their copy, so a commit compared
   the whole copy, 4 KiB at a time. They now reach the buffer's own bytes, as Metal's bounds have
   it, and up to 64 ranges a copy stay apart (16 before). A commit's scan went from about 4 ms to
-  1.4 ms (reims-vgpu patch 0014).
+  1.4 ms.
 - **The copy in.** PowerVR keeps a texture over a buffer in an image of its own even at the rows'
   own pitch, and metal2vulkan copied a Shared block's bytes into such an image at every submission
   that used it. A copy of guest pages is written by the host only as it syncs it, so each copy
-  now announces its host writes (`Block::announce_host_writes`, metal2vulkan patch 0023), each
-  sync names the chunks it wrote (`host_writes_done`, reims-vgpu patch 0015), and a texture over
-  the copy takes its bytes in only after a write changed them.
+  now announces its host writes to metal2vulkan (`Block::announce_host_writes`). At each sync,
+  reims-vgpu names the chunks it wrote (`host_writes_done`). A texture over the copy takes
+  its bytes in only after a write changed them.
 
 ## Testing
 

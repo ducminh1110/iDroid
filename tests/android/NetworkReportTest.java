@@ -16,6 +16,13 @@ public final class NetworkReportTest {
         check("B", true, null);
         check("+", false, "+T?");
         check("++", false, "++T");
+        check("+D", false, "+-T");
+        check("+D+", true, "+-+");
+        check("-D-", true, "---");
+        check("+DS", true, "+-S");
+        check("+DH", true, "+-H");
+        check("+DT", true, "+-T");
+        check("+DX", true, null);
         check("+-", true, "+-?");
         check("-T", true, "-T?");
         for (String result : new String[]{"+++", "-++", "++-", "++H", "++T", "++S"})

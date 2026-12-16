@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// What gpu-host has in place of display_out.hpp and frame_hint.hpp on a Linux host (the Docker
+// What gpu-host has in place of display_out.hpp on a Linux host (the Docker
 // image), where there is neither an app to show the panel's pictures as the buffers they were
 // drawn in (AImageReader, AHardwareBuffer, the display link) nor a performance hint session
 // (APerformanceHint).
@@ -23,10 +23,4 @@ class DisplayOut {
   uint32_t height() const { return 0; }
   bool showing() { return false; }
   void note_presented() {}
-};
-
-class FrameHint {
- public:
-  explicit FrameHint(void (*)(const char* fmt, ...)) {}
-  void report(int64_t, int64_t) {}
 };

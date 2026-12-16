@@ -1,0 +1,561 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kam <246449011+LiangKam@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 11:20:14 +0800
+Subject: [PATCH] Track copied buffer uses in runs of sync chunks
+
+Each side of a copy keeps up to 64 byte ranges. A 15 by 96 RGBA8
+blit at a 64 byte pitch overflows that limit even though only two
+4 KiB chunks are involved. The next commit then scans the entire
+copy. A writable use scans it again at completion.
+
+Round each nonempty clamped range before inserting it. Rounding the
+union reaches the same set of chunks as taking the union after
+rounding. Keep reads and writes independent, and retain the full
+fallback for unknown uses and more than 64 disjoint runs.
+
+For an accepted buffer/image blit, record a single span across
+padding smaller than a chunk. No whole chunk fits in such a gap at
+any buffer offset. Compute the span through the last texel only.
+This also bounds the work for tall padded images without touching
+the layout passed to the GPU.
+
+The runs of a pending Managed range already name chunks. Keep those
+indices when taking the range and restoring it after a refused commit.
+Exercise that retry alongside the copied-buffer and blit tests.
+
+Upstream-Status: Pending
+Signed-off-by: kam <246449011+LiangKam@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ .../reims-vgpu-vulkan/src/rt_platform/blit.rs |  56 +++--
+ .../src/rt_platform/buffer.rs                 |   2 +-
+ .../src/rt_platform/copied.rs                 | 217 +++++++++++++-----
+ 3 files changed, 204 insertions(+), 71 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/blit.rs b/crates/reims-vgpu-vulkan/src/rt_platform/blit.rs
+index edb413ac0c7f1a4f15f229795fd9aae7d9923a5f..90efd114c32f8acd0324e21242c1147adf6d5a03 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/blit.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/blit.rs
+@@ -58,7 +58,7 @@ use crate::core::raise::{OnFault, RaiseResult};
+ use crate::core::sync::Mutex;
+ 
+ use super::command::{Kept, OpenMark};
+-use super::copied::Used;
++use super::copied::{CHUNK, Used};
+ use super::diag::Use;
+ use super::fault::{EncoderKind, EncoderNames, Naming, Operands};
+ use super::unbuilt::{RtRefusal, Unbuilt, refuse, refused_as, rt_refused_texture};
+@@ -454,13 +454,16 @@ fn copy_bytes(
+     Ok(())
+ }
+ 
+-/// The buffer bytes of an accepted image copy, excluding padding between rows and images.
++/// Byte ranges covering exactly the chunks the accepted copy reaches. Only the sync of a copy
++/// uses these ranges. The blit itself retains the original offset, pitches and region.
+ fn buffer_image_ranges(
+     desc: &rt::TextureDescriptor,
+     [width, mut height, mut depth]: [u32; 3],
+     layout: rt::BufferLayout,
+     option: rt::BlitOption,
+ ) -> Option<impl Iterator<Item = Range<u64>>> {
++    use crate::core::num::ToU64 as _;
++
+     if height == 0
+         && matches!(
+             desc.texture_type,
+@@ -493,12 +496,19 @@ fn buffer_image_ranges(
+     } else {
+         u64::from(depth)
+     };
++    // A gap shorter than one chunk cannot hide a whole untouched chunk, even after the
++    // buffer's offset in its copy is added. Stop at the last row's end, before its padding.
++    let chunk = CHUNK.to_u64();
+     let mut run = row;
+-    if images > 0 && (rows == 1 || layout.bytes_per_row == row) {
+-        run = row.checked_mul(rows)?;
++    if images > 0 && (rows == 1 || layout.bytes_per_row.saturating_sub(row) < chunk) {
++        run = (rows - 1)
++            .checked_mul(layout.bytes_per_row)?
++            .checked_add(row)?;
+         rows = 1;
+-        if images == 1 || layout.bytes_per_image == run {
+-            run = run.checked_mul(images)?;
++        if images == 1 || layout.bytes_per_image.saturating_sub(run) < chunk {
++            run = (images - 1)
++                .checked_mul(layout.bytes_per_image)?
++                .checked_add(run)?;
+             images = 1;
+         }
+     }
+@@ -1053,20 +1063,15 @@ mod tests {
+         assert_eq!(ranges, Some(vec![]));
+     }
+ 
+-    /// A 3D copy reaches each row of each image, its padding between rows and between images
+-    /// left out; rows with no padding join into one range an image, and images with none into
+-    /// one range.
++    /// Gaps inside a chunk need no separate ranges. A copy never reaches past its last row.
+     #[test]
+-    fn a_3d_copy_reaches_its_rows_and_images_but_their_padding() {
++    fn a_3d_copy_joins_rows_and_images_over_small_gaps() {
+         let rgba = (rt::TextureType::Type3D, rt::PixelFormat::RGBA8Unorm);
+         // 4 texels of 4 bytes a row, 2 rows an image, 2 images.
+         let padded = ranges_of(rgba, [4, 2, 2], (8, 32, 128), NONE);
+-        assert_eq!(
+-            padded,
+-            Some(vec![(8, 24), (40, 56), (136, 152), (168, 184)])
+-        );
++        assert_eq!(padded, Some(vec![(8, 184)]));
+         let images_padded = ranges_of(rgba, [4, 2, 2], (8, 16, 64), NONE);
+-        assert_eq!(images_padded, Some(vec![(8, 40), (72, 104)]));
++        assert_eq!(images_padded, Some(vec![(8, 104)]));
+         let dense = ranges_of(rgba, [4, 2, 2], (8, 16, 32), NONE);
+         assert_eq!(dense, Some(vec![(8, 72)]));
+         let no_depth = ranges_of(rgba, [4, 2, 0], (8, 16, 32), NONE);
+@@ -1077,6 +1082,23 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn a_whole_chunk_of_padding_separates_rows_and_images() {
++        let r8 = (rt::TextureType::Type3D, rt::PixelFormat::R8Unorm);
++        let chunk = CHUNK.to_u64();
++        let at = chunk - 16;
++        let pitch = chunk + 16;
++        // The first row or image ends at a chunk boundary. Exactly one chunk fits the
++        // gap at this pitch. One byte less leaves both sides of the gap consecutive.
++        for (size, row, image) in [([16, 2, 1], pitch, 0), ([8, 2, 2], 8, pitch)] {
++            let ranges = ranges_of(r8, size, (at, row, image), NONE);
++            assert_eq!(ranges, Some(vec![(at, chunk), (2 * chunk, 2 * chunk + 16)]));
++        }
++        let joined = Some(vec![(at, 2 * chunk + 15)]);
++        assert_eq!(ranges_of(r8, [16, 2, 1], (at, pitch - 1, 0), NONE), joined);
++        assert_eq!(ranges_of(r8, [8, 2, 2], (at, 8, pitch - 1), NONE), joined);
++    }
++
+     /// A compressed format's copy reaches whole blocks: at a mip's edge, a region not a
+     /// multiple of the block covers each block it reaches, rows of blocks `per_row` apart.
+     #[test]
+@@ -1084,7 +1106,7 @@ mod tests {
+         let bc1 = (rt::TextureType::Type2D, rt::PixelFormat::BC1RGBA);
+         // 6x6 texels: 2x2 blocks of 4x4 texels, 8 bytes each, 16 bytes a row of blocks.
+         let padded = ranges_of(bc1, [6, 6, 1], (0, 64, 0), NONE);
+-        assert_eq!(padded, Some(vec![(0, 16), (64, 80)]));
++        assert_eq!(padded, Some(vec![(0, 80)]));
+         let dense = ranges_of(bc1, [6, 6, 1], (0, 16, 0), NONE);
+         assert_eq!(dense, Some(vec![(0, 32)]));
+         // A 2x2 level's one block.
+@@ -1102,7 +1124,7 @@ mod tests {
+         use rt::PixelFormat::{Depth16Unorm, Depth32Float, Depth32FloatStencil8, Stencil8};
+         let two_d = rt::TextureType::Type2D;
+         // 4x2 texels, rows 64 bytes apart: each row's bytes, 4 texels' of the aspect.
+-        let rows = |bytes: u64| Some(vec![(0, 4 * bytes), (64, 64 + 4 * bytes)]);
++        let rows = |bytes: u64| Some(vec![(0, 64 + 4 * bytes)]);
+         for (format, option, bytes) in [
+             (Depth16Unorm, NONE, 2),
+             (Depth16Unorm, DepthFromDepthStencil, 2),
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index 5777782cf55a457352628e56f8584f5d580864c0..aeff24912d6a6675f584ecf1a54726ba053e58be 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -168,7 +168,7 @@
+ //! command buffer whose uses of it can write it, before its completed handlers run or a waiter
+ //! returns, the bytes the GPU changed in the copy are written into the pages where the CPU did not
+ //! change them since, a byte both changed keeping the CPU's. A command buffer syncs the bytes its
+-//! uses reach alone, rounded out to 4 KiB chunks, up to 16 ranges a copy: a blit's, a buffer's
++//! uses reach alone, rounded out to 4 KiB chunks, up to 64 runs per side of a copy: a blit's, a buffer's
+ //! and a texture's over a buffer; a heap, a texture over a heap or over a buffer that went, a
+ //! range past 16 and an escaped copy sync the whole of the copy (`super::copied`, "By the bytes
+ //! each use reaches"). A Managed buffer's `didModifyRange:` over a copy, on a GPU where rt keeps a
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 38b9a25ba9a7b7a20c5fbf59bda076f7a1439c80..0e35162533c7a22cc9cda9279937c6be361691af 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -57,7 +57,7 @@
+ //!   `MTLComputeCommandEncoder.h`), `useHeap:` for a heap's resources and a residency set for
+ //!   its members; a shader reaches another resource's bytes only through that resource's
+ //!   address, which makes the copy escaped (below), and no header names a byte past a buffer's
+-//!   length as the buffer's. Ranges are joined where they touch, at most [`MAX_RANGES`] apart a
++//!   length as the buffer's. Ranges round out to 4 KiB chunks and join where they touch, at most [`MAX_RANGES`] apart a
+ //!   copy and command buffer; a sync goes through each range's 4 KiB chunks alone ("Compared a
+ //!   chunk at a time"). Every other use reaches every byte, and syncs the whole of the copy: a
+ //!   heap over the copy, whose resources its work may reach through their addresses; a texture
+@@ -771,16 +771,14 @@ impl Drop for Fresh {
+     }
+ }
+ 
+-/// A copy a command buffer uses, and the bytes of it its uses can read and can write ([`Used`]),
+-/// as ranges of the copy's bytes from its first, which is its block's.
++/// A copy a command buffer uses, and the 4 KiB chunks its uses reach.
+ #[derive(Clone)]
+ pub(super) struct CopyUse {
+     /// The copy.
+     copied: Arc<Copied>,
+-    /// The bytes its uses can read: the ranges they reach, or every byte for a use that reaches
+-    /// every byte ("By the bytes each use reaches").
++    /// Chunks reached for reading. Submission visits these and those reached for writing.
+     reads: Ranges,
+-    /// The bytes its uses can write: the ranges they reach, or every byte for a use that can
++    /// The chunks its uses can write: the ranges they reach, or every byte for a use that can
+     /// write it and reaches every byte; none where its uses can only read it. Kept intact for
+     /// `copy_in` even if [`refine_writes`] clears `writes_live`.
+     writes: Ranges,
+@@ -800,52 +798,61 @@ impl CopyUse {
+     }
+ }
+ 
+-/// The most byte ranges of a copy a command buffer's uses keep apart ([`Ranges`]): a range apart
+-/// from that many takes every byte of the copy, so a sync goes through at most as many runs of
+-/// chunks, plus one for the other side's.
+-const MAX_RANGES: usize = 16;
++/// Limit the number of disjoint runs of chunks tracked on each side of a [`CopyUse`].
++const MAX_RANGES: usize = 64;
+ 
+-/// The bytes of a copy a command buffer's uses reach, for reading or for writing ([`CopyUse`]).
++/// The chunks a command buffer can read or write. A read must never bridge a gap in the writes.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ enum Ranges {
+-    /// These ranges of the copy's bytes, by start, no two overlapping or touching, at most
+-    /// [`MAX_RANGES`] of them; none where no use reaches it so.
++    /// Half-open ranges of chunk indices, sorted and neither touching nor overlapping.
+     Known(Vec<Range<usize>>),
+-    /// Every byte of the copy: a use that names no range (the module's docs, "Synced for the
+-    /// command buffers that use it"), or a range apart from [`MAX_RANGES`] others.
++    /// An unbounded use or more than [`MAX_RANGES`] disjoint runs.
+     All,
+ }
+ 
+ impl Ranges {
+-    /// No bytes.
++    /// No chunks.
+     const EMPTY: Self = Self::Known(Vec::new());
+ 
+-    /// Whether it holds no byte.
++    /// Whether it holds no chunk.
+     fn is_empty(&self) -> bool {
+         matches!(self, Self::Known(ranges) if ranges.is_empty())
+     }
+ 
+-    /// Adds `bytes`, joined with each range it overlaps or touches; every byte, where it lies
+-    /// apart from [`MAX_RANGES`] ranges already.
++    /// Add the chunks reached by a nonempty, clamped byte range. Rounding each interval here
++    /// gives the same set of chunks as rounding after union, without charging a padded row for
++    /// another slot when it shares a chunk with the previous row or starts on the next chunk.
+     fn add(&mut self, bytes: Range<usize>) {
++        self.add_chunks(bytes.start / CHUNK..bytes.end.div_ceil(CHUNK));
++    }
++
++    /// Already rounded by the buffer whose pending ranges a commit takes or returns.
++    fn add_chunks(&mut self, chunks: Range<usize>) {
+         let Self::Known(ranges) = self else { return };
+-        let first = ranges.partition_point(|range| range.end < bytes.start);
+-        let count = ranges[first..].partition_point(|range| range.start <= bytes.end);
++        // Rows arrive in order. Extending the last run needs no search or allocation.
++        if let Some(last) = ranges.last_mut()
++            && last.start <= chunks.start
++            && chunks.start <= last.end
++        {
++            last.end = last.end.max(chunks.end);
++            return;
++        }
++        let first = ranges.partition_point(|range| range.end < chunks.start);
++        let count = ranges[first..].partition_point(|range| range.start <= chunks.end);
+         if count == 0 {
+             if ranges.len() == MAX_RANGES {
+                 *self = Self::All;
+             } else {
+-                ranges.insert(first, bytes);
++                ranges.insert(first, chunks);
+             }
+             return;
+         }
+         let last = first + count - 1;
+-        ranges[first] = bytes.start.min(ranges[first].start)..bytes.end.max(ranges[last].end);
++        ranges[first] = chunks.start.min(ranges[first].start)..chunks.end.max(ranges[last].end);
+         ranges.drain(first + 1..last + 1);
+     }
+ 
+-    /// The union of two sets, rounded out to chunks. Ranges in separate sets can touch the same
+-    /// chunk even when their bytes do not.
++    /// The union of two sets of chunks. A chunk reached by both is visited only once.
+     fn chunks<'a>(
+         &'a self,
+         other: &'a Self,
+@@ -865,8 +872,8 @@ impl Ranges {
+                 (_, Some(_)) => second.split_off_first(),
+                 _ => first.split_off_first(),
+             } {
+-                let start = end.max(next.start / CHUNK);
+-                let past = next.end.div_ceil(CHUNK);
++                let start = end.max(next.start);
++                let past = next.end;
+                 if start < past {
+                     end = past;
+                     return Some(start..past);
+@@ -1401,24 +1408,26 @@ impl Pending {
+         };
+         let bytes = at(bytes.start)..at(bytes.end);
+         if !bytes.is_empty() {
+-            self.add(&Ranges::Known(vec![bytes]));
++            let mut ranges = Ranges::EMPTY;
++            ranges.add(bytes);
++            self.add(&ranges);
+         }
+     }
+ 
+-    /// `ranges`, ranges of the copy's bytes in the buffer's, pending: the buffer's every byte,
++    /// Pending runs of chunks. Fall back to the buffer's entire span
+     /// where they lie apart from [`MAX_RANGES`] others.
+     fn add(&self, ranges: &Ranges) {
+         let mut named = self.named.lock();
+-        let Ranges::Known(ranges) = ranges else {
+-            *named = Ranges::Known(vec![self.span.clone()]);
+-            return;
+-        };
+-        for bytes in ranges {
+-            named.add(bytes.clone());
+-        }
+-        if *named == Ranges::All {
+-            *named = Ranges::Known(vec![self.span.clone()]);
++        if let Ranges::Known(runs) = ranges {
++            for run in runs {
++                named.add_chunks(run.clone());
++            }
++            if *named != Ranges::All {
++                return;
++            }
+         }
++        *named = Ranges::EMPTY;
++        named.add(self.span.clone());
+     }
+ 
+     /// The ranges pending, taken: none is pending since.
+@@ -1458,8 +1467,8 @@ pub(super) fn take_named(copies: &mut [CopyUse]) -> Taken {
+             if list.is_empty() {
+                 continue;
+             }
+-            for bytes in list {
+-                u.reads.add(bytes.clone());
++            for run in list {
++                u.reads.add_chunks(run.clone());
+             }
+             taken.push((pending, ranges));
+         }
+@@ -2108,7 +2117,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn blit_ranges_coalesce_clamp_and_fall_back_independently() -> Result<(), &'static str> {
++    fn blit_ranges_coalesce_and_clamp() -> Result<(), &'static str> {
+         let mut pages = chunks(3);
+         let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
+         let len = 3 * CHUNK;
+@@ -2126,7 +2135,7 @@ mod tests {
+         );
+         used.add_ranges(&copied, true, 0, std::iter::once(1..2));
+         let uses = used.take();
+-        assert_eq!(uses[0].reads, Ranges::Known(vec![10..30, len - 1..len]));
++        assert_eq!(uses[0].reads, Ranges::Known(vec![0..1, 2..3]));
+         assert_eq!(
+             uses[0]
+                 .reads
+@@ -2142,14 +2151,113 @@ mod tests {
+         );
+         used.add_ranges(&copied, false, 0, std::iter::once(2..3));
+         let uses = used.take();
+-        assert_eq!(uses[0].writes, Ranges::All);
++        assert_eq!(
++            uses[0].writes,
++            Ranges::Known(std::iter::once(0..1).collect())
++        );
+         assert_eq!(
+             uses[0].reads,
+-            Ranges::Known(std::iter::once(2..3).collect())
++            Ranges::Known(std::iter::once(0..1).collect())
++        );
++        Ok(())
++    }
++
++    /// A Managed buffer starts within the third chunk. A failed commit returns its
++    /// pending runs in chunk units. A retry must not round those indices a second time.
++    #[test]
++    fn pending_chunks_survive_a_refused_commit() -> Result<(), &'static str> {
++        let mut pages = chunks(8);
++        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
++        // SAFETY: the pages outlive the copy.
++        let copied = Arc::new(unsafe { copy_of(home, 8 * CHUNK, Kind::Merges) }.ok_or("copy")?);
++        let pending = Arc::new(Pending::new(
++            &copied,
++            (2 * CHUNK + 32).to_u64(),
++            (5 * CHUNK).to_u64(),
++        ));
++        pending.name(0..64);
++        pending.name((3 * CHUNK - 33).to_u64()..(3 * CHUNK - 31).to_u64());
++        let used = Used::default();
++        for attempt in 0..2 {
++            used.note_named(&copied, &pending);
++            let mut uses = used.take();
++            let taken = take_named(&mut uses);
++            assert_eq!(uses[0].reads, Ranges::Known(vec![2..3, 4..6]));
++            if attempt == 0 {
++                taken.give_back();
++            }
++        }
++        assert!(pending.take().is_empty());
++        pending.add(&Ranges::All);
++        assert_eq!(
++            pending.take(),
++            Ranges::Known(std::iter::once(2..8).collect())
++        );
++        Ok(())
++    }
++
++    #[test]
++    fn padded_rows_sync_only_their_chunks() -> Result<(), &'static str> {
++        let len = 16 * CHUNK;
++        let mut pages = chunks(len / CHUNK);
++        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
++        // SAFETY: the pages outlive the copy.
++        let copied = Arc::new(unsafe { copy_of(home, len, Kind::Merges) }.ok_or("copy")?);
++        let used = Used::default();
++        // More rows than the table can hold, sharing four chunks. The last entry crosses
++        // a chunk boundary, leaving one read-only chunk and one unused chunk in the gap.
++        used.add_ranges(
++            &copied,
++            true,
++            0,
++            (0..128_u64).map(|row| row * 128..row * 128 + 64),
++        );
++        let at = (7 * CHUNK).to_u64();
++        used.add_ranges(&copied, true, 0, std::iter::once(at - 1..at + 1));
++        used.add_ranges(
++            &copied,
++            false,
++            0,
++            std::iter::once((4 * CHUNK).to_u64()..(5 * CHUNK).to_u64()),
++        );
++        let uses = used.take();
++        let u = &uses[0];
++        assert_eq!(u.writes, Ranges::Known(vec![0..4, 6..8]));
++        let scanned = copied
++            .copy_in_use(u.reads.chunks(&u.writes, len), Some(&u.writes))
++            .1;
++        let back = copied.merge_back(u.writes.chunks(&Ranges::EMPTY, len)).1;
++        assert_eq!(
++            (scanned, back),
++            ((7 * CHUNK).to_u64(), (6 * CHUNK).to_u64())
+         );
+         Ok(())
+     }
+ 
++    #[test]
++    fn chunk_runs_keep_gaps_and_limit_each_side_separately() {
++        let mut writes = Ranges::EMPTY;
++        let mut reads = Ranges::EMPTY;
++        let len = (2 * MAX_RANGES + 2) * CHUNK;
++        for row in (0..MAX_RANGES).rev() {
++            let at = row * 2 * CHUNK;
++            writes.add(at..at + CHUNK);
++            reads.add(at + CHUNK..at + CHUNK + 1);
++        }
++        // Joining two runs in a full table consumes no extra slot. Writes still skip read-only chunks.
++        reads.add(2 * CHUNK - 1..3 * CHUNK + 1);
++        assert!(
++            writes
++                .chunks(&Ranges::EMPTY, len)
++                .flatten()
++                .eq((0..2 * MAX_RANGES).step_by(2))
++        );
++        assert!(reads.chunks(&writes, len).flatten().eq(0..2 * MAX_RANGES));
++        writes.add(len - CHUNK..len);
++        assert_eq!(writes, Ranges::All);
++        assert_ne!(reads, Ranges::All);
++    }
++
+     #[test]
+     fn a_full_shader_use_expands_a_local_blit_use() -> Result<(), &'static str> {
+         let mut pages = chunks(2);
+@@ -2166,7 +2274,7 @@ mod tests {
+             let expected = if shader_writes {
+                 Ranges::All
+             } else {
+-                Ranges::Known(std::iter::once(5..8).collect())
++                Ranges::Known(std::iter::once(0..1).collect())
+             };
+             assert_eq!(uses[0].writes, expected);
+         }
+@@ -2974,7 +3082,7 @@ mod tests {
+         let uses = used.take();
+         assert_eq!(
+             uses[0].writes,
+-            Ranges::Known(std::iter::once(CHUNK..CHUNK + 256).collect())
++            Ranges::Known(std::iter::once(1..2).collect())
+         );
+         // SAFETY: offsets lie within `len`.
+         unsafe {
+@@ -3012,7 +3120,7 @@ mod tests {
+         let uses = used.take();
+         assert_eq!(
+             uses[0].reads,
+-            Ranges::Known(std::iter::once(2 * CHUNK..3 * CHUNK).collect())
++            Ranges::Known(std::iter::once(2..3).collect())
+         );
+ 
+         // 3. Two-plane texture covers the entire backing buffer (chunks 1..3), not just plane 0.
+@@ -3022,7 +3130,7 @@ mod tests {
+         let uses = used.take();
+         assert_eq!(
+             uses[0].writes,
+-            Ranges::Known(std::iter::once(CHUNK..3 * CHUNK).collect())
++            Ranges::Known(std::iter::once(1..3).collect())
+         );
+ 
+         // 4. Empty `over()` range spans the full backing buffer; missing backing buffer -> `All`.
+@@ -3036,7 +3144,7 @@ mod tests {
+         let uses = used.take();
+         assert_eq!(
+             uses[0].reads,
+-            Ranges::Known(std::iter::once(CHUNK..3 * CHUNK).collect())
++            Ranges::Known(std::iter::once(1..3).collect())
+         );
+ 
+         let used = Used::default();
+@@ -3066,7 +3174,7 @@ mod tests {
+         let used = Used::default();
+         used.add_ranges(&copied, true, chunk, std::iter::once(0..256));
+         let uses = used.take();
+-        let span = Ranges::Known(std::iter::once(CHUNK..CHUNK + 256).collect());
++        let span = Ranges::Known(std::iter::once(1..2).collect());
+         assert_eq!((&uses[0].reads, &uses[0].writes), (&Ranges::EMPTY, &span));
+         // The GPU wrote a byte of the last chunk; the CPU writes a byte of the first.
+         // SAFETY: inside the copy and the pages.
+@@ -3111,7 +3219,7 @@ mod tests {
+         let uses = used.take();
+         assert_eq!(
+             uses[0].writes,
+-            Ranges::Known(std::iter::once(CHUNK..CHUNK + 256).collect())
++            Ranges::Known(std::iter::once(1..2).collect())
+         );
+         // The GPU writes a byte inside the buffer and one in the last chunk.
+         // SAFETY: inside the copy.
+@@ -3251,7 +3359,7 @@ mod tests {
+             .find(|u| Arc::ptr_eq(&u.copied, &c2))
+             .expect("c2");
+         assert_eq!(u1.reads, Ranges::All);
+-        assert_eq!(u1.writes, Ranges::Known(std::iter::once(0..64).collect()));
++        assert_eq!(u1.writes, Ranges::Known(std::iter::once(0..1).collect()));
+         assert!(u1.is_written());
+         assert_eq!(u2.reads, Ranges::All);
+         assert!(!u2.is_written());
+@@ -3267,7 +3375,10 @@ mod tests {
+             runs.add(chunk);
+         }
+         runs.add_run(4..7);
+-        assert_eq!((runs.runs.clone(), runs.whole.clone()), (vec![0..3, 4..7], None));
++        assert_eq!(
++            (runs.runs.clone(), runs.whole.clone()),
++            (vec![0..3, 4..7], None)
++        );
+         for k in 0..MAX_RUNS - 2 {
+             runs.add(8 + 2 * k);
+         }

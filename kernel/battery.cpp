@@ -23,6 +23,7 @@ namespace {
 // waits on it.
 struct Shared {
   shm::Lock lock;
+  std::atomic<bool> enabled{false};
   std::atomic<uint32_t> generation{0};
   Report report{};
   int64_t full_charge = 0;  // mAh, or 0 until a report can estimate it
@@ -81,6 +82,14 @@ void* watch_main(void* arg) {
 
 void init() {
   g_shared = new (shm::alloc(sizeof(Shared))) Shared();
+}
+
+void enable() {
+  g_shared->enabled.store(true, std::memory_order_release);
+}
+
+bool enabled() {
+  return g_shared && g_shared->enabled.load(std::memory_order_acquire);
 }
 
 bool wait_for_report() {

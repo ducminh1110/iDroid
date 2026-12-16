@@ -1,0 +1,23 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>dev.idroid.install.folder</string>
+  <key>CFBundleExecutable</key><string>Folder</string>
+  <key>CFBundleName</key><string>Android</string>
+  <key>CFBundleDisplayName</key><string>Android</string>
+  <key>CFBundlePackageType</key><string>XPC!</string>
+  <key>CFBundleVersion</key><string>15</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+  <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+  <key>MinimumOSVersion</key><string>16.0</string>
+  <key>NSExtension</key><dict>
+    <key>NSExtensionPointIdentifier</key><string>com.apple.fileprovider-nonui</string>
+    <key>NSExtensionFileProviderDocumentGroup</key><string>group.dev.idroid.install.folder</string>
+    <key>NSExtensionFileProviderReadOnly</key><true/>
+    <key>NSExtensionPrincipalClass</key><string>AndroidProvider</string>
+    <key>NSExtensionFileProviderSupportsEnumeration</key><true/>
+    <key>NSExtensionFileProviderEnabledByDefault</key><false/>
+    <key>NSFileProviderDefaultDomainEnabled</key><true/>
+    <key>NSFileProviderDefaultDomainVisible</key><true/>
+  </dict>
+</dict></plist>

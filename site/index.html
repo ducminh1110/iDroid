@@ -114,7 +114,7 @@
      "name": "Which phones can run it?",
      "acceptedAnswer": {
       "@type": "Answer",
-      "text": "An arm64 phone whose processor has LSE atomics, with Linux 5.13 or later (5.10 with PAC key control backported, 4.19 without PAuth), 6 GB of memory (8 GB recommended) and 50 GB of free storage. Support for 4 GB is experimental. Since version 0.3 the processor no longer needs PAuth, RCpc or JSCVT, so phones such as the Pixel 6 run it too. Hardware rendering requires Android 11 or later and a supported Qualcomm Adreno GPU. On Mali and PowerVR, iOS draws on the processor, which works but is slow. Older cores without LSE atomics, such as Cortex-A53 and A73, are not supported."
+      "text": "An arm64 phone whose processor has LSE atomics, with Linux 5.13 or later (5.10 with PAC key control backported, 4.19 without PAuth), 6 GB of memory (8 GB recommended) and 50 GB of free storage. Support for 4 GB is experimental. Since version 0.3 the processor no longer needs PAuth, RCpc or JSCVT, so phones such as the Pixel 6 run it too. Hardware rendering needs Android 11 or later and a supported GPU. Other devices are not supported: CPU rendering can be chosen there, and is slow. Older cores without LSE atomics, such as Cortex-A53 and A73, are not supported."
      }
     },
     {
@@ -542,8 +542,8 @@ footer p { margin: 6px 0; max-width: 60em; }
         <div class="ic">◫</div>
         <h3><span class="en">Metal on your GPU</span><span class="zh">Metal 跑在你的 GPU 上</span></h3>
         <p>
-          <span class="en">iOS draws with Metal; iDroid carries it to Vulkan on the phone's GPU and hands the frames to Android's compositor without a copy, at the screen's refresh rate. Without such a GPU, iOS draws on the CPU.</span>
-          <span class="zh">iOS 用 Metal 绘图；iDroid 把它转成 Vulkan，交给手机的 GPU，画好的帧不经复制直接送进 Android 的合成器，帧率跟随屏幕刷新率。没有合适的 GPU 时，iOS 用 CPU 绘制。</span>
+          <span class="en">iOS draws with Metal; iDroid carries it to Vulkan on the phone's GPU and hands the frames to Android's compositor without a copy, at the screen's refresh rate. Devices without such a GPU are not supported; CPU rendering can be chosen there, and is slow.</span>
+          <span class="zh">iOS 用 Metal 绘图；iDroid 把它转成 Vulkan，交给手机的 GPU，画好的帧不经复制直接送进 Android 的合成器，帧率跟随屏幕刷新率。没有这种 GPU 的设备不受支持；可以自行选择 CPU 渲染，但很慢。</span>
         </p>
       </div>
       <div class="card reveal">
@@ -609,7 +609,7 @@ footer p { margin: 6px 0; max-width: 60em; }
         <tr><td><span class="en">Kernel</span><span class="zh">内核</span></td><td>Linux 5.13 <span class="en">or later</span><span class="zh">或更新</span> <span class="mono" style="color: var(--muted)"><span class="en">(5.10 with PAC key control backported, 4.19 without PAuth)</span><span class="zh">（已回移 PAC 密钥控制时为 5.10，没有 PAuth 时为 4.19）</span></span></td></tr>
         <tr><td><span class="en">Memory</span><span class="zh">内存</span></td><td><span class="en">6 GB, 8 GB recommended. Support for 4 GB is experimental. Enable memory expansion if available.</span><span class="zh">6 GB，推荐 8 GB。4 GB 仅提供实验性支持，建议在设备支持时开启内存扩展。</span></td></tr>
         <tr><td><span class="en">Free storage</span><span class="zh">可用存储</span></td><td>50 GB <span class="mono" style="color: var(--muted)"><span class="en">(about 39 GB with your own IPSW file)</span><span class="zh">（使用自己的 IPSW 文件时约 39 GB）</span></span></td></tr>
-        <tr><td><span class="en">GPU</span><span class="zh">GPU</span></td><td><span class="en">Vulkan on supported GPUs with Android 11 or later, CPU rendering otherwise</span><span class="zh">Android 11 及以上可在支持的 GPU 上用 Vulkan 硬件渲染，否则用 CPU 绘制</span></td></tr>
+        <tr><td><span class="en">GPU</span><span class="zh">GPU</span></td><td><span class="en">Vulkan on supported GPUs with Android 11 or later; other devices are not supported (CPU rendering by choice)</span><span class="zh">Android 11 及以上，在支持的 GPU 上用 Vulkan 硬件渲染；其他设备不受支持（可自行选择 CPU 渲染）</span></td></tr>
         <tr><td><span class="en">Firmware</span><span class="zh">固件</span></td><td><span class="en">iOS 27.2.1 for iPhone 14, downloaded from Apple during setup or taken from an IPSW file on the phone</span><span class="zh">iPhone 14 的 iOS 27.2.1，设置时从 Apple 下载，或使用手机上的 IPSW 文件</span></td></tr>
       </table>
       <div class="note reveal">
@@ -654,7 +654,7 @@ footer p { margin: 6px 0; max-width: 60em; }
       </details>
       <details>
         <summary><span class="en">Which phones can run it?</span><span class="zh">哪些手机能运行？</span></summary>
-        <p><span class="en">An arm64 phone whose processor has LSE atomics, with Linux 5.13 or later (5.10 with PAC key control backported, 4.19 without PAuth), 6 GB of memory (8 GB recommended) and 50 GB of free storage. Support for 4 GB is experimental. Since version 0.3 the processor no longer needs PAuth, RCpc or JSCVT, so phones such as the Pixel 6 run it too. Hardware rendering requires Android 11 or later and a supported Qualcomm Adreno GPU. On Mali and PowerVR, iOS draws on the processor, which works but is slow. Older cores without LSE atomics, such as Cortex-A53 and A73, are not supported.</span><span class="zh">处理器支持 LSE 原子指令的 arm64 手机，Linux 5.13 或更新（已回移 PAC 密钥控制时为 5.10，没有 PAuth 时为 4.19），6 GB 内存（推荐 8 GB），50 GB 可用存储。4 GB 仅提供实验性支持。从 0.3 版开始，处理器不再需要 PAuth、RCpc 和 JSCVT，所以 Pixel 6 这样的手机也能运行。硬件渲染需要 Android 11 或更新版本以及受支持的高通 Adreno GPU。在 Mali 和 PowerVR 上，iOS 用处理器绘制，能用但比较慢。没有 LSE 原子指令的老核心（如 Cortex-A53、A73）不支持。</span></p>
+        <p><span class="en">An arm64 phone whose processor has LSE atomics, with Linux 5.13 or later (5.10 with PAC key control backported, 4.19 without PAuth), 6 GB of memory (8 GB recommended) and 50 GB of free storage. Support for 4 GB is experimental. Since version 0.3 the processor no longer needs PAuth, RCpc or JSCVT, so phones such as the Pixel 6 run it too. Hardware rendering needs Android 11 or later and a supported GPU. Other devices are not supported: CPU rendering can be chosen there, and is slow. Older cores without LSE atomics, such as Cortex-A53 and A73, are not supported.</span><span class="zh">处理器支持 LSE 原子指令的 arm64 手机，Linux 5.13 或更新（已回移 PAC 密钥控制时为 5.10，没有 PAuth 时为 4.19），6 GB 内存（推荐 8 GB），50 GB 可用存储。4 GB 仅提供实验性支持。从 0.3 版开始，处理器不再需要 PAuth、RCpc 和 JSCVT，所以 Pixel 6 这样的手机也能运行。硬件渲染需要 Android 11 或更新版本以及受支持的 GPU。其他设备不受支持：可以自行选择 CPU 渲染，但很慢。没有 LSE 原子指令的老核心（如 Cortex-A53、A73）不支持。</span></p>
       </details>
       <details>
         <summary><span class="en">Why 50 GB of storage?</span><span class="zh">为什么要 50 GB 存储空间？</span></summary>

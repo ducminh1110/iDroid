@@ -74,7 +74,7 @@
     <string name="mac_desktop_natural_scroll_off">Standard computer mouse-wheel scroll direction</string>
     <string name="mac_desktop_hide_overlay">Hide on-screen keyboard button</string>
     <string name="mac_desktop_hide_overlay_on">Hides the floating ⌨ button while a physical keyboard is attached</string>
-    <string name="mac_desktop_hide_overlay_off">Always keeps the floating ⌨ button on screen</string>
+    <string name="mac_desktop_hide_overlay_off">Keeps the floating ⌨ button on screen when enabled in Settings</string>
     <string name="mac_desktop_forward_audio">Forward audio to computer</string>
     <string name="mac_desktop_forward_audio_on">Streams macOS sound through scrcpy to your computer speakers</string>
     <string name="mac_desktop_forward_audio_off">Keeps sound on the phone (--no-audio)</string>

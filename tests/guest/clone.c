@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/clonefile.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 int main(void) {
@@ -21,6 +22,8 @@ int main(void) {
   static char data[300000];
   memset(data, 'x', sizeof data);
   write(f, data, sizeof data);
+  struct timeval times[] = {{1234567890, 1000}, {1334567890, 2000}};
+  bad += futimes(f, times) != 0;
   close(f);
   symlink("sub/file", "/tmp/clone-test/src/link");
 
@@ -28,6 +31,8 @@ int main(void) {
   struct stat a, b;
   stat("/tmp/clone-test/src/sub/file", &a);
   int rs = stat("/tmp/clone-test/dst/sub/file", &b);
+  bad += rs || b.st_atime != times[0].tv_sec || b.st_atimespec.tv_nsec != times[0].tv_usec * 1000 ||
+         b.st_mtime != times[1].tv_sec || b.st_mtimespec.tv_nsec != times[1].tv_usec * 1000;
   char target[64] = {0};
   readlink("/tmp/clone-test/dst/link", target, sizeof target - 1);
   struct stat ds, dd;
@@ -46,7 +51,8 @@ int main(void) {
   r = fclonefileat(fd, AT_FDCWD, "/tmp/clone-test/copy", 0);
   rs = stat("/tmp/clone-test/copy", &b);
   printf("by descriptor: %d; size %lld\n", r, (long long)b.st_size);
-  bad += r || rs || b.st_size != a.st_size;
+  bad += r || rs || b.st_size != a.st_size || b.st_mtime != times[1].tv_sec ||
+         b.st_mtimespec.tv_nsec != times[1].tv_usec * 1000;
   close(fd);
 
   // WebKit counts the body once on restart if the hash still has record links.

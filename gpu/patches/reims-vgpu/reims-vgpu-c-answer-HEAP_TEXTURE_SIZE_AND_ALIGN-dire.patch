@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 20:43:27 +0800
+Subject: [PATCH] reims-vgpu-c: answer HEAP_TEXTURE_SIZE_AND_ALIGN directly off
+ ring 0
+
+Expose GraphicsDevice::heap_texture_size and rvg_graphics_device_heap_texture_size so a host (gpu-host) can answer synchronous heapTextureSizeAndAlignWithDescriptor: queries directly against the GPU device without queueing behind ring 0 submits and surface presents.
+
+Upstream-Status: Pending
+Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/reims-vgpu-c/include/reims_vgpu.h  | 17 +++++
+ crates/reims-vgpu-c/src/graphics.rs       | 45 ++++++++++++
+ crates/reims-vgpu-c/src/graphics/tests.rs | 90 +++++++++++++++++++++++
+ crates/reims-vgpu/src/graphics.rs         | 23 +++++-
+ 4 files changed, 174 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index c08208bf5acab6ccb286bdb515bf2a11af0cf7ba..3d52d34f09f116afa4a9e452d2c4045f94aeb423 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -1300,6 +1300,23 @@ RvgStatus rvg_graphics_device_snapshot_load(RvgGraphicsDevice *device,
+                                             const uint8_t *data,
+                                             size_t len);
+ 
++// Answers a wire `HEAP_TEXTURE_SIZE_AND_ALIGN` message (`msg` of `msg_len` bytes) directly on
++// the GPU device without posting onto ring 0, writing the `RgfxSizeAndAlign` reply into
++// `answer_out` (`answer_cap` bytes, at least `sizeof(RgfxSizeAndAlign)`). Returns `RVG_OK` when
++// `answer_out` was filled, `RVG_ERR_INVALID_ARGUMENT` for a NULL pointer, a `msg_len` too short
++// to hold a wire header, or an `answer_cap` below `sizeof(RgfxSizeAndAlign)`, and
++// `RVG_ERR_HOST_RESOURCES` if the device has shut down. On any thread: waits for no ring or
++// worker. Calls back: never.
++//
++// # Safety
++// `device` is NULL or a live graphics device handle; `msg` is NULL or points to `msg_len`
++// readable bytes; `answer_out` is NULL or points to `answer_cap` writable bytes.
++RvgStatus rvg_graphics_device_heap_texture_size(const RvgGraphicsDevice *device,
++                                                const uint8_t *msg,
++                                                size_t msg_len,
++                                                uint8_t *answer_out,
++                                                size_t answer_cap);
++
+ #ifdef __cplusplus
+ }  // extern "C"
+ #endif  // __cplusplus
+diff --git a/crates/reims-vgpu-c/src/graphics.rs b/crates/reims-vgpu-c/src/graphics.rs
+index 3cbef25a311a15973dd4515d3bb7bdfc920ce474..6a3b1899aeaad2a86a2634c676ed950ee166b8a1 100644
+--- a/crates/reims-vgpu-c/src/graphics.rs
++++ b/crates/reims-vgpu-c/src/graphics.rs
+@@ -1663,5 +1663,50 @@ pub unsafe extern "C" fn rvg_graphics_device_snapshot_load(
+     })
+ }
+ 
++/// Answers a wire `HEAP_TEXTURE_SIZE_AND_ALIGN` message (`msg` of `msg_len` bytes) directly on
++/// the GPU device without posting onto ring 0, writing the `RgfxSizeAndAlign` reply into
++/// `answer_out` (`answer_cap` bytes, at least `sizeof(RgfxSizeAndAlign)`). Returns `RVG_OK` when
++/// `answer_out` was filled, `RVG_ERR_INVALID_ARGUMENT` for a NULL pointer, a `msg_len` too short
++/// to hold a wire header, or an `answer_cap` below `sizeof(RgfxSizeAndAlign)`, and
++/// `RVG_ERR_HOST_RESOURCES` if the device has shut down. On any thread: waits for no ring or
++/// worker. Calls back: never.
++///
++/// # Safety
++/// `device` is NULL or a live graphics device handle; `msg` is NULL or points to `msg_len`
++/// readable bytes; `answer_out` is NULL or points to `answer_cap` writable bytes.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rvg_graphics_device_heap_texture_size(
++    device: *const RvgGraphicsDevice,
++    msg: *const u8,
++    msg_len: usize,
++    answer_out: *mut u8,
++    answer_cap: usize,
++) -> RvgStatus {
++    ffi::export(|| {
++        if msg.is_null() || answer_out.is_null() {
++            return RVG_ERR_INVALID_ARGUMENT;
++        }
++        // SAFETY: the caller's contract.
++        let Some(d) = (unsafe { handle::get(device) }) else {
++            return RVG_ERR_INVALID_ARGUMENT;
++        };
++        // SAFETY: `msg` is non-null and points to `msg_len` readable bytes.
++        let message = unsafe { std::slice::from_raw_parts(msg, msg_len) };
++        match d.device.heap_texture_size(message) {
++            Ok(reply) => {
++                if answer_cap < reply.len() {
++                    return RVG_ERR_INVALID_ARGUMENT;
++                }
++                // SAFETY: `answer_out` is non-null and points to at least `reply.len()` writable bytes.
++                unsafe {
++                    std::ptr::copy_nonoverlapping(reply.as_ptr(), answer_out, reply.len());
++                }
++                RVG_OK
++            }
++            Err(e) => status(e),
++        }
++    })
++}
++
+ #[cfg(test)]
+ mod tests;
+diff --git a/crates/reims-vgpu-c/src/graphics/tests.rs b/crates/reims-vgpu-c/src/graphics/tests.rs
+index e15514ef445a165f9b34a705c2f4402b51635039..56c7b24016f0df0aeb0761f1454a485ab35dc9e5 100644
+--- a/crates/reims-vgpu-c/src/graphics/tests.rs
++++ b/crates/reims-vgpu-c/src/graphics/tests.rs
+@@ -1213,3 +1213,93 @@ fn a_stop_request_is_asked_only_of_a_guest_that_took_it() {
+         rvg_graphics_device_release(device);
+     }
+ }
++
++/// `rvg_graphics_device_heap_texture_size` answers a valid `HEAP_TEXTURE_SIZE_AND_ALIGN` wire
++/// query directly without touching ring 0, and rejects NULL pointers or undersized buffers.
++#[test]
++fn heap_texture_size_answers_directly_without_ring_0() {
++    use reims_vgpu_graphics::wire::{
++        RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN, RGFX_EVT_SIZE_AND_ALIGN, RGFX_STATUS_OK,
++        RgfxHeapTextureSizeAndAlign, RgfxMsgHeader, RgfxSizeAndAlign, RgfxTextureDescriptor,
++    };
++
++    let cb = callbacks();
++    let c = config(&cb);
++    let mut device = std::ptr::null_mut();
++    // SAFETY: live config and out-pointer; then live device, released at end.
++    unsafe {
++        assert_eq!(rvg_graphics_device_create(&c, &mut device), RVG_OK);
++        let msg = RgfxHeapTextureSizeAndAlign {
++            header: RgfxMsgHeader {
++                r#type: RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN,
++                size: size_of::<RgfxHeapTextureSizeAndAlign>() as u32,
++                seqno: 77,
++            },
++            obj_id: 0,
++            desc: RgfxTextureDescriptor {
++                texture_type: 2, // MTLTextureType2D
++                pixel_format: 80, // BGRA8Unorm
++                width: 64,
++                height: 64,
++                depth: 1,
++                mipmap_level_count: 1,
++                sample_count: 1,
++                array_length: 1,
++                usage: 1, // ShaderRead
++                options: 0x20, // Private
++                swizzle: 0,
++                reserved_2c: 0,
++            },
++        };
++        let bytes_ptr = (&raw const msg).cast::<u8>();
++        let bytes_len = size_of::<RgfxHeapTextureSizeAndAlign>();
++        let mut ans: RgfxSizeAndAlign = std::mem::zeroed();
++        let ans_ptr = (&raw mut ans).cast::<u8>();
++        let ans_len = size_of::<RgfxSizeAndAlign>();
++        assert_eq!(
++            rvg_graphics_device_heap_texture_size(
++                std::ptr::null(),
++                bytes_ptr,
++                bytes_len,
++                ans_ptr,
++                ans_len,
++            ),
++            RVG_ERR_INVALID_ARGUMENT
++        );
++        assert_eq!(
++            rvg_graphics_device_heap_texture_size(
++                device,
++                bytes_ptr,
++                4,
++                ans_ptr,
++                ans_len,
++            ),
++            RVG_ERR_INVALID_ARGUMENT
++        );
++        assert_eq!(
++            rvg_graphics_device_heap_texture_size(
++                device,
++                bytes_ptr,
++                bytes_len,
++                ans_ptr,
++                ans_len - 1,
++            ),
++            RVG_ERR_INVALID_ARGUMENT
++        );
++        assert_eq!(
++            rvg_graphics_device_heap_texture_size(
++                device,
++                bytes_ptr,
++                bytes_len,
++                ans_ptr,
++                ans_len,
++            ),
++            RVG_OK
++        );
++        assert_eq!(ans.header.r#type, RGFX_EVT_SIZE_AND_ALIGN);
++        assert_eq!(ans.header.seqno, 77);
++        assert_eq!(ans.status, RGFX_STATUS_OK);
++        assert!(ans.size > 0 && ans.align > 0);
++        rvg_graphics_device_release(device);
++    }
++}
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 859523d9e58e1f897a719bb49e37acdaa15a9671..ff25047239e98a3f27a1e5f423202bd6b555d5a0 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -118,7 +118,7 @@ use reims_vgpu_graphics::wire::{
+     RgfxHeapOverPages, RgfxIcbState, RgfxLibraryLookup, RgfxMsgHeader, RgfxPageRun,
+     RgfxPipelineAnswersQuery, RgfxPoolGive, RgfxPoolTake, RgfxPrivateGive, RgfxPrivateTake,
+     RgfxRateMapAnswer, RgfxRateMapState, RgfxSamplerState, RgfxScheduledAsk, RgfxSharedEventName,
+-    RgfxSharedTexture, RgfxSurfacePages, RgfxSurfacePagesLayout, RgfxVideoCaps,
++    RgfxSharedTexture, RgfxSizeAndAlign, RgfxSurfacePages, RgfxSurfacePagesLayout, RgfxVideoCaps,
+ };
+ use reims_vgpu_graphics::{
+     CompleteAnswer, CompletionPoster, CursorImage, DoorbellAt, Host, Mode, PoolAnswer,
+@@ -1720,6 +1720,27 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+         self.pool.as_ref().map(Pool::range)
+     }
+ 
++    /// Answers a wire `HEAP_TEXTURE_SIZE_AND_ALIGN` message (`message`) directly against the GPU
++    /// device without posting onto ring 0, returning the encoded `RgfxSizeAndAlign` reply bytes.
++    /// Any thread; waits for no ring or worker and calls back never. [`Error::InvalidArgument`]
++    /// for a `message` shorter than a wire header; [`Error::HostResources`] if the device has
++    /// shut down.
++    pub fn heap_texture_size(
++        &self,
++        message: &[u8],
++    ) -> Result<[u8; size_of::<RgfxSizeAndAlign>()], Error> {
++        entry::run(|_| {
++            let control = self.ending.upgrade().ok_or(Error::HostResources)?;
++            let answer = control
++                .decoder()
++                .heap_texture_size_and_align(&control.device, message)
++                .ok_or(Error::InvalidArgument)?;
++            let mut out = [0_u8; size_of::<RgfxSizeAndAlign>()];
++            out.copy_from_slice(answer.as_bytes());
++            Ok(out)
++        })
++    }
++
+     /// Asks for at least `length` more bytes of the guest's Shared pool now, as the guest's own
+     /// ask does: the pool's taker takes a block, and the pool's thread asks the host to map it
+     /// ([`GraphicsCallbacks::pool_add`]). Waits for nothing and calls back never.

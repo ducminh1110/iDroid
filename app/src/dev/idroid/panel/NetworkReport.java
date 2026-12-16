@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.idroid.panel;
 
-/** One byte per guest check, in order: en0, DNS, HTTPS. A failed lookup skips HTTPS. */
+/** One byte per guest check, in order: en0, DNS, HTTPS. Older helpers stop at a failed lookup. */
 final class NetworkReport {
     static boolean complete(byte[] codes, int n) {
-        return n == 3 || (n == 2 && codes[1] != '+') || (n == 1 && codes[0] == 'B');
+        return n == 3 || (n == 2 && (codes[1] == '-' || codes[1] == 'T')) || (n == 1 && codes[0] == 'B');
     }
 
     // After the deadline only the unfinished stage timed out. Never infer a pass from Android.
     static String stages(String codes) {
-        if (!codes.matches("[+-](?:[-T]|\\+[+HTS-]?)?")) return null;
+        if (!codes.matches("[+-](?:[-T]|[+D][+HTS-]?)?")) return null;
         if (codes.length() == 1) return codes + "T?";
-        if (codes.length() == 2) return codes + (codes.charAt(1) == '+' ? "T" : "?");
-        return codes;
+        boolean lookupFailed = codes.charAt(1) == 'D';
+        if (codes.length() == 2) codes += lookupFailed || codes.charAt(1) == '+' ? "T" : "?";
+        return codes.replace('D', '-');
     }
 }

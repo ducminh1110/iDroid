@@ -13,6 +13,7 @@ inline constexpr int kPrivate = 2000;
 inline constexpr rlim_t kOpenFiles = 32768;
 bool raise_open_files(rlimit& was, rlimit& now);
 bool is_endpoint(int fd);
+bool is_internal_fd(int fd);
 
 // Called once before the first guest fork. Pidfd hosts need no relay.
 void init(bool try_pidfd = true);

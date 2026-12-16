@@ -25,6 +25,8 @@
     <string name="ipa_register_reason">iOS 应用注册失败。</string>
     <string name="ipa_interrupted_reason">安装过程中断。</string>
     <string name="ipa_bad_executable">应用的可执行文件缺失或不完整。</string>
+    <string name="ipa_no_arm64">此应用缺少 ARM64 支持。请选择 ARM64 版本。</string>
+    <string name="ipa_store_encrypted">此应用已由 App Store 加密。请选择开发者提供的未加密版本。</string>
     <string name="ipa_bad_info">应用的 Info.plist 缺失或格式无效。</string>
     <string name="ipa_bad_payload">Payload 目录必须包含且只包含一个应用。</string>
     <string name="ipa_no_receipt">未收到安装结果，请在主屏幕确认。</string>

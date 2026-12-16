@@ -27,6 +27,27 @@ int main(void) {
   REC("timedwait at 1", "kr=%d", semaphore_timedwait(sem, now));
   REC("signal_all, nobody waiting", "kr=%d", semaphore_signal_all(sem));
   REC("timedwait after signal_all", "kr=%d", semaphore_timedwait(sem, now));
+  // A failed lookup must not change the other semaphore. Use a separate
+  // semaphore for each side so the records also show which one was signaled.
+  semaphore_t other = MACH_PORT_NULL;
+  semaphore_create(self, &other, SYNC_POLICY_FIFO, 0);
+  REC("wait_signal invalid wait", "kr=%d", semaphore_wait_signal(self, other));
+  REC("after invalid wait", "kr=%d", semaphore_timedwait(other, now));
+  REC("wait_signal invalid signal", "kr=%d", semaphore_timedwait_signal(sem, self, now));
+  REC("wait_signal both invalid", "kr=%d", semaphore_timedwait_signal(self, MACH_PORT_NULL, now));
+  REC("wait_signal poll", "kr=%d", semaphore_timedwait_signal(sem, other, now));
+  REC("after wait_signal poll", "kr=%d", semaphore_timedwait(other, now));
+  REC("wait_signal poll same", "kr=%d", semaphore_timedwait_signal(sem, sem, now));
+  REC("after wait_signal poll same", "kr=%d", semaphore_timedwait(sem, now));
+  const mach_timespec_t bad = {0, 1000000000};
+  semaphore_signal(sem);
+  REC("timedwait bad nanoseconds", "kr=%d", semaphore_timedwait(sem, bad));
+  REC("wait_signal bad nanoseconds", "kr=%d", semaphore_timedwait_signal(sem, other, bad));
+  REC("bad time before lookup", "kr=%d", semaphore_timedwait_signal(self, MACH_PORT_NULL, bad));
+  REC("after bad time wait side", "kr=%d", semaphore_timedwait(sem, now));
+  REC("after bad time signal side", "kr=%d", semaphore_timedwait(other, now));
+  semaphore_destroy(self, other);
+
   // Names that are no semaphore, by the right they hold.
   REC("signal a port that is no semaphore", "kr=%d", semaphore_signal(self));
   REC("signal_all a port that is no semaphore", "kr=%d", semaphore_signal_all(self));

@@ -1,0 +1,7 @@
+capacity 3: kr=4
+capacity 4: kr=0 count=4
+capacity 5: kr=0 count=5 format=1
+capacity 6: kr=0 count=5 format=1
+task_name_for_pid: kr=0
+name port: kr=4
+end: reached

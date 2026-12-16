@@ -522,7 +522,9 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)},
 				{"IOMFBNumLayers", framebufferLayers()}}})
 	}
-	if node := find(tree, "backlight"); node != nil && lcd(dt) {
+	// On the OLED phone the same interface is a virtual control, not a claim
+	// about the physical panel. Without it CoreBrightness ignores slider changes.
+	if node := find(tree, "backlight"); node != nil && (lcd(dt) || strings.HasPrefix(cstr(m), "iPhone")) {
 		node.children = append(node.children, backlightService(node, id))
 	}
 	// The platform expert is named after the board and carries the device tree root's model
@@ -579,7 +581,7 @@ func lcd(dt *dtNode) bool {
 // where nobody serves it; SpringBoard's watchdog on the backlight ends it meanwhile. The
 // driver says the range of its brightness and its panel's calibration, which a real one
 // reads from the panel; here it is the product's own range, which the tree has (16.16
-// fixed-point nits). The brightness set goes nowhere: the host's screen has its own.
+// fixed-point nits). The slider position travels on the panel link.
 func backlightService(node *regNode, id *ids) *regNode {
 	fixed := func(name string) uint64 {
 		if v, _ := node.props.get(name); v != nil {
@@ -781,7 +783,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "7\n"
+const registryVersion = "8\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
@@ -789,7 +791,7 @@ const registryVersion = "7\n"
 const watchRegistryVersion = "3.2\n"
 
 // The same for macOS roots.
-const macRegistryVersion = "mac-4\n"
+const macRegistryVersion = "mac-5\n"
 
 // And of an iPad's tree.
 const padRegistryVersion = "2\n"
@@ -847,7 +849,7 @@ func refreshRegistry(root, tree string) (bool, error) {
 		return false, fmt.Errorf("registry.bin is missing or invalid (%w) and no device tree is available", regErr)
 	}
 	switch string(stamp) {
-	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n":
+	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n":
 		return true, migrateRegistry(dir)
 	default:
 		return false, fmt.Errorf("cannot migrate registry version %q without its device tree", stamp)

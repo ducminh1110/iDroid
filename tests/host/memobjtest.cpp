@@ -66,7 +66,9 @@ const char* shm_dir() { return g_shm_dir; }
 }  // namespace path
 
 namespace proc {
+static int (*g_host_pids_hook)(int32_t* out, int cap) = nullptr;
 int host_pids(int32_t* out, int cap) {
+  if (g_host_pids_hook) return g_host_pids_hook(out, cap);
   if (cap <= 0) return 0;
   out[0] = static_cast<int32_t>(getpid());
   return 1;
@@ -1081,6 +1083,218 @@ int main() {
           "region snapshot: concurrent reader sees final protection after copied remap");
     vm::release(rdst, vm::kPage);
     vm::release(rsrc, vm::kPage);
+  }
+
+  // Unaligned copies stage the bytes even when the range is large enough for a snapshot.
+  {
+    constexpr uint64_t base = 0x401000000ull;
+    constexpr size_t span = 1 << 20;
+    if (mmap(reinterpret_cast<void*>(base), 4 * span, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+      fatal("mmap copy buffers failed");
+    pthread_barrier_t start;
+    pthread_barrier_init(&start, nullptr, 2);
+    struct Copy {
+      uint64_t src;
+      pthread_barrier_t* start;
+      bool ok = true;
+    } copies[] = {{base + 1, &start}, {base + 2 * span + 1, &start}};
+    auto run = +[](void* arg) -> void* {
+      auto& c = *static_cast<Copy*>(arg);
+      const uint64_t dst = c.src + span;
+      for (int i = 0; i < 32; ++i) {
+        size_t len = (i % 4 == 3 ? 640 : 288) << 10;
+        memset(reinterpret_cast<void*>(c.src), (c.src - base) / span + 4 * i, len);
+        pthread_barrier_wait(c.start);
+        if (memobj::vm_copy(c.src, len, dst) ||
+            memcmp(reinterpret_cast<void*>(c.src), reinterpret_cast<void*>(dst), len)) c.ok = false;
+      }
+      return nullptr;
+    };
+    pthread_t peer;
+    if (pthread_create(&peer, nullptr, run, &copies[1])) fatal("copy thread failed");
+    run(&copies[0]);
+    pthread_join(peer, nullptr);
+    pthread_barrier_destroy(&start);
+    check(copies[0].ok && copies[1].ok, "concurrent vm_copy calls keep staged bytes independent");
+    vm::release(base, 4 * span);
+  }
+
+  // Split-protection CoW vm_copy must miss find_local_covering, preserve the writable half,
+  // keep the explicitly read-only half protected, and isolate the destination snapshot.
+  {
+    constexpr uint64_t src = 0x402000000ull;
+    constexpr uint64_t dst1 = 0x402100000ull;
+    constexpr uint64_t dst2 = 0x402200000ull;
+    constexpr size_t len = 128 * 1024;
+    if (mmap(reinterpret_cast<void*>(src), len, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED ||
+        mmap(reinterpret_cast<void*>(dst1), len, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED ||
+        mmap(reinterpret_cast<void*>(dst2), len, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+      fatal("mmap cow_ro vm_copy buffers failed");
+    memset(reinterpret_cast<void*>(src), 0x42, len);
+    check(memobj::vm_copy(src, len, dst1) == 0, "first CoW vm_copy succeeds");
+    // Split src's logical protection so the second copy misses find_local_covering while src stays
+    // host PROT_READ across the full range.
+    memobj::on_protect(src + len / 2, len / 2, PROT_READ);
+    check(memobj::vm_copy(src, len, dst2) == 0, "second CoW vm_copy across mixed protection succeeds");
+    auto* psrc_rw = reinterpret_cast<volatile uint8_t*>(src);
+    auto* psrc_ro = reinterpret_cast<volatile uint8_t*>(src + len / 2);
+    auto* pdst1 = reinterpret_cast<volatile uint8_t*>(dst1);
+    auto* pdst2 = reinterpret_cast<volatile uint8_t*>(dst2);
+    *psrc_rw = 0x99;
+    check(*psrc_rw == 0x99 && *pdst1 == 0x42 && *pdst2 == 0x42,
+          "writable half remains writable and snapshots remain isolated");
+    g_jmp_armed = 1;
+    bool ro_faulted = false;
+    if (sigsetjmp(g_jmp, 1) == 0) {
+      *psrc_ro = 0x77;
+    } else {
+      ro_faulted = true;
+    }
+    g_jmp_armed = 0;
+    check(ro_faulted && *psrc_ro == 0x42,
+          "explicitly read-only half still rejects writes after second CoW vm_copy");
+    vm::release(src, len);
+    vm::release(dst1, len);
+    vm::release(dst2, len);
+  }
+
+  // Mapping-handoff coordinated with collection: if collect_unlocked() snapshots a zero-port
+  // backing, then misses both owner and peer mappings during its unlocked /proc scan while a
+  // concurrent handoff reacquires and maps the backing, generation invalidation + FilePin must
+  // keep the backing registered and reopenable.
+  {
+    constexpr size_t len = 2 * vm::kPage;
+    uint64_t owner_va = 0x402300000ull;
+    uint32_t entry_port = 0;
+    uint64_t made_size = len;
+    if (mmap(reinterpret_cast<void*>(owner_va), len, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+      fatal("mmap handoff buffer failed");
+    memset(reinterpret_cast<void*>(owner_va), 0x5a, len);
+    check(memobj::make_entry(&made_size, owner_va, PROT_READ | PROT_WRITE, 0, &entry_port) == 0 &&
+              entry_port != 0,
+          "handoff: make_entry succeeds");
+    uint64_t eid = 0;
+    ipc::kobject_of(entry_port, &eid);
+    char backing_path[path::kMax + 64];
+    snprintf(backing_path, sizeof backing_path, "%s/mem-%llu", path::shm_dir(),
+             static_cast<unsigned long long>(eid));
+    struct stat st_before {};
+    check(stat(backing_path, &st_before) == 0, "handoff: original backing file exists");
+    // Drop the entry port so eid is a zero-port collection candidate while owner_va stays mapped.
+    memobj::port_gone(eid);
+
+    static pthread_mutex_t hook_mu = PTHREAD_MUTEX_INITIALIZER;
+    static pthread_cond_t hook_cv = PTHREAD_COND_INITIALIZER;
+    static bool hook_entered = false;
+    static bool hook_release = false;
+    static bool worker_done = false;
+    static std::atomic<int> hook_calls{0};
+    pthread_mutex_lock(&hook_mu);
+    hook_entered = false;
+    hook_release = false;
+    worker_done = false;
+    pthread_mutex_unlock(&hook_mu);
+    hook_calls.store(0, std::memory_order_relaxed);
+    proc::g_host_pids_hook = [](int32_t*, int) -> int {
+      if (hook_calls.fetch_add(1, std::memory_order_acq_rel) == 0) {
+        pthread_mutex_lock(&hook_mu);
+        hook_entered = true;
+        pthread_cond_broadcast(&hook_cv);
+        while (!hook_release) pthread_cond_wait(&hook_cv, &hook_mu);
+        pthread_mutex_unlock(&hook_mu);
+      }
+      // Return 0 pids so the collector misses both owner_va and peer_va mappings.
+      return 0;
+    };
+
+    // Launch a collector thread that allocates until it hits the collection threshold and pauses
+    // inside scan_mapped_entries().
+    pthread_t col_th;
+    auto col_fn = +[](void*) -> void* {
+      std::vector<uint64_t> tmp_eids;
+      for (int i = 0; i < 2500 && hook_calls.load(std::memory_order_acquire) == 0; ++i) {
+        uint64_t tsz = vm::kPage;
+        uint32_t tport = 0;
+        uint64_t tva = 0x402600000ull;
+        if (mmap(reinterpret_cast<void*>(tva), tsz, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED) {
+          if (memobj::make_entry(&tsz, tva, PROT_READ | PROT_WRITE, 0, &tport) == 0 && tport != 0) {
+            uint64_t teid = 0;
+            ipc::kobject_of(tport, &teid);
+            tmp_eids.push_back(teid);
+          }
+          vm::release(tva, tsz);
+        }
+      }
+      for (uint64_t teid : tmp_eids) memobj::port_gone(teid);
+      pthread_mutex_lock(&hook_mu);
+      worker_done = true;
+      pthread_cond_broadcast(&hook_cv);
+      pthread_mutex_unlock(&hook_mu);
+      return nullptr;
+    };
+    check(pthread_create(&col_th, nullptr, col_fn, nullptr) == 0,
+          "handoff: collector thread created");
+    pthread_mutex_lock(&hook_mu);
+    while (!hook_entered && !worker_done) pthread_cond_wait(&hook_cv, &hook_mu);
+    const bool reached_hook = hook_entered;
+    pthread_mutex_unlock(&hook_mu);
+    check(reached_hook, "handoff: collector reached scan_mapped_entries hook");
+
+    uint64_t peer_va = 0x402400000ull;
+    if (reached_hook) {
+      // Collector has now snapshotted eid as a zero-port candidate. Perform the handoff now.
+      uint32_t re_port = 0;
+      made_size = len;
+      check(memobj::make_entry(&made_size, owner_va, PROT_READ | PROT_WRITE, 0, &re_port) == 0 &&
+                re_port != 0,
+            "handoff: reacquire backing via make_entry during collection succeeds");
+      uint64_t re_eid = 0;
+      ipc::kobject_of(re_port, &re_eid);
+      check(re_eid == eid, "handoff: make_entry(owner_va) reacquired original eid");
+      check(memobj::map_entry(re_eid, &peer_va, len, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
+            "handoff: map_entry succeeds on reacquired backing");
+      memobj::port_gone(re_eid);
+      vm::release(owner_va, len);
+
+      // Let the collector finish its scan (with 0 mapped pids) and attempt reclamation.
+      pthread_mutex_lock(&hook_mu);
+      hook_release = true;
+      pthread_cond_broadcast(&hook_cv);
+      pthread_mutex_unlock(&hook_mu);
+    } else {
+      vm::release(owner_va, len);
+    }
+    pthread_join(col_th, nullptr);
+    proc::g_host_pids_hook = nullptr;
+
+    struct stat st_after {};
+    check(stat(backing_path, &st_after) == 0 && st_after.st_dev == st_before.st_dev &&
+              st_after.st_ino == st_before.st_ino,
+          "handoff: original backing file inode survived missed-map collection");
+
+    // Verify eid stayed registered and its backing file can still be reopened via peer_va.
+    uint32_t reopen_port = 0;
+    uint64_t reopen_size = len;
+    check(memobj::make_entry(&reopen_size, peer_va, PROT_READ | PROT_WRITE, 0, &reopen_port) == 0 &&
+              reopen_port != 0,
+          "handoff: backing remains registered and reopenable after missed-map collection");
+    uint64_t reopen_eid = 0;
+    ipc::kobject_of(reopen_port, &reopen_eid);
+    check(reopen_eid == eid, "handoff: reopen via peer_va returned original eid");
+    uint64_t peer2_va = 0x402700000ull;
+    check(memobj::map_entry(reopen_eid, &peer2_va, len, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
+          "handoff: reopened backing maps cleanly after collection");
+    check(*reinterpret_cast<volatile uint8_t*>(peer2_va) == 0x5a,
+          "handoff: reopened mapping preserves original backing data");
+    memobj::port_gone(reopen_eid);
+    vm::release(peer_va, len);
+    vm::release(peer2_va, len);
   }
 
   cleanup_dir(path::g_shm_dir);

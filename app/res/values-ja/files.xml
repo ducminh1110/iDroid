@@ -1,0 +1,15 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="files_root_files">このiPhone内</string>
+    <string name="files_root_files_summary">iOS の「ファイル」アプリのストレージ</string>
+    <string name="files_root_mobile">iOS ユーザーフォルダ</string>
+    <string name="files_root_mobile_summary">iOS のすべてのユーザーデータ：変更は慎重に</string>
+    <string name="send_target">iOS に送信</string>
+    <string name="send_no_files_app">先に iOS で「ファイル」アプリを一度開いてから、もう一度送信してください。</string>
+    <string name="send_folder">Android から</string>
+    <plurals name="send_files_done">
+        <item quantity="other">%2$d 個中 %1$d 個のファイルを「このiPhone内 › Android から」に追加しました</item>
+    </plurals>
+    <string name="send_to_android_channel">iOS からのファイル</string>
+    <string name="send_to_android_received">iOS から受信しました（Download/iOS）</string>
+</resources>

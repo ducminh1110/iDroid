@@ -1,0 +1,5 @@
+clear on registration: add 0 update 0 reads 1 0
+clear on update: add 0 update 0 reads 1 1
+both: add 0 update 0 reads 1 0
+neither: add 0 update 0 reads 1 1
+end: reached

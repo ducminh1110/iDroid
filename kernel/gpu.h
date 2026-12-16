@@ -16,6 +16,8 @@
 #include <string>
 #include <vector>
 
+#include "gpu_link.h"
+
 namespace idroid::gpu {
 
 // The class of the accelerator's registry entry Metal matches.
@@ -48,6 +50,9 @@ int32_t open(uint32_t type);
 void close(uint32_t type);
 // Forgets this process's context (exec: the address space is gone).
 void reset();
+// Keep clientless socket ownership stable across the host fork, including calls in flight.
+void before_fork();
+void after_fork(bool child);
 // In a fork's child: the parent's client and context are not its own.
 void reset_after_fork();
 
@@ -90,6 +95,11 @@ void event_signal(uint64_t name, uint64_t value);
 // the compositor gave the swap, and `period_ns` the panel's refresh period, which the host times
 // its part of the frame against (kernel/gpu_link.h's kPresent).
 bool present_surface(uint32_t surface, bool* copied = nullptr, uint64_t since_ns = 0, uint64_t period_ns = 0);
+
+// The single-layer case with no outstanding release from the previous swap.
+gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t period_ns,
+                                 uint64_t wait_name, uint64_t wait_value, uint32_t timeout_ms,
+                                 uint64_t signal_name, uint64_t signal_value);
 
 // ---- surfaces in place (with a host) -------------------------------------------------------------
 //

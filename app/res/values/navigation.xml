@@ -21,4 +21,5 @@
     <string name="nav_confirm_restart">Restart the current iOS guest?</string>
     <string name="nav_back">Back</string>
     <string name="nav_switcher">App Switcher</string>
+    <string name="nav_output">Android media output</string>
 </resources>

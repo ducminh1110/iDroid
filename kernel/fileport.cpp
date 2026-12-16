@@ -83,7 +83,7 @@ constexpr timeval timeout{5, 0};
 std::mutex local_lock;
 std::unordered_map<uint64_t, int> owned;
 void release(int fd) {
-  kevent::socket_gone(fd);
+  kevent::fd_gone(fd);
   trap::net_fd_closed(fd);
   close(fd);
 }
@@ -279,6 +279,22 @@ bool is_endpoint(int fd) {
   return false;
 }
 
+bool is_internal_fd(int fd) {
+  if (fd < kPrivate) return false;
+  if (is_endpoint(fd)) return true;
+  {
+    std::lock_guard<std::mutex> lock(local_lock);
+    for (const auto& [k, f] : owned)
+      if (f == fd) return true;
+  }
+  {
+    std::lock_guard<std::mutex> lock(server_lock);
+    for (const auto& h : held)
+      if (h.key && h.fd == fd) return true;
+  }
+  return false;
+}
+
 void init(bool try_pidfd) {
   table = shm::make<Table>();
   for (auto& q : shared) {
@@ -394,7 +410,7 @@ uint64_t keep(int fd) {
   }
   owned.emplace(key, copy);
   if (!queued) {
-    kevent::socket_duplicated(fd, copy);
+    kevent::fd_duplicated(fd, copy);
     trap::necp_duplicated(fd, copy, true, true);
   }
   return key;
@@ -427,7 +443,7 @@ int copy(uint64_t key) {
   if (e.queued) return peek_file(e.fd);
   int fd = fcntl(e.fd, F_DUPFD, 0);
   if (fd >= 0) {
-    kevent::socket_duplicated(e.fd, fd);
+    kevent::fd_duplicated(e.fd, fd);
     trap::necp_duplicated(e.fd, fd);
   }
   return fd;

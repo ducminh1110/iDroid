@@ -1,0 +1,536 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: declan-wright <177784234+declan-wright@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 19:56:06 -0500
+Subject: [PATCH] A Shared block whose host writes are announced copies its
+ textures in only after one
+
+A texture over a buffer that the device keeps in an image of its own (where its linear images
+cannot hold the buffer's bytes at the texture's pitch) takes the buffer's bytes into that image
+at every submission that uses it when the buffer is in a Shared block, since the host may have
+written them at any time. PowerVR's C-Series driver (26.1, Pixel 11 Pro) keeps such a texture in
+an image of its own even at its rows' own pitch, so there Core Animation's textures over buffers
+were copied at every frame.
+
+Block::announce_host_writes (no Metal counterpart) is for a consumer that writes a Shared block's
+memory only at points it knows. From then on it names each write with
+Block::host_writes_done(start, end) before it commits the command buffers that read it, and a
+texture over the block made after the call follows the exported block's rule
+(crate::over::ExportedOvers): its bytes are copied in once after an event that changed them (an
+announced write, a GPU write, a write through the block's address), not at every submission.
+The runtime's own host writes into the block (a new buffer's zeroing, a replaceRegion into a
+buffer's bytes) announce themselves. A block the host does not map is refused
+(Refusal::NotHostWritable). Every other block keeps the Shared rules.
+
+reims-vgpu's copies of guest pages are such a consumer (its patch that announces their syncs).
+
+Test: tests::announced_overs::an_announced_blocks_texture_is_copied_in_once_a_write (runtime).
+
+iDroid: #745
+Upstream-Status: Pending
+Signed-off-by: declan-wright <177784234+declan-wright@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  13 ++
+ crates/metal2vulkan-runtime/src/buffer.rs     |   4 +
+ crates/metal2vulkan-runtime/src/error.rs      |  14 ++
+ .../metal2vulkan-runtime/src/error/basis.rs   |   1 +
+ crates/metal2vulkan-runtime/src/export.rs     |  44 +++++
+ crates/metal2vulkan-runtime/src/memory.rs     |  13 ++
+ crates/metal2vulkan-runtime/src/over.rs       |   8 +-
+ crates/metal2vulkan-runtime/src/submit.rs     |   2 +-
+ .../src/tests/announced_overs.rs              | 173 ++++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |   1 +
+ crates/metal2vulkan-runtime/src/texture.rs    |  14 +-
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ 13 files changed, 280 insertions(+), 10 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/announced_overs.rs
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 6465c170e93120887422adca7d5cf8ba6593c345..5650a2bd02fa8a179f8a2a3e832950096f4bedfe 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -2756,6 +2756,19 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+     events, which track a write by the bytes of the buffer it names (a heap texture's texels lie as
+     the device lays them, and a write of a Managed buffer names the block of its own bytes). An
+     exported block takes neither (`Gap::HeapTexture`, `Refusal::ManagedCopyExported`).
++  - Over a buffer in a Shared block whose host writes the consumer announces
++    (`Block::announce_host_writes`, no Metal counterpart), the exported block's rule, with the
++    host's writes among its events: the consumer writes the block's bytes only where it then
++    says so (`Block::host_writes_done(start, end)`, ahead of every command buffer committed after
++    it), and each texture over those bytes takes them in once, at the next submission that uses
++    it. A write through an address changes the bytes of every such texture, as the consumer holds
++    the block's address from its `BlockInfo`. A host write the consumer does not announce is not
++    seen by such a texture, whose image keeps the bytes of the last event. The announcement is
++    refused for a block the host does not map (`Refusal::NotHostWritable`: Private, exported, or
++    an import the runtime does not map). A consumer that mirrors another process's memory into a
++    Shared block, and so writes it only as it syncs it, saves the copy of every texture over the
++    block at every submission where the device keeps them in images of their own (PowerVR's
++    C-Series keeps one so even at its rows' own pitch).
+   - Over a Managed buffer's device copy, only at Metal's own Managed events, each texture keeping
+     one flag of each kind: in, after a `did_modify_range` over its range, by the commit that
+     captures the range, after its copies into the device copy; and at its making, or where device
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index e61efcf37fa0a760013f394c6670b86317014786..bbf9eca4a6e059cbdd81c597e5698acf2315e748 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -280,6 +280,10 @@ impl Device {
+                     };
+                     let nanos = crate::host_time() - started;
+                     (self.core().counters).timed(Part::ZeroWrite, length - from, nanos, false);
++                    // A host write of an announced block's bytes (`crate::over::PrivateOvers`).
++                    if block.copies_on_events() {
++                        (self.core().work).private_changed(block.memory.id, (offset + from, end));
++                    }
+                     if block.memory.len > MemoryClass::Shared.block_len() {
+                         let part = Part::LongTakeZeroWrite;
+                         (self.core().counters).timed(part, length - from, nanos, false);
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+index f39bc1254b76322b4b41952f655e25b5a7200ecb..77ac52f336d75efd604a4f66ad131509a297e9c3 100644
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -238,6 +238,15 @@ pub enum Refusal {
+         /// The block named.
+         block: BlockId,
+     },
++    /// An announcement of the host's writes into a block the host does not write
++    /// ([`Block::announce_host_writes`](crate::Block::announce_host_writes)): a Private block,
++    /// an exported one, or an import the runtime does not map. Metal has no counterpart.
++    ///
++    /// Basis: ours (only memory the host maps takes the host's writes).
++    NotHostWritable {
++        /// The block named.
++        block: BlockId,
++    },
+     /// A surface ([`Device::new_exported_surface`](crate::Device::new_exported_surface)) of no
+     /// plane or of more than four, or whose pitch or start multiple is 0, or whose multiples and
+     /// texels have no common multiple in 64 bits; an import of Direct3D 11 textures as a surface
+@@ -3262,6 +3271,11 @@ impl fmt::Display for Refusal {
+                 "an acquire or a release of block {}, which is not exported",
+                 block.get()
+             ),
++            Refusal::NotHostWritable { block } => write!(
++                f,
++                "an announcement of the host's writes into block {}, which the host does not map",
++                block.get()
++            ),
+             Refusal::SurfacePlanes {
+                 planes,
+                 pitch_multiple,
+diff --git a/crates/metal2vulkan-runtime/src/error/basis.rs b/crates/metal2vulkan-runtime/src/error/basis.rs
+index 0a81ef797ab3747fb7dab52ef689f983da0790a0..2d6e7cf7d5d4740c961aee7d7886afbe8df71aba 100644
+--- a/crates/metal2vulkan-runtime/src/error/basis.rs
++++ b/crates/metal2vulkan-runtime/src/error/basis.rs
+@@ -19,6 +19,7 @@ impl Refusal {
+             Refusal::ManagedCopyExported { .. } => RefusalBasis::Ours,
+             Refusal::ZeroRangePastBlock { .. } => RefusalBasis::Ours,
+             Refusal::ZeroRangeShared { .. } => RefusalBasis::Ours,
++            Refusal::NotHostWritable { .. } => RefusalBasis::Ours,
+             Refusal::NotExported { .. } => RefusalBasis::Ours,
+             Refusal::SurfacePlanes { .. } => RefusalBasis::Ours,
+             Refusal::SurfaceModifiers { .. } => RefusalBasis::Ours,
+diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
+index 5708ea8809d2bd55cbc16d6bc4d1adbd1a69121b..efdc5e51f240a6132298523ee95cbdfc5d3506e4 100644
+--- a/crates/metal2vulkan-runtime/src/export.rs
++++ b/crates/metal2vulkan-runtime/src/export.rs
+@@ -319,6 +319,50 @@ impl Device {
+ }
+ 
+ impl Block {
++    /// No Metal counterpart: from now on, the consumer writes this Shared block's memory on the
++    /// host only where it announces each write with [`Block::host_writes_done`] before it commits
++    /// the command buffers that read it. A texture over a buffer in the block in an image of its
++    /// own ([`Buffer::new_texture`](crate::Buffer::new_texture)) made from then on then takes
++    /// its bytes in as over an exported block (`crate::over::PrivateOvers`): once after each
++    /// event that changes them, an announced write among them, not at every submission that
++    /// uses it. A consumer that keeps a copy of memory the device cannot import, and writes the
++    /// copy itself at each commit (reims-vgpu's copies of host pages), knows each byte it changes.
++    /// The runtime's own host writes into the block (a new buffer's zeroing, a texture's
++    /// `replaceRegion` into a buffer's bytes) announce themselves. Every device address of the
++    /// block's memory counts as gone out from the start, as its info states it
++    /// ([`BlockInfo::gpu_address`](crate::BlockInfo::gpu_address)): a write through an address
++    /// outside a command's resources changes every such texture's bytes. A texture made before the
++    /// call keeps the Shared rules. Calling it again changes nothing.
++    ///
++    /// Err: [`Refusal::NotHostWritable`] for a block the host does not map (Private, exported,
++    /// or an import the runtime does not map); [`Error::Quiesced`].
++    pub fn announce_host_writes(&self) -> Result<(), Error> {
++        let (_, block) = self.held()?;
++        if block.memory.mapping.is_none() || block.memory.exported() {
++            return Err(Error::Refused(Refusal::NotHostWritable { block: self.id }));
++        }
++        block
++            .announced
++            .store(true, std::sync::atomic::Ordering::Release);
++        Ok(())
++    }
++
++    /// No Metal counterpart: the consumer wrote the bytes `start..end` of this block on the host
++    /// ([`Block::announce_host_writes`]): each texture over them in an image of its own takes them
++    /// in again before its next use by a command buffer committed after the call. It records
++    /// nothing and waits for nothing. Nothing for a block whose writes are not announced, whose
++    /// textures take their bytes at every submission.
++    ///
++    /// Err: [`Refusal::InScheduledHandler`] in a scheduled handler; [`Error::Quiesced`].
++    pub fn host_writes_done(&self, start: u64, end: u64) -> Result<(), Error> {
++        crate::command::not_in_scheduled_handler()?;
++        let (core, block) = self.held()?;
++        if block.announced.load(std::sync::atomic::Ordering::Acquire) && start < end {
++            core.work.private_changed(block.memory.id, (start, end));
++        }
++        Ok(())
++    }
++
+     /// No Metal counterpart: the other API's writes into this exported block
+     /// ([`Device::new_exported_block`]) are done, and the runtime's commands may now read them.
+     /// The consumer calls it once the other API's work that wrote the block has completed (its
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 8d22b67580877c78bab0e03f7359d7ce16ed3aab..0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -739,6 +739,9 @@ pub(crate) struct Block {
+     /// are gone. `None` for every other block.
+     #[cfg(unix)]
+     pub(crate) dma_buf: Option<std::os::fd::OwnedFd>,
++    /// Of a Shared block whose host writes the consumer announces
++    /// ([`crate::Block::announce_host_writes`]): set once, from then on.
++    pub(crate) announced: AtomicBool,
+ }
+ 
+ impl Block {
+@@ -755,9 +758,16 @@ impl Block {
+             aliases: None,
+             #[cfg(unix)]
+             dma_buf: None,
++            announced: AtomicBool::new(false),
+         }
+     }
+ 
++    /// A texture over this block needs its copy in only after a write the runtime
++    /// sees. The consumer can opt a mapped block in by announcing its host writes.
++    pub(crate) fn copies_on_events(&self) -> bool {
++        self.memory.host_unwritten() || self.announced.load(Ordering::Acquire)
++    }
++
+     /// A public call handed out a device address of the block's memory, where a shader may write
+     /// through it outside every bound slot: an exported block is marked, and counted at the first
+     /// (`Metrics::exported_blocks_addressed`).
+@@ -783,6 +793,7 @@ impl Block {
+             aliases: None,
+             #[cfg(unix)]
+             dma_buf: None,
++            announced: AtomicBool::new(false),
+         }
+     }
+ 
+@@ -808,6 +819,7 @@ impl Block {
+             aliases: None,
+             #[cfg(unix)]
+             dma_buf: None,
++            announced: AtomicBool::new(false),
+         }
+     }
+ }
+@@ -4180,6 +4192,7 @@ pub(crate) fn sparse_block(
+         aliases: None,
+         #[cfg(unix)]
+         dma_buf: None,
++        announced: AtomicBool::new(false),
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index 118c2cb8093dcb842fe9edf006a15eecb6e69134..3d3e835dc2dbfb12addb1b19880af7f8915bad10 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -715,11 +715,9 @@ struct Kept {
+     owed: Option<u64>,
+ }
+ 
+-/// The textures in an image of their own over a buffer in a block no host write reaches
+-/// (`crate::memory::Memory::host_unwritten`): a Private block of the pool, which no one maps, or
+-/// an exported block ([`crate::Device::new_exported_block`]), Private too. Only the device's
+-/// commands, and for an exported block the other API, whose writes
+-/// [`crate::Block::external_writes_done`] announces, change such a block's bytes. So such a
++/// Textures over blocks whose writes the runtime sees: Private pool blocks, exported blocks
++/// and mapped blocks whose host writes the consumer announces ([`crate::Block::host_writes_done`]).
++/// Each host write counts as an event just like an external write to exported memory. Such a
+ /// texture is copied in once after each event that changes its bytes, by the upload that leads
+ /// the next submission that leans on the leading copy for it, and a submission that only reads
+ /// it copies nothing. The events: the texture's making; the other API's writes, which
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 5ce607e0ad8a48a4a140b6fc8b70c383cfac8667..3c8c28842a7eb6b1fc685c42d2ce7b6138bad368 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -1915,7 +1915,7 @@ impl Work {
+         let (buffer, base) = block.memory.range(0);
+         let held = Held::Block(Arc::clone(block));
+         self.fill(core, held, buffer, base + offset, base + end)?;
+-        if block.memory.host_unwritten() {
++        if block.copies_on_events() {
+             self.private_changed(block.memory.id, (offset, end));
+         }
+         Ok(())
+diff --git a/crates/metal2vulkan-runtime/src/tests/announced_overs.rs b/crates/metal2vulkan-runtime/src/tests/announced_overs.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ccf12554a028fb8c4563356706c145e98c8760a3
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/announced_overs.rs
+@@ -0,0 +1,173 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! A texture over a buffer in a Shared block whose host writes the consumer announces
++//! (`Block::announce_host_writes`), under a device cfg, on every device of the cfg's kind. The
++//! texture is made at a pitch no driver's linear image of its rows takes, so it lives in an image
++//! of its own that the device copies the buffer's bytes into (`OverCause::Pitch`). Over a block
++//! whose writes are not announced, each of four submissions that read the texture copies it in,
++//! as the host may have written the bytes at any time. Over an announced block, the copies follow
++//! the writes, as over an exported block (`crate::over::PrivateOvers`): after a host write and its
++//! `Block::host_writes_done`, four reads copy the texture in once; another announced write makes
++//! one copy more, a fill of the buffer one more; reads with no write between copy nothing. Each
++//! read finds the bytes last written. A Private block, which the host does not map, is refused
++//! (`Refusal::NotHostWritable`).
++
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod on_device {
++    use crate::tests::command::on_device::{each_device, finished};
++    use crate::tests::labels::Label;
++    use crate::{
++        Block, Buffer, BufferLayout, CommandQueue, Device, Error, IndexClass, MemoryClass,
++        PixelFormat, Refusal, StorageMode, Texture, TextureDescriptor, TexturePlace, TextureType,
++        TextureUsage,
++    };
++
++    const WIDTH: u32 = 64;
++    const HEIGHT: u32 = 8;
++    const ROW: u64 = WIDTH as u64 * 4;
++    /// The texture's pitch: no driver's linear image of a 256-byte row has rows this far apart.
++    const PITCH: u64 = 4096;
++    const LEN: u64 = PITCH * HEIGHT as u64;
++
++    /// Runs `encode` in a command buffer of its own on `queue`, and waits for it.
++    fn run(name: &str, queue: &CommandQueue, encode: impl FnOnce(&mut crate::BlitCommandEncoder)) {
++        let command_buffer = queue.command_buffer().expect("a command buffer");
++        let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
++        encode(&mut encoder);
++        encoder.end_encoding();
++        command_buffer.commit().expect("a commit");
++        finished(name, &command_buffer);
++        assert_eq!(command_buffer.error(), None, "{name}");
++    }
++
++    /// `count` submissions that each copy the texture into `out`, every byte of which then is
++    /// `byte`: the copies in they made.
++    fn reads(
++        name: &str,
++        (device, queue): (&Device, &CommandQueue),
++        (texture, out): (&Texture, &Buffer),
++        count: usize,
++        byte: u8,
++    ) -> u64 {
++        let before = device.counters().metrics().over_copies;
++        let contents = out.contents().expect("Shared");
++        for read in 0..count {
++            // SAFETY: no pending command reaches the buffer's bytes.
++            unsafe { contents.as_ptr().write_bytes(0xee, out.length() as usize) };
++            let layout = BufferLayout {
++                offset: 0,
++                bytes_per_row: ROW,
++                bytes_per_image: 0,
++            };
++            run(name, queue, |encoder| {
++                (encoder.copy_from_texture_to_buffer(
++                    texture,
++                    TexturePlace::default(),
++                    [WIDTH, HEIGHT, 1],
++                    out,
++                    layout,
++                ))
++                .unwrap_or_else(|error| panic!("{name}: the read: {error}"));
++            });
++            // SAFETY: the read has completed; nothing else reaches the bytes.
++            let bytes =
++                unsafe { std::slice::from_raw_parts(contents.as_ptr(), out.length() as usize) };
++            let wrong = bytes.iter().position(|&b| b != byte);
++            assert_eq!(wrong, None, "{name}: read {read}: byte {byte:#x}");
++        }
++        device.counters().metrics().over_copies - before
++    }
++
++    /// A Shared block of `LEN` bytes, announced where `announced`, its buffer and a texture over
++    /// the buffer at `PITCH` with texture index `index`.
++    fn over(name: &str, device: &Device, announced: bool, index: u32) -> (Block, Buffer, Texture) {
++        let block = (device.take_block(MemoryClass::Shared, LEN))
++            .unwrap_or_else(|error| panic!("{name}: {error}"));
++        if announced {
++            (block.announce_host_writes()).unwrap_or_else(|error| panic!("{name}: {error}"));
++        }
++        let buffer = (device.new_buffer(block.id, 0, LEN, Some(0))).expect("a buffer");
++        let mut d =
++            TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, WIDTH, HEIGHT);
++        d.usage = TextureUsage::SHADER_READ;
++        d.storage_mode = StorageMode::Shared;
++        let texture = (buffer.new_texture(&d, Some(index), 0, PITCH))
++            .unwrap_or_else(|error| panic!("{name}: a texture over the block: {error}"));
++        (block, buffer, texture)
++    }
++
++    /// The host writes `byte` into every byte of `buffer`.
++    fn write(buffer: &Buffer, byte: u8) {
++        let contents = buffer.contents().expect("Shared");
++        // SAFETY: no pending command reaches the buffer's bytes.
++        unsafe {
++            contents
++                .as_ptr()
++                .write_bytes(byte, buffer.length() as usize)
++        };
++    }
++
++    #[test]
++    fn an_announced_blocks_texture_is_copied_in_once_a_write() {
++        each_device(Label::AnnouncedOvers, |name, _, device| {
++            let align = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            if !PITCH.is_multiple_of(align) {
++                println!(
++                    "announced_overs: {name}: a pitch of {PITCH} is off the alignment {align}"
++                );
++                return;
++            }
++            let first = IndexClass::Texture.range().start;
++            let _grant = (device.grant_indices(IndexClass::Texture, first, 2)).expect("a grant");
++            let queue = device.new_command_queue(4).expect("a queue");
++            let out_block = (device.take_block(MemoryClass::Shared, ROW * u64::from(HEIGHT)))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let out = (device.new_buffer(out_block.id, 0, ROW * u64::from(HEIGHT), Some(0)))
++                .expect("a buffer");
++            let at = (&device, &queue);
++
++            let (_plain_block, plain, plain_texture) = over(name, &device, false, first);
++            write(&plain, 0x5a);
++            let unannounced = reads(name, at, (&plain_texture, &out), 4, 0x5a);
++            if unannounced == 0 {
++                println!("announced_overs: {name}: the texture is in place, nothing to copy");
++                return;
++            }
++            assert_eq!(unannounced, 4, "{name}: four reads, writes not announced");
++
++            let (block, buffer, texture) = over(name, &device, true, first + 1);
++            let over = (&texture, &out);
++            write(&buffer, 0x5a);
++            (block.host_writes_done(0, LEN)).unwrap_or_else(|error| panic!("{name}: {error}"));
++            let written = reads(name, at, over, 4, 0x5a);
++            assert_eq!(written, 1, "{name}: an announced write, four reads");
++            write(&buffer, 0xb7);
++            (block.host_writes_done(0, PITCH)).unwrap_or_else(|error| panic!("{name}: {error}"));
++            let again = reads(name, at, over, 3, 0xb7);
++            assert_eq!(again, 1, "{name}: another announced write, three reads");
++            run(name, &queue, |encoder| {
++                (encoder.fill_buffer(&buffer, 0..LEN, 0x11))
++                    .unwrap_or_else(|error| panic!("{name}: the fill: {error}"));
++            });
++            let filled = reads(name, at, over, 2, 0x11);
++            assert_eq!(filled, 1, "{name}: a fill, two reads");
++            let unchanged = reads(name, at, over, 2, 0x11);
++            assert_eq!(unchanged, 0, "{name}: two reads, no write");
++            println!(
++                "announced_overs: {name}: copies in over four reads, writes not announced: \
++                 {unannounced}; after an announced write, another, a fill and none: {written} \
++                 {again} {filled} {unchanged}"
++            );
++
++            let private = (device.take_block(MemoryClass::Private, LEN))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            assert!(
++                matches!(
++                    private.announce_host_writes(),
++                    Err(Error::Refused(Refusal::NotHostWritable { .. }))
++                ),
++                "{name}: a Private block's writes are not the host's"
++            );
++        });
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index b7b3ff79c90b8ebcfd91ee19e662f9deccc4b428..e4d8f7a736d998d4775e222416deed01156ba2a2 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -111,6 +111,7 @@ labels! {
+     AllocationRetryShared = "allocation_retry_shared",
+     AllocationSites = "allocation_sites",
+     AlphaTest = "alpha_test",
++    AnnouncedOvers = "announced_overs",
+     ArgumentSampling = "argument_sampling",
+     ArgumentSamplingAlike = "argument_sampling_alike",
+     ArgumentSamplingConstexprTable = "argument_sampling_constexpr_table",
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index e554e538466ab2c931513f5b32d273531782de29..0c7e71df5e12b597851f80ea50f176224e1c1a7c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -4,6 +4,7 @@ mod aliased_encoders;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod allocation_retries;
+ mod alpha_test;
++mod announced_overs;
+ mod argument_sampling;
+ mod argument_tier;
+ mod arrays;
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index d17c2bd2115addd7f74de430be6b24c7ff7e8f98..b940d63b62421edef9ff1209b073d3ddbb22c18a 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2833,7 +2833,7 @@ impl Device {
+             let image = Arc::clone(texture.inner.imaged());
+             (buffer.over_entries()).add(texture.inner.id, image, copy, copy.range);
+         }
+-        // Over a block no host write reaches, the submissions keep what changes its bytes
++        // Over a block whose writes are all known, the submissions keep what changes its bytes
+         // (`crate::over::PrivateOvers`).
+         if let Some((buffer, copy)) = texture.copied_over().filter(|(_, copy)| copy.on_events) {
+             core.work
+@@ -7680,6 +7680,14 @@ impl Texture {
+             let texel = u64::from(copy.unit.bytes);
+             let start = place.offset + y * place.bytes_per_row + x * texel;
+             let span = (height - 1) * place.bytes_per_row + width * texel;
++            let (block, _) = named.buffer.held();
++            if block.copies_on_events() {
++                let at = named.buffer.span().start + start;
++                inner
++                    .core
++                    .work
++                    .private_changed(block.memory.id, (at, at + span));
++            }
+             return named.buffer.did_modify_range(start, span);
+         }
+         let core = &inner.core;
+@@ -9164,7 +9172,7 @@ pub(crate) trait TextureObject {
+             shared: named.buffer.is_shared(),
+             class: device_copy.is_none().then_some(block.memory.class),
+             imported: device_copy.is_none() && block.memory.imported(),
+-            on_events: device_copy.is_none() && block.memory.host_unwritten(),
++            on_events: device_copy.is_none() && block.copies_on_events(),
+             kind: OverCopyKind {
+                 cause,
+                 pixel_format: d.pixel_format,
+@@ -10424,7 +10432,7 @@ pub(crate) struct OverCopy {
+     /// The bytes shaders reach are in an imported block (`Metrics::over_copies_imported`).
+     pub(crate) imported: bool,
+     /// The bytes shaders reach are in a block no host write reaches
+-    /// (`crate::memory::Memory::host_unwritten`), whose copies in wait for an event that changes
++    /// (`crate::memory::Block::copies_on_events`), whose copies in wait for an event that changes
+     /// them (`crate::over::PrivateOvers`).
+     pub(crate) on_events: bool,
+     /// Why the texture is not in place (the pair of [`Metrics`](crate::Metrics) its copies count
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 36bc8c555ad3714c99fc64f1fa316a481fecef44..f99b847f7454ea6d1505d823bc00dd77237a29ce 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 633;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2625;
++pub const RUNTIME_VERSION: u32 = 2626;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

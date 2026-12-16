@@ -69,10 +69,12 @@ unsigned display_scale() { return g_scale; }
 
 bool configure_display(const char* spec) {
   if (!phone()) return false;
-  // Accept only the phone layouts offered by the app. No changes to the stored identity.
-  for (unsigned points : {320u, 346u, 390u, 460u, 520u}) {
-    for (unsigned scale : {2u, 3u}) {
-      unsigned w = points * scale, h = 2 * ((points * 422 + 195) / 390) * scale;
+  // PhoneDisplay rounds to even points from the stock aspect through 21:9.
+  unsigned w, h, scale;
+  if (sscanf(spec, "%4ux%4u@%1u", &w, &h, &scale) != 3) return false;
+  for (unsigned points : {320u, 346u, 390u, 406u, 460u, 520u}) {
+    if ((scale == 2 || scale == 3) && w == points * scale && h % (2 * scale) == 0 &&
+        h >= 2 * ((points * 422 + 195) / 390) * scale && h <= 2 * ((points * 7 + 3) / 6) * scale) {
       char mode[32];
       snprintf(mode, sizeof mode, "%ux%u@%u", w, h, scale);
       if (strcmp(spec, mode)) continue;

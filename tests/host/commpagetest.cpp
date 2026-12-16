@@ -22,6 +22,12 @@
 #include "../../kernel/quiescent.h"
 #include "../../kernel/vm.h"
 
+extern "C" {
+extern uint64_t g_fast_time_mul_int;
+extern uint64_t g_fast_time_mul_frac;
+extern uint32_t g_fast_time_mode;
+}
+
 // What commpage.cpp needs of the rest of ikernel.
 namespace idroid {
 uint32_t g_log_mask = 0;
@@ -88,11 +94,38 @@ void trap_for(double time) {
   for (const double end = ms() + time; ms() < end;) commpage::quiescent_tick();
 }
 
+void test_fast_time_scale() {
+  const uint64_t rates[] = {24000000, 19200000, 25600000, 26000000, 13000000, 38400000, 62500000};
+  bool exact_ok = true, mono_ok = true, long_ok = true;
+  for (uint64_t rate : rates) {
+    const commpage::Scale s = commpage::make_scale(rate);
+    const bool exact_rate = (rate == 24000000 || rate == 19200000 || rate == 25600000);
+    uint64_t prev = 0;
+    for (uint64_t e = 0; e < 2048; ++e) {
+      const uint64_t got = commpage::scale_ticks(e, s);
+      const uint64_t want = static_cast<uint64_t>((static_cast<__uint128_t>(e) * commpage::kFrequency) / rate);
+      if (got < prev) mono_ok = false;
+      prev = got;
+      const uint64_t diff = got > want ? got - want : want - got;
+      if (exact_rate ? diff != 0 : diff > 1) exact_ok = false;
+    }
+    const uint64_t ten_years = rate * 86400ull * 3650ull;
+    const uint64_t got10 = commpage::scale_ticks(ten_years, s);
+    const uint64_t want10 =
+        static_cast<uint64_t>((static_cast<__uint128_t>(ten_years) * commpage::kFrequency) / rate);
+    const uint64_t diff10 = got10 > want10 ? got10 - want10 : want10 - got10;
+    if (exact_rate ? diff10 != 0 : diff10 > 1) long_ok = false;
+  }
+  check(exact_ok && mono_ok && long_ok, "fast_time scale is monotonic and exact across SoC rates");
+}
+
 }  // namespace
 
 int main() {
+  test_fast_time_scale();
   test_order();
   commpage::install();
+  check(g_fast_time_mode == 1, "fast_time is active on this host counter rate");
   check(!memcmp(reinterpret_cast<void*>(vm::kCommpage), "commpage 64-bit", 16) &&
             !memcmp(reinterpret_cast<void*>(vm::kCommpageRo), "commpage 64-bit", 16),
         "both pages are there");

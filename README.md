@@ -46,9 +46,9 @@ emulation and no hypervisor: a small program, `ikernel`, stands in for Apple's X
   shuts it down cleanly.
 - **Native speed.** iOS code runs directly on your phone's CPU with no instruction
   translation. After initial setup, iOS boots to the Home Screen in under a minute.
-- **Hardware-accelerated graphics (up to 120 FPS).** On supported GPUs, Metal runs on your
-  phone's GPU via Vulkan at up to your screen's refresh rate; otherwise iOS falls back to
-  CPU rendering.
+- **Hardware-accelerated graphics (up to 120 FPS).** Metal runs on your phone's GPU via
+  Vulkan at up to your screen's refresh rate. Devices without a supported GPU are not
+  supported; CPU rendering can be chosen there, and is slow.
 - **Full-screen touch, gestures, keys, and sound.** Displays edge-to-edge around camera
   cutouts, supports iOS edge swipes (Home, Control Center) and Android volume keys, and
   plays iOS audio through your speaker.
@@ -60,6 +60,12 @@ emulation and no hypervisor: a small program, `ikernel`, stands in for Apple's X
   For downloads inside iOS, install **iDroid Assistant** in Android settings
   within iDroid, then share a file from Files to iDroid and confirm in iOS.
   This does not provide TrollStore privileges.
+- **Browse an Android folder in Files (experimental).** Choose *Shared Android folder*
+  in iDroid settings and grant read access to one folder. In the iOS assistant, tap
+  *Connect or refresh Android folder*, then enable *iDroid* in *Files → Browse → … → Edit*.
+  Update the assistant in iDroid settings after upgrading the bundled provider.
+  Refresh from the assistant after changes. Stopping sharing blocks new reads but
+  does not erase copies already downloaded to iOS.
 
 ## How it works
 
@@ -90,7 +96,7 @@ The in-app setup guide checks your device automatically. See
 | **Kernel** | Linux 4.19+ without pointer authentication. With it, Linux 5.13+ or a kernel with PAC key control backported (e.g. Android 5.10 GKI). |
 | **Memory** | 6 GB RAM for iOS, 8 GB recommended. Support for 4 GB is experimental. Enable memory expansion if available. |
 | **Free storage** | 50 GB free (less when using a local IPSW file) |
-| **GPU** | Optional. Vulkan hardware rendering needs Android 11 or later and a supported GPU. Otherwise iOS draws on the CPU. |
+| **GPU** | Android 11 or later and a supported GPU ([KNOWN-ISSUES.md](KNOWN-ISSUES.md#gpu)). Other devices are not supported: iOS starts there only once you choose CPU rendering, which is slow. |
 | **Firmware** | iOS 27.2.1 for iPhone 14, downloaded from Apple's servers during setup (Apple's software, under Apple's license; complying with that license is up to you) |
 
 ## Getting started

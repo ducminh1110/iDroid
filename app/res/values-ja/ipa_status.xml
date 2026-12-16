@@ -25,6 +25,8 @@
     <string name="ipa_register_reason">LaunchServices へのアプリ登録に失敗しました。</string>
     <string name="ipa_interrupted_reason">インストールが中断されました。</string>
     <string name="ipa_bad_executable">アプリの実行ファイルが見つからないか不完全です。</string>
+    <string name="ipa_no_arm64">このアプリは ARM64 に対応していません。ARM64 版を選択してください。</string>
+    <string name="ipa_store_encrypted">このアプリは App Store で暗号化されています。開発元が提供する暗号化されていないビルドを選択してください。</string>
     <string name="ipa_bad_info">Info.plist のアプリ情報が不足しているか無効です。</string>
     <string name="ipa_bad_payload">Payload にはアプリが 1 つだけ含まれている必要があります。</string>
     <string name="ipa_no_receipt">インストール結果を取得できませんでした。ホーム画面を確認してください。</string>

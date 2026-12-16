@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Everett <everettjf@live.com>
+Date: Mon, 14 Dec 2026 21:40:26 -0800
+Subject: [PATCH] Blend extended-range targets through coherent tile images
+
+watchOS backboardd uses a two-plane XR10 blend on a GPU with coherent tile reads but no rasterization-order subpass inputs. Lower and link those reads using the same tile path as color fetch, retaining the plane checks and native blends. Bump the shader semantics key and cover the separate alpha plane in a link test.
+
+Upstream-Status: Pending
+Signed-off-by: Everett <everettjf@live.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ .../lower/stage_io/extended_unorm_color.rs    |  9 ++--
+ .../src/pipeline/link/graphics.rs             | 14 ++++--
+ .../tests/engine_extended_range/targets.rs    | 44 +++++++++++++++++++
+ 4 files changed, 61 insertions(+), 8 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index f99b847f7454ea6d1505d823bc00dd77237a29ce..eee625d1b58e06ca927c198cce033b04302d9000 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2474;
++pub const SEMANTICS_VERSION: u32 = 2475;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+index 3e3deaee3dd610e40561d2a0f0045edf614ee891..966bb33c58cc846909938ac25bbd5ee2770632b3 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+@@ -128,8 +128,7 @@ fn refused_blend(e: ExtendedUnormColor) -> Error {
+ }
+ 
+ /// Plan a shader-emulated RGB blend for color attachment `color` (`RGB10A8_2P_XR10` or
+-/// `BGR10_XR`) strictly over the ordered in-place input-attachment path
+-/// (`VK_EXT_rasterization_order_attachment_access` + `LoweringInputs::input_attachments`).
++/// `BGR10_XR`) through ordered subpass inputs or coherent tile images.
+ /// Retains the pipeline refusal whenever primitive-order reads of every destination plane the
+ /// blend uses cannot be guaranteed (e.g. feedback-loop / dynamic-rendering paths, `bare` passes
+ /// without input attachments, devices without rasterization-order color attachment access,
+@@ -146,7 +145,11 @@ fn plan_shader_blend(
+     if e.plane.is_some() && cx.inputs.multisampled {
+         return Err(Unsupported::format_use(FormatCause::TwoPlaneSamples).into());
+     }
+-    let ordered = VkFeature::RasterizationOrderColorAttachmentAccess;
++    let ordered = if cx.inputs.tile_image_attachments {
++        VkFeature::ShaderTileImageColorReadAccess
++    } else {
++        VkFeature::RasterizationOrderColorAttachmentAccess
++    };
+     if !cx.profile.fields().enabled.features.contains(&ordered) {
+         return Err(refused_blend(e));
+     }
+diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+index c70085f5f03461359df9ca063b8128d88e025975..054c1ddb27a269a92d4a4fb44898f0b688ccc798 100644
+--- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
++++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+@@ -423,9 +423,7 @@ pub fn graphics_state(
+                                 if !crate::pipeline::extended_blend::shader_blend_supported(
+                                     a.pixel_format,
+                                     &b,
+-                                ) || !p.fields().enabled.features.contains(
+-                                    &crate::device::requirements::VkFeature::RasterizationOrderColorAttachmentAccess,
+-                                ) {
++                                ) || !f.in_place_colors.contains(&color) {
+                                     return false;
+                                 }
+                                 let has_input = |slot: u32| {
+@@ -436,7 +434,15 @@ pub fn graphics_state(
+                                             )
+                                     })
+                                 };
+-                                if !f.in_place_colors.contains(&color) || !has_input(color) {
++                                let features = &p.fields().enabled.features;
++                                if !has_input(color) {
++                                    // Tile images are addressed by Location, not descriptors.
++                                    // Lowering checked every required plane. An ordinary color
++                                    // fetch can also be in place, so preserve native blends.
++                                    return features.contains(&VkFeature::ShaderTileImageColorReadAccess)
++                                        && !crate::pipeline::extended_blend::covered(a.pixel_format, &b, p);
++                                }
++                                if !features.contains(&VkFeature::RasterizationOrderColorAttachmentAccess) {
+                                     return false;
+                                 }
+                                 if metal::format::second_plane(a.pixel_format).is_some()
+diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+index 8c90be1b7dd8b38732ba499b5c265bc068a8ba78..8b61726bed92f46f91ba333fbe9bbd21a90b548e 100644
+--- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
++++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+@@ -1566,3 +1566,47 @@ fn ordered_r32_add_reads_the_input_only_without_native_blend() {
+         check_words_valid(&words, &f.requirements, p).unwrap();
+     }
+ }
++
++/// watchOS backboardd uses SourceIn with a separate destination alpha plane.
++#[test]
++fn tile_image_source_in_reads_both_planes_without_subpass_descriptors() {
++    use crate::device::{Device, VkExtension, VkFeature};
++    use crate::metal::BlendFactor;
++    use crate::pipeline::sym::ResourceKind;
++
++    let Some(bc) = fixture() else { return };
++    let mut desc = crate::pipeline::testing::description("lavapipe").expect("profile");
++    desc.features
++        .remove(&VkFeature::RasterizationOrderColorAttachmentAccess);
++    desc.extensions.insert(VkExtension::ExtShaderTileImage);
++    desc.features
++        .insert(VkFeature::ShaderTileImageColorReadAccess);
++    let device = Device::from_queries(desc).expect("tile image device");
++    let p = device.profile();
++    let mut r = RenderLinkInputs::new();
++    let mut c = ColorAttachmentDescriptor::new(PixelFormat::RGB10A82PXR10);
++    c.blending_enabled = true;
++    c.source_rgb_blend_factor = BlendFactor::DestinationAlpha;
++    c.source_alpha_blend_factor = BlendFactor::DestinationAlpha;
++    r.color_attachments[0] = Some(c);
++    r.color_attachments[1] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
++    let mut inputs = fragment_inputs(&r, p);
++    inputs.input_attachments =
++        crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, p);
++    inputs.tile_image_attachments = true;
++    let v = compile(&bc, "rt6_fill_vertex", p).expect("vertex");
++    let f = compile_with(&bc, "rt6_fill_rgba16float", p, &inputs).expect("tile blend");
++    assert!(!f
++        .interface
++        .descriptors
++        .iter()
++        .any(|d| matches!(d.slot.kind, ResourceKind::InputAttachment(_))));
++    let linked = link(&[&v, &f], &render(&r), p).expect("tile link");
++    let colors = &linked.graphics.as_ref().unwrap().color_attachments;
++    assert!(colors[0].unwrap().blend.is_none());
++    assert!(colors[2].unwrap().blend.is_some());
++    let words = relocate(&f, &linked.table).expect("relocate");
++    check_words_valid(&words, &f.requirements, p).expect("valid SPIR-V");
++    inputs.input_attachments.remove(&2);
++    assert!(compile_with(&bc, "rt6_fill_rgba16float", p, &inputs).is_err());
++}

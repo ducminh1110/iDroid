@@ -125,6 +125,14 @@ func cameraCmd(args []string) error {
 	if err = defaultCameraEncoding(root); err != nil {
 		return err
 	}
+	// The D27 guest selects robust panorama without a working robust processor.
+	// Its high-resolution result then lacks CropRect and Camera crashes on stop.
+	// Use the standard assembler for the bridged stream.
+	if path == filepath.Join(root, cameraProfile) && lenses["Back Camera"].Width > 0 {
+		if err = seedCameraPreference(root, "com.apple.act.plist", "robustPano.enable", false); err != nil {
+			return err
+		}
+	}
 	return publishCameraServices(filepath.Join(root, registryDir, registryFile))
 }
 
@@ -275,7 +283,11 @@ func writeCameraFile(path string, data []byte) error {
 // The D27 software capture path can encode JPEG. Only seed the default when
 // the guest user has not already selected a capture format.
 func defaultCameraEncoding(root string) error {
-	path := filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.camera.plist")
+	return seedCameraPreference(root, "com.apple.camera.plist", "CAMUserPreferenceCaptureEncodingBehavior", 1)
+}
+
+func seedCameraPreference(root, file, key string, value any) error {
+	path := filepath.Join(root, "private/var/mobile/Library/Preferences", file)
 	prefs := map[string]any{}
 	raw, err := os.ReadFile(path)
 	if err == nil {
@@ -285,13 +297,15 @@ func defaultCameraEncoding(root string) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	if _, ok := prefs["CAMUserPreferenceCaptureEncodingBehavior"]; ok {
+	if _, ok := prefs[key]; ok {
 		return nil
 	}
-	prefs["CAMUserPreferenceCaptureEncodingBehavior"] = 1
-	// CameraUI otherwise migrates Most Compatible back to High Efficiency
-	// on first launch, requesting a file type the software encoder lacks.
-	prefs["CAMUserPreferenceDidPerformSpatialOverCaptureHighEfficiencyUpgrade"] = true
+	prefs[key] = value
+	if key == "CAMUserPreferenceCaptureEncodingBehavior" {
+		// CameraUI otherwise migrates Most Compatible back to High Efficiency
+		// on first launch, requesting a file type the software encoder lacks.
+		prefs["CAMUserPreferenceDidPerformSpatialOverCaptureHighEfficiencyUpgrade"] = true
+	}
 	out, err := plist.Marshal(prefs, plist.BinaryFormat)
 	if err != nil {
 		return err

@@ -4,7 +4,7 @@
   <key>CFBundleExecutable</key><string>Install</string>
   <key>CFBundleName</key><string>iDroid</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>13</string>
+  <key>CFBundleVersion</key><string>15</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
   <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>

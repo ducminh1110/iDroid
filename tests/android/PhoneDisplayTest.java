@@ -21,6 +21,18 @@ public final class PhoneDisplayTest {
         if (!new PhoneDisplay(-1, 0).standard()) throw new AssertionError();
         if (!new PhoneDisplay(390, 3).mode().equals("1170x2532")) throw new AssertionError();
         if (!new PhoneDisplay(390, 2).mode().equals("780x1688")) throw new AssertionError();
+        PhoneDisplay tall = new PhoneDisplay(390, 3, false, 1200, 2670);
+        if (!tall.spec().equals("1170x2604@3") || tall.standard()) throw new AssertionError(tall.spec());
+        if (!new PhoneDisplay(390, 3, true, 1200, 2670).spec().equals(tall.spec()))
+            throw new AssertionError("manual 3x in saver");
+        if (!tall.effective(java.util.Arrays.asList("--phone-display", tall.spec())).spec().equals(tall.spec()))
+            throw new AssertionError("tall override");
+        if (!new PhoneDisplay(390, 3, false, 1600, 2400).standard()) throw new AssertionError("tablet fallback");
+        if (!new PhoneDisplay(406, 3).spec().equals("1218x2634@3")) throw new AssertionError();
+        if (!new PhoneDisplay(406, 2).spec().equals("812x1756@2")) throw new AssertionError();
+        if (!new PhoneDisplay(406, 3, false, 1220, 2712).spec().equals("1218x2706@3"))
+            throw new AssertionError("406 pt on a tall phone");
+        checkNativeRim();
         PhoneDisplay stock = new PhoneDisplay(390, 3);
         if (stock.effective(java.util.Collections.emptyList()) != null) throw new AssertionError();
         if (!stock.effective(java.util.Arrays.asList("--phone-display", stock.spec(),
@@ -30,6 +42,14 @@ public final class PhoneDisplayTest {
             throw new AssertionError();
         } catch (IllegalArgumentException expected) { }
         for (int w : PhoneDisplay.WIDTHS) {
+            for (int side : new int[]{2600, 2670, 2800, 2801}) {
+                PhoneDisplay other = new PhoneDisplay(w, 3, false, 1200, side);
+                PhoneDisplay base = new PhoneDisplay(390, 3, false, 1200, side);
+                if (!base.effective(java.util.Arrays.asList("--phone-display", other.spec())).spec().equals(other.spec()))
+                    throw new AssertionError(other.spec());
+                if (side > 2800 && !other.spec().equals(new PhoneDisplay(w, 3).spec()))
+                    throw new AssertionError("above 21:9");
+            }
             PhoneDisplay fast = new PhoneDisplay(w, 2), full = new PhoneDisplay(w, 3);
             if (fast.height * 3 != full.height * 2 || fast.width * 3 != full.width * 2
                     || full.height % 2 != 0 || full.width % 2 != 0) throw new AssertionError(w);
@@ -51,5 +71,18 @@ public final class PhoneDisplayTest {
             for (PhoneDisplay p : new PhoneDisplay[]{fast, full})
                 System.out.println(p.mode() + "@" + p.scale);
         }
+    }
+
+    private static void checkNativeRim() {
+        float band = 5f / 25.4f * 500;
+        // A centered 780 x 1688 frame in a 1440 x 3120 host at 500 dpi.
+        if (PhoneDisplay.snapToHostRim(806, 3120, 716, 2404, band) != 806
+                || PhoneDisplay.snapToHostRim(2314, 3120, 716, 2404, band) != 2314)
+            throw new AssertionError("taps inside the frame keep their positions");
+        if (PhoneDisplay.snapToHostRim(50, 3120, 716, 2404, band) != 716
+                || PhoneDisplay.snapToHostRim(3060, 3120, 716, 2404, band) != 2404)
+            throw new AssertionError("touches at the host rim reach the frame edge");
+        if (PhoneDisplay.snapToHostRim(2613, 2712, 3, 2709, band) != 2613)
+            throw new AssertionError("the band starts at the host edge with thin black bars");
     }
 }

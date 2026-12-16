@@ -1,0 +1,30 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="net_lan">區域網路</string>
+    <string name="net_lan_on">已允許 · 前往 Android 設定管理權限</string>
+    <string name="net_lan_off">允許客體應用程式連線到區域網路內的裝置</string>
+    <string name="net_check">網路診斷</string>
+    <string name="net_check_detail">檢查安卓聯網狀態、客體 DNS 和 HTTPS</string>
+    <string name="net_host">安卓 · %s</string>
+    <string name="net_validated">已驗證網際網路連線</string>
+    <string name="net_unverified">尚未驗證網際網路連線</string>
+    <string name="net_unknown">網路狀態未知</string>
+    <string name="net_offline">無可用網路</string>
+    <string name="net_consent">客體網路尚未測試。要在 %1$s 內執行診斷嗎？將檢查網路介面、解析 example.com，並向 https://example.com/ 傳送 HTTPS HEAD 請求。請求不攜帶 Cookie、憑據或檔案，網站可看到你的公網 IP 地址。</string>
+    <string name="net_run">開始診斷</string>
+    <string name="net_not_running">客體網路未測試，請啟動所選系統後重試。</string>
+    <string name="net_unavailable">未收到客體診斷結果，請確認系統已啟動並正在執行新版 iDroid 輔助服務。</string>
+    <string name="net_in_progress">正在檢查 %s 的網路…</string>
+    <string name="net_busy">%s 內的上一次診斷仍在執行，請稍後重試。</string>
+    <string name="net_previous">上一次的診斷結果\n\n%s</string>
+    <string name="net_report">%1$s · example.com\n網路介面（en0 IPv4）· %2$s\nDNS · %3$s\nHTTPS · %4$s</string>
+    <string name="net_ok">通過</string>
+    <string name="net_failed">失敗</string>
+    <string name="net_timeout">超時</string>
+    <string name="net_skipped">未測試</string>
+    <string name="net_http">已連線，伺服器返回非 2xx 狀態碼</string>
+    <string name="net_tls">TLS 或證書錯誤</string>
+    <string name="net_context">VPN · %1$s\n私人 DNS · %2$s</string>
+    <string name="net_enabled">已開啟</string>
+    <string name="net_disabled">已關閉</string>
+</resources>

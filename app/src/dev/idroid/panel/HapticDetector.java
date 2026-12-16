@@ -69,7 +69,10 @@ final class HapticDetector {
 
     /** No more samples come, and none said that the event is over. */
     void end() {
-        if (started >= 0 && sustained) sink.sustainEnd();
+        if (started < 0) return;
+        // A faint first cycle may still be waiting for a stronger one when records stop.
+        if (tapPeak == 0 && previousPeak > FAINT / 2) tap(previousPeak, pitch);
+        if (sustained) sink.sustainEnd();
         started = -1;
     }
 
@@ -87,7 +90,6 @@ final class HapticDetector {
             sustained = false;
             pitch = 0;
         } else if (t - lastLoud > ms(QUIET_MS)) {
-            if (tapPeak == 0 && previousPeak > FAINT / 2) tap(previousPeak, pitch);
             end();
             return;
         }

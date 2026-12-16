@@ -3,21 +3,29 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.util.TypedValue;
+import android.view.DisplayCutout;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.WindowInsets;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageButton;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -25,13 +33,11 @@ import java.util.function.Supplier;
 
 /**
  * Minimal desktop input overlay for macOS (Device.MAC): a floating keyboard toggle that opens
- * Android's soft keyboard (IME) and a compact Mac modifier bar (Esc, Tab, Ctrl, Opt, Cmd,
- * arrows, Spotlight), translating IME text and physical USB/Bluetooth KeyEvents into USB HID
- * keyboard usage page (0x07) packets over PanelLink.
+ * Android's soft keyboard (IME) and a compact Mac key bar, translating IME text and physical
+ * USB/Bluetooth KeyEvents into USB HID keyboard usage page (0x07) packets over PanelLink.
  */
 final class MacControls extends FrameLayout {
     // USB HID Keyboard/Keypad usage codes (page 0x07).
-    private static final int HID_RETURN = PanelLink.USAGE_RETURN;
     private static final int HID_ESCAPE = 0x29;
     private static final int HID_BACKSPACE = 0x2A;
     private static final int HID_TAB = 0x2B;
@@ -51,26 +57,54 @@ final class MacControls extends FrameLayout {
     private static final int HID_LGUI = MacKeyMap.HID_LGUI;
     private static final int HID_RALT = MacKeyMap.HID_RALT;
     private static final int HID_RGUI = MacKeyMap.HID_RGUI;
-    private static final int ALT_GUI_MASK =
-            (1 << (HID_LALT - HID_LCTRL)) | (1 << (HID_LGUI - HID_LCTRL))
-            | (1 << (HID_RALT - HID_LCTRL)) | (1 << (HID_RGUI - HID_LCTRL));
     static final String PREFS = "mac-controls", PREF_SWAP_ALT_CMD = "swap-alt-cmd";
+    static final String PREF_KEYBOARD_BUTTON = "mac_keyboard_button";
+    static final String PREF_TOP_HANDLE = "mac_top_handle";
+    private static final long AUTO_CLOSE_MS = 180;
 
     private final Supplier<PanelLink> linkSupplier;
+    private final SharedPreferences panelPrefs;
+    private final SharedPreferences.OnSharedPreferenceChangeListener panelPrefChanged =
+            (prefs, key) -> {
+                if (key == null || PanelView.MAC_TRACKPAD.equals(key)) {
+                    trackpadMode = prefs.getBoolean(PanelView.MAC_TRACKPAD, false);
+                    updateTrackpadChip();
+                }
+                if (key == null || PREF_KEYBOARD_BUTTON.equals(key)) {
+                    showKeyboardButton = prefs.getBoolean(PREF_KEYBOARD_BUTTON, true);
+                    updateOverlayVisibility();
+                }
+                if (key == null || PREF_TOP_HANDLE.equals(key)) {
+                    showTopHandle = prefs.getBoolean(PREF_TOP_HANDLE, true);
+                    updateOverlayVisibility();
+                }
+            };
     private final InputSink inputSink;
+    private final View topHandle;
     private final View keyBar;
     private final TextView toggleBtn;
     private final TextView externalBtn;
-    private TextView ctrlBtn, altBtn, cmdBtn, swapAltCmdBtn;
+    private ImageButton trackpadBtn;
+    private TextView barKeyboardBtn, ctrlBtn, altBtn, cmdBtn, swapAltCmdBtn;
     private boolean ctrlLatched, altLatched, cmdLatched, swapAltCmd;
-    private boolean keyboardOpen;
-    private int pressedModifiers;
+    private boolean trackpadMode, showKeyboardButton, showTopHandle, externalDisplayActive;
+    private boolean barOpen, keyboardOpen;
+    private int topInset;
+    private final java.util.BitSet pressedKeys = new java.util.BitSet();
     private boolean hideOverlay, hardwareKeyboard;
     private Runnable onExternalToggle;
+    private Runnable onBarChange;
+    private final Runnable autoCloseBar = () -> {
+        if (barOpen && !keyboardOpen) setBarOpen(false);
+    };
 
     MacControls(Context context, Supplier<PanelLink> linkSupplier) {
         super(context);
         this.linkSupplier = linkSupplier;
+        this.panelPrefs = context.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        this.trackpadMode = panelPrefs.getBoolean(PanelView.MAC_TRACKPAD, false);
+        this.showKeyboardButton = panelPrefs.getBoolean(PREF_KEYBOARD_BUTTON, true);
+        this.showTopHandle = panelPrefs.getBoolean(PREF_TOP_HANDLE, true);
         this.swapAltCmd = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getBoolean(PREF_SWAP_ALT_CMD, false);
         this.hideOverlay = MacDesktop.effectiveHideOverlay(MacDesktopPrefs.load(context));
@@ -78,17 +112,109 @@ final class MacControls extends FrameLayout {
         inputSink = new InputSink(context);
         addView(inputSink, new LayoutParams(1, 1, Gravity.TOP | Gravity.START));
 
-        // Compact Mac modifier strip shown at top-center only while soft keyboard is open.
-        HorizontalScrollView barScroll = new HorizontalScrollView(context);
+        // Minimal notch-style pull-down tab at top-center (empty center of macOS menu bar).
+        FrameLayout handleZone = new FrameLayout(context);
+        handleZone.setContentDescription(context.getString(R.string.mac_bar_handle_desc));
+        handleZone.setTooltipText(context.getString(R.string.mac_bar_handle_desc));
+        FrameLayout notch = new FrameLayout(context);
+        GradientDrawable notchBg = new GradientDrawable();
+        notchBg.setColor(0xFF000000);
+        float r = dp(6);
+        notchBg.setCornerRadii(new float[]{0, 0, 0, 0, r, r, r, r});
+        notch.setBackground(notchBg);
+        View grabber = new View(context);
+        grabber.setBackground(pill(0x66FFFFFF, dp(2)));
+        LayoutParams grabLp = new LayoutParams(dp(22), dp(2), Gravity.CENTER);
+        notch.addView(grabber, grabLp);
+        handleZone.addView(notch, new LayoutParams(dp(56), dp(8), Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+        handleZone.setClickable(true);
+        handleZone.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            setBarOpen(true);
+        });
+        handleZone.setOnTouchListener(new OnTouchListener() {
+            private float downY;
+            private boolean opened;
+            @Override
+            public boolean onTouch(View v, MotionEvent ev) {
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downY = ev.getRawY();
+                        opened = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        if (!opened && ev.getRawY() - downY >= dp(14)) {
+                            opened = true;
+                            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                            setBarOpen(true);
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (!opened) {
+                            v.performClick();
+                        }
+                        return true;
+                    case MotionEvent.ACTION_CANCEL:
+                        opened = false;
+                        return true;
+                    default:
+                        return true;
+                }
+            }
+        });
+        topHandle = handleZone;
+        addView(topHandle, new LayoutParams(dp(96), dp(22), Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+
+        // The Mac control & key bar is visible at top-center when pulled down or typing.
+        HorizontalScrollView barScroll = new HorizontalScrollView(context) {
+            private float downX, downY;
+            @Override
+            public boolean onInterceptTouchEvent(MotionEvent ev) {
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downX = ev.getRawX();
+                        downY = ev.getRawY();
+                        break;
+                    case MotionEvent.ACTION_MOVE:
+                        float dx = Math.abs(ev.getRawX() - downX);
+                        float dy = ev.getRawY() - downY;
+                        if (dy <= -dp(20) && Math.abs(dy) > dx) {
+                            closeBar();
+                            return true;
+                        }
+                        break;
+                    default:
+                        break;
+                }
+                return super.onInterceptTouchEvent(ev);
+            }
+        };
         barScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout bar = new LinearLayout(context);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(dp(6), dp(4), dp(6), dp(4));
-        bar.setBackground(pill(0xCC1C1C1E, dp(16)));
+        bar.setBackground(pill(0xEB0A0A0C, dp(16)));
+
+        trackpadBtn = new ImageButton(context);
+        trackpadBtn.setImageResource(R.drawable.ic_mac_trackpad);
+        trackpadBtn.setScaleType(ImageView.ScaleType.CENTER);
+        trackpadBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+        LinearLayout.LayoutParams tpLp = new LinearLayout.LayoutParams(
+                dp(36), LinearLayout.LayoutParams.MATCH_PARENT);
+        tpLp.leftMargin = dp(3);
+        tpLp.rightMargin = dp(3);
+        trackpadBtn.setLayoutParams(tpLp);
+        trackpadBtn.setOnClickListener(v -> toggleTrackpadMode());
+        bar.addView(trackpadBtn);
+        updateTrackpadChip();
+
+        barKeyboardBtn = keyChip("⌨", v -> setKeyboardOpen(!keyboardOpen));
+        bar.addView(barKeyboardBtn);
 
         bar.addView(keyChip("Esc", v -> tapHid(HID_ESCAPE, false)));
         bar.addView(keyChip("Tab", v -> tapHid(HID_TAB, false)));
+        bar.addView(keyChip("Caps Lock", v -> tapHid(MacKeyMap.HID_CAPS_LOCK, false)));
         ctrlBtn = keyChip("⌃", v -> toggleModifier(HID_LCTRL));
         altBtn = keyChip("⌥", v -> toggleModifier(HID_LALT));
         cmdBtn = keyChip("⌘", v -> toggleModifier(HID_LGUI));
@@ -107,7 +233,7 @@ final class MacControls extends FrameLayout {
         swapAltCmdBtn = keyChip("⌥↔⌘", v -> toggleSwapAltCmd());
         styleChip(swapAltCmdBtn, swapAltCmd);
         bar.addView(swapAltCmdBtn);
-        bar.addView(keyChip("✕", v -> setKeyboardOpen(false)));
+        bar.addView(keyChip("✕", v -> closeBar()));
         barScroll.addView(bar);
 
         LayoutParams barLp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT,
@@ -117,7 +243,7 @@ final class MacControls extends FrameLayout {
         keyBar.setVisibility(GONE);
         addView(keyBar, barLp);
 
-        // Unobtrusive floating keyboard button at bottom-right corner.
+        // Unobtrusive floating keyboard button at bottom-right corner (optional in Settings).
         toggleBtn = new TextView(context);
         toggleBtn.setText("⌨");
         toggleBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
@@ -129,6 +255,7 @@ final class MacControls extends FrameLayout {
         btnLp.rightMargin = dp(14);
         btnLp.bottomMargin = dp(14);
         addView(toggleBtn, btnLp);
+        updateOverlayVisibility();
 
         externalBtn = new TextView(context);
         externalBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
@@ -152,6 +279,8 @@ final class MacControls extends FrameLayout {
     }
 
     void setExternalDisplay(boolean available, boolean active, String label) {
+        externalDisplayActive = available && active;
+        updateTrackpadChip();
         if (!available) {
             externalBtn.setVisibility(GONE);
             return;
@@ -168,14 +297,52 @@ final class MacControls extends FrameLayout {
         }
     }
 
+    boolean isBarOpen() {
+        return barOpen || keyboardOpen;
+    }
+
     boolean isKeyboardOpen() {
         return keyboardOpen;
     }
 
+    void setOnBarChange(Runnable listener) {
+        onBarChange = listener;
+    }
+
+    void setBarOpen(boolean open) {
+        removeCallbacks(autoCloseBar);
+        if (!open) {
+            closeBar();
+            return;
+        }
+        boolean wasOpen = isBarOpen();
+        barOpen = true;
+        keyBar.setVisibility(VISIBLE);
+        updateOverlayVisibility();
+        if (!wasOpen && onBarChange != null) onBarChange.run();
+    }
+
+    void closeBar() {
+        removeCallbacks(autoCloseBar);
+        if (keyboardOpen) {
+            setKeyboardOpen(false);
+            return;
+        }
+        boolean wasOpen = isBarOpen();
+        barOpen = false;
+        keyBar.setVisibility(GONE);
+        releaseLatchedModifiers();
+        updateOverlayVisibility();
+        if (wasOpen && onBarChange != null) onBarChange.run();
+    }
+
     void setKeyboardOpen(boolean open) {
+        removeCallbacks(autoCloseBar);
         keyboardOpen = open;
+        barOpen = open;
         keyBar.setVisibility(open ? VISIBLE : GONE);
-        updateToggleVisibility();
+        styleChip(barKeyboardBtn, open);
+        updateOverlayVisibility();
         InputMethodManager imm = getContext().getSystemService(InputMethodManager.class);
         if (open) {
             inputSink.requestFocus();
@@ -185,36 +352,121 @@ final class MacControls extends FrameLayout {
             if (imm != null) imm.hideSoftInputFromWindow(inputSink.getWindowToken(), 0);
             inputSink.clearFocus();
         }
+        if (onBarChange != null) onBarChange.run();
     }
 
-    /** Releases all latched and physically held modifier keys (e.g. on focus loss). */
-    void releaseAllModifiers() {
+    /** Android may deliver the matching key-up to a different window after focus moves. */
+    void releaseAllKeys() {
+        for (int key = pressedKeys.nextSetBit(0); key >= 0; key = pressedKeys.nextSetBit(key + 1))
+            sendHid(key, false);
+        pressedKeys.clear();
         releaseLatchedModifiers();
-        int mask = pressedModifiers;
-        pressedModifiers = 0;
-        for (int i = 0; i < 8; i++) {
-            if ((mask & (1 << i)) != 0) sendHid(HID_LCTRL + i, false);
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        panelPrefs.registerOnSharedPreferenceChangeListener(panelPrefChanged);
+        trackpadMode = panelPrefs.getBoolean(PanelView.MAC_TRACKPAD, false);
+        showKeyboardButton = panelPrefs.getBoolean(PREF_KEYBOARD_BUTTON, true);
+        showTopHandle = panelPrefs.getBoolean(PREF_TOP_HANDLE, true);
+        updateTrackpadChip();
+        updateOverlayVisibility();
+        requestApplyInsets();
+    }
+
+    @Override
+    public void onVisibilityAggregated(boolean visible) {
+        super.onVisibilityAggregated(visible);
+        if (visible) requestApplyInsets();
+    }
+
+    @Override
+    public WindowInsets onApplyWindowInsets(WindowInsets insets) {
+        int top;
+        if (Build.VERSION.SDK_INT >= 30) {
+            top = insets.getInsets(WindowInsets.Type.statusBars()).top;
+        } else {
+            @SuppressWarnings("deprecation")
+            int sysTop = insets.getSystemWindowInsetTop();
+            top = sysTop;
         }
+        if (Build.VERSION.SDK_INT >= 28) {
+            DisplayCutout cut = insets.getDisplayCutout();
+            if (cut != null) top = Math.max(top, cut.getSafeInsetTop());
+        }
+        if (top != topInset) {
+            topInset = top;
+            LayoutParams handleLp = (LayoutParams) topHandle.getLayoutParams();
+            if (handleLp != null) {
+                handleLp.topMargin = topInset;
+                topHandle.setLayoutParams(handleLp);
+            }
+            LayoutParams barLp = (LayoutParams) keyBar.getLayoutParams();
+            if (barLp != null) {
+                barLp.topMargin = topInset + dp(8);
+                keyBar.setLayoutParams(barLp);
+            }
+        }
+        return super.onApplyWindowInsets(insets);
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        panelPrefs.unregisterOnSharedPreferenceChangeListener(panelPrefChanged);
+        removeCallbacks(autoCloseBar);
+        super.onDetachedFromWindow();
     }
 
     void reloadPrefs() {
         swapAltCmd = getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getBoolean(PREF_SWAP_ALT_CMD, false);
+        trackpadMode = panelPrefs.getBoolean(PanelView.MAC_TRACKPAD, false);
+        showKeyboardButton = panelPrefs.getBoolean(PREF_KEYBOARD_BUTTON, true);
+        showTopHandle = panelPrefs.getBoolean(PREF_TOP_HANDLE, true);
         hideOverlay = MacDesktop.effectiveHideOverlay(MacDesktopPrefs.load(getContext()));
         styleChip(swapAltCmdBtn, swapAltCmd);
-        updateToggleVisibility();
+        updateTrackpadChip();
+        updateOverlayVisibility();
     }
 
     void updateHardwareKeyboard(Configuration cfg) {
         hardwareKeyboard = cfg != null
                 && cfg.keyboard == Configuration.KEYBOARD_QWERTY
                 && cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO;
-        updateToggleVisibility();
+        updateOverlayVisibility();
     }
 
-    private void updateToggleVisibility() {
-        boolean hide = keyboardOpen || (hideOverlay && hardwareKeyboard);
-        toggleBtn.setVisibility(hide ? GONE : VISIBLE);
+    private void updateOverlayVisibility() {
+        boolean desktopHidden = hideOverlay && hardwareKeyboard;
+        boolean open = barOpen || keyboardOpen;
+        topHandle.setVisibility(open || desktopHidden || !showTopHandle ? GONE : VISIBLE);
+        toggleBtn.setVisibility(open || desktopHidden || !showKeyboardButton ? GONE : VISIBLE);
+    }
+
+    private void toggleTrackpadMode() {
+        trackpadMode = !trackpadMode;
+        panelPrefs.edit().putBoolean(PanelView.MAC_TRACKPAD, trackpadMode).apply();
+        trackpadBtn.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+        updateTrackpadChip();
+        if (barOpen && !keyboardOpen) {
+            removeCallbacks(autoCloseBar);
+            postDelayed(autoCloseBar, AUTO_CLOSE_MS);
+        }
+    }
+
+    private void updateTrackpadChip() {
+        if (externalDisplayActive) {
+            trackpadBtn.setVisibility(GONE);
+            return;
+        }
+        trackpadBtn.setVisibility(VISIBLE);
+        trackpadBtn.setColorFilter(trackpadMode ? Color.BLACK : 0xFFF5F5F7);
+        trackpadBtn.setBackground(pill(trackpadMode ? 0xFF3DDC84 : 0xFF232326, dp(10)));
+        String desc = getContext().getString(
+                trackpadMode ? R.string.settings_mac_trackpad : R.string.settings_mac_touchscreen);
+        trackpadBtn.setContentDescription(desc);
+        trackpadBtn.setTooltipText(desc);
     }
 
     /** Handles physical USB/Bluetooth keyboard KeyEvents. Returns true if consumed. */
@@ -241,11 +493,7 @@ final class MacControls extends FrameLayout {
             if (swapAltCmd) usage = MacKeyMap.swapAltCmdUsage(usage);
             boolean mod = MacKeyMap.isModifier(usage);
             if (down && e.getRepeatCount() > 0 && mod) return true;
-            if (mod) {
-                int bit = 1 << (usage - HID_LCTRL);
-                if (down) pressedModifiers |= bit;
-                else pressedModifiers &= ~bit;
-            }
+            pressedKeys.set(usage, down);
             sendHid(usage, down);
             if (!down && !mod) releaseLatchedModifiers();
             return true;
@@ -278,11 +526,10 @@ final class MacControls extends FrameLayout {
 
     private void toggleSwapAltCmd() {
         releaseLatchedModifiers();
-        pressedModifiers &= ~ALT_GUI_MASK;
-        sendHid(HID_LALT, false);
-        sendHid(HID_LGUI, false);
-        sendHid(HID_RALT, false);
-        sendHid(HID_RGUI, false);
+        for (int key : new int[]{HID_LALT, HID_LGUI, HID_RALT, HID_RGUI}) {
+            pressedKeys.clear(key);
+            sendHid(key, false);
+        }
         swapAltCmd = !swapAltCmd;
         getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit().putBoolean(PREF_SWAP_ALT_CMD, swapAltCmd).apply();
@@ -313,48 +560,8 @@ final class MacControls extends FrameLayout {
     }
 
     private void typeChar(char c) {
-        if (c == '\n' || c == '\r') { tapHid(HID_RETURN, false); return; }
-        if (c == '\t') { tapHid(HID_TAB, false); return; }
-        if (c == ' ') { tapHid(HID_SPACE, false); return; }
-        if (c >= 'a' && c <= 'z') { tapHid(0x04 + (c - 'a'), false); return; }
-        if (c >= 'A' && c <= 'Z') { tapHid(0x04 + (c - 'A'), true); return; }
-        if (c >= '1' && c <= '9') { tapHid(0x1E + (c - '1'), false); return; }
-        if (c == '0') { tapHid(0x27, false); return; }
-        switch (c) {
-            case '!': tapHid(0x1E, true); break;
-            case '@': tapHid(0x1F, true); break;
-            case '#': tapHid(0x20, true); break;
-            case '$': tapHid(0x21, true); break;
-            case '%': tapHid(0x22, true); break;
-            case '^': tapHid(0x23, true); break;
-            case '&': tapHid(0x24, true); break;
-            case '*': tapHid(0x25, true); break;
-            case '(': tapHid(0x26, true); break;
-            case ')': tapHid(0x27, true); break;
-            case '-': tapHid(0x2D, false); break;
-            case '_': tapHid(0x2D, true); break;
-            case '=': tapHid(0x2E, false); break;
-            case '+': tapHid(0x2E, true); break;
-            case '[': tapHid(0x2F, false); break;
-            case '{': tapHid(0x2F, true); break;
-            case ']': tapHid(0x30, false); break;
-            case '}': tapHid(0x30, true); break;
-            case '\\': tapHid(0x31, false); break;
-            case '|': tapHid(0x31, true); break;
-            case ';': tapHid(0x33, false); break;
-            case ':': tapHid(0x33, true); break;
-            case '\'': tapHid(0x34, false); break;
-            case '"': tapHid(0x34, true); break;
-            case '`': tapHid(0x35, false); break;
-            case '~': tapHid(0x35, true); break;
-            case ',': tapHid(0x36, false); break;
-            case '<': tapHid(0x36, true); break;
-            case '.': tapHid(0x37, false); break;
-            case '>': tapHid(0x37, true); break;
-            case '/': tapHid(0x38, false); break;
-            case '?': tapHid(0x38, true); break;
-            default: break;
-        }
+        int key = MacKeyMap.charKey(c);
+        if (key != 0) tapHid(MacKeyMap.charUsage(key), MacKeyMap.charShifted(key));
     }
 
     private TextView keyChip(String label, OnClickListener click) {
@@ -375,7 +582,7 @@ final class MacControls extends FrameLayout {
 
     private void styleChip(TextView tv, boolean active) {
         tv.setTextColor(active ? Color.BLACK : 0xFFF5F5F7);
-        tv.setBackground(pill(active ? 0xFF3DDC84 : 0xFF2C2C2E, dp(10)));
+        tv.setBackground(pill(active ? 0xFF3DDC84 : 0xFF232326, dp(10)));
     }
 
     private GradientDrawable pill(int color, int radius) {

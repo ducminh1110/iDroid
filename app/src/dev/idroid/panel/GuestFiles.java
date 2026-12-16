@@ -32,8 +32,8 @@ final class GuestFiles {
     static void install(Context c, File root, boolean enableCamera) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
-            copy(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-            copy(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
+            copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
+            copyCached(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
             daemonJobs(c, root);
             timeZone(root, device);
             registry(c, root);
@@ -46,8 +46,9 @@ final class GuestFiles {
             registry(c, root);
             return;
         }
-        copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
-        copy(c, "assets/daemons/", new File(root, "usr/libexec"));
+        if (device == Device.PHONE) MicLink.prepare(c, root.getParentFile());
+        copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
+        copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
         daemonJobs(c, root);
         shallowFramebuffer(root);
         timeZone(root, device);
@@ -57,10 +58,12 @@ final class GuestFiles {
 
     private static void camera(Context c, File root) {
         File staging = new File(c.getFilesDir(), "camera-provider");
-        if (copy(c, "assets/camera/", staging) == 0) return;
+        if (copyCached(c, "assets/camera/", staging) == 0) return;
         try {
             // With a "Back Ultra Wide Camera": the back camera at its widest zoom (0.6x on a Galaxy S24 Ultra).
             org.json.JSONObject lenses = CameraLink.capabilities(c);
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()
+                    .putBoolean(CameraLink.HAS_WIDE, lenses.has(CameraLink.ULTRA_WIDE)).apply();
             File inventory = new File(c.getFilesDir(), "camera-capabilities.json");
             android.util.AtomicFile file = new android.util.AtomicFile(inventory);
             FileOutputStream out = file.startWrite();
@@ -221,11 +224,24 @@ final class GuestFiles {
     /**
      * The package's files under `prefix` into `to`, where they differ; none: nothing.
      * Returns how many files the package has there (0 also when it cannot be read).
+     * Does not write a persistent stamp so one-off staging destinations do not accumulate stamps.
      */
     static int copy(Context c, String prefix, File to) {
+        return copy(c, prefix, to, false);
+    }
+
+    /** Same as {@link #copy(Context, String, File)} with a persistent fingerprint stamp for stable destinations. */
+    private static int copyCached(Context c, String prefix, File to) {
+        return copy(c, prefix, to, true);
+    }
+
+    private static int copy(Context c, String prefix, File to, boolean useStamp) {
         try {
+            File stamp = useStamp
+                    ? BundleAssets.stampFile(new File(c.getFilesDir(), "bundle-stamps"), prefix, to)
+                    : null;
             return BundleAssets.install(
-                    new File(c.getApplicationInfo().sourceDir), prefix, to, true, GuestFiles::chmod);
+                    new File(c.getApplicationInfo().sourceDir), prefix, to, true, GuestFiles::chmod, stamp);
         } catch (IOException e) {
             Log.w(TAG, "cannot install " + prefix, e);
             return 0;

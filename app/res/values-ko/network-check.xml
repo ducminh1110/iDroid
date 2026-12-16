@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="net_lan">로컬 네트워크</string>
+    <string name="net_lan_on">허용됨 · Android 설정에서 권한 관리</string>
+    <string name="net_lan_off">게스트 앱이 로컬 네트워크의 기기에 연결하도록 허용</string>
+    <string name="net_check">네트워크 진단</string>
+    <string name="net_check_detail">Android 연결, 게스트 DNS 및 HTTPS 확인</string>
+    <string name="net_host">Android · %s</string>
+    <string name="net_validated">인터넷 확인됨</string>
+    <string name="net_unverified">인터넷 확인 안 됨</string>
+    <string name="net_unknown">상태를 알 수 없음</string>
+    <string name="net_offline">활성 네트워크 없음</string>
+    <string name="net_consent">게스트 네트워크를 아직 검사하지 않았습니다. %1$s 안에서 검사를 실행할까요? 네트워크 인터페이스를 확인하고, example.com의 주소를 조회하고, 쿠키나 인증 정보, 파일 없이 https://example.com/에 HTTPS HEAD 요청을 보냅니다. 해당 사이트는 공인 IP 주소를 볼 수 있습니다.</string>
+    <string name="net_run">검사 실행</string>
+    <string name="net_not_running">게스트를 검사하지 않았습니다. 선택한 시스템을 시작한 뒤 다시 시도하세요.</string>
+    <string name="net_unavailable">게스트의 결과가 없습니다. 게스트에서 현재 버전의 iDroid 도우미가 실행 중인지 확인하세요.</string>
+    <string name="net_in_progress">%s 검사 중…</string>
+    <string name="net_busy">이전 검사가 %s에서 아직 실행 중입니다. 나중에 다시 시도하세요.</string>
+    <string name="net_previous">이전 검사\n\n%s</string>
+    <string name="net_report">%1$s · example.com\n인터페이스(en0 IPv4) · %2$s\nDNS · %3$s\nHTTPS · %4$s</string>
+    <string name="net_ok">통과</string>
+    <string name="net_failed">실패</string>
+    <string name="net_timeout">시간 초과</string>
+    <string name="net_skipped">검사 안 함</string>
+    <string name="net_http">연결됨, 서버가 2xx가 아닌 상태를 반환함</string>
+    <string name="net_tls">TLS 또는 인증서 오류</string>
+    <string name="net_context">VPN · %1$s\n비공개 DNS · %2$s</string>
+    <string name="net_enabled">켜짐</string>
+    <string name="net_disabled">꺼짐</string>
+</resources>

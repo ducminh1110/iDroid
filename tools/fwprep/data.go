@@ -93,9 +93,13 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := os.MkdirAll(managed, 0o755); err != nil {
 		return err
 	}
-	if lockscreen {
-		os.Remove(filepath.Join(managed, "com.apple.springboard.plist"))
-	} else if err := writePlist(filepath.Join(managed, "com.apple.springboard.plist"), map[string]any{"SBDontLockEver": true}); err != nil {
+	// The glass clock can disappear when Notification Centre settles, even with
+	// software rendering. Use SpringBoard's plain time style on both surfaces.
+	prefs := map[string]any{"SBDisallowGlassTime": true}
+	if !lockscreen {
+		prefs["SBDontLockEver"] = true
+	}
+	if err := writePlist(filepath.Join(managed, "com.apple.springboard.plist"), prefs); err != nil {
 		return err
 	}
 	// An 8-bit framebuffer (BGRA). The firmware's display has extended colour

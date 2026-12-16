@@ -30,6 +30,8 @@ const char* shm_dir();
 // The calling thread's working directory (a resolved guest path): its own, or else the
 // process's.
 const char* cwd();
+// The process-wide working directory, ignoring any calling-thread override.
+const char* process_cwd();
 // Changes the process's working directory, or with thread the calling thread's own
 // (__pthread_chdir); returns 0 or a Darwin errno.
 int chdir(const char* guest, bool thread = false);

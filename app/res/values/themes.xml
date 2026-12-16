@@ -1,7 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- The panel: black, the whole screen. -->
-    <style name="Panel" parent="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
+    <!-- The panel: black, the whole screen. It still hosts dialogs (restart, network check),
+         so give them the same theme the settings use instead of the old black theme's default. -->
+    <style name="Panel" parent="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+        <item name="android:alertDialogTheme">@style/Idroid.Dialog</item>
+        <item name="android:dialogTheme">@style/Idroid.Dialog</item>
+    </style>
 
     <!-- The settings and the first-run guide: black with the app's palette, and the app's own
          dialog style. Widgets the screens create by hand (Switch, SeekBar, ProgressBar,

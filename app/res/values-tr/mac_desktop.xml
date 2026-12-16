@@ -1,0 +1,91 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="mac_desktop_title">Bilgisayarda masaüstü</string>
+    <string name="mac_desktop_summary_off">scrcpy veya harici ekran ile macOS\'u bilgisayarda tam ekran kullanın</string>
+    <string name="mac_desktop_summary_on">Hazır · %1$s</string>
+    <string name="mac_desktop_summary_connected">Ekran bağlı · %1$s</string>
+
+    <string name="mac_desktop_status_heading">Ortam denetimi</string>
+    <string name="mac_desktop_check_android">Android &amp; UHID girişi</string>
+    <string name="mac_desktop_check_android_uhid">Android %1$s (API %2$d): sanal ekran + UHID fare ve klavye destekleniyor</string>
+    <string name="mac_desktop_check_android_mirror">Android %1$s (API %2$d): Yansıtma + UHID veya Harici Ekran önerilir (sanal ekran UHID faresi için Android 15+ gerekir)</string>
+    <string name="mac_desktop_check_android_sdk">Android %1$s (API %2$d): SDK sanal ekranı veya Harici Ekran modu (UHID ve ses için Android 11+ gerekir)</string>
+    <string name="mac_desktop_check_android_mirror_sdk">Android %1$s (API %2$d): Yansıtma (SDK) veya Harici Ekran modu (sanal ekran için Android 10+, UHID ve ses için Android 11+ gerekir)</string>
+    <string name="mac_desktop_check_dev">Geliştirici seçenekleri</string>
+    <string name="mac_desktop_check_dev_on">Etkin</string>
+    <string name="mac_desktop_check_dev_off">Kapalı: ADB ve scrcpy kullanmak için Telefon hakkında bölümünde Yapı numarasına 7 kez dokunup etkinleştirin</string>
+    <string name="mac_desktop_check_adb">USB hata ayıklama</string>
+    <string name="mac_desktop_check_adb_on">Etkin</string>
+    <string name="mac_desktop_check_adb_off">Kapalı: scrcpy\'nin bilgisayardan bağlanabilmesi için Geliştirici seçeneklerinde USB hata ayıklamayı açın</string>
+    <string name="mac_desktop_check_display">Harici ekran</string>
+    <string name="mac_desktop_check_display_found">Bağlı: %1$s</string>
+    <string name="mac_desktop_check_display_none">Henüz bağlı değil — USB-C HDMI/DP takın veya bilgisayarınızda scrcpy çalıştırın</string>
+
+    <string name="mac_desktop_setup_heading">Bilgisayar kurulumu (scrcpy)</string>
+    <string name="mac_desktop_setup_body">Bilgisayarınıza scrcpy (v3.3 veya yenisi önerilir) ve ADB kurun, ardından telefonunuzu USB veya kablosuz ADB ile bağlayın. Özel çözünürlüklü bir komut çalıştırmadan önce Bilgisayarda masaüstü seçeneğini etkinleştirin veya Başlat\'a dokunun. Komut kutusunun sağ üstünden bilgisayar işletim sisteminizi seçin:</string>
+    <string name="mac_desktop_setup_install_label">scrcpy kur</string>
+    <string name="mac_desktop_setup_linux_note">Linux dağıtımınız eski bir scrcpy (&lt; 3.3) sağlıyorsa en yeni sürümü GitHub\'dan indirin.</string>
+    <string name="mac_desktop_setup_releases">scrcpy Sürümlerini aç</string>
+    <string name="mac_desktop_setup_done">scrcpy\'yi kurdum</string>
+    <string name="mac_desktop_setup_reopen">Bilgisayar kurulum kılavuzu</string>
+    <string name="mac_desktop_setup_reopen_detail">scrcpy kurulumu ve ADB yönergeleri (yeniden görüntülemek için dokunun)</string>
+
+    <string name="mac_desktop_launch_heading">Başlatma ve komut</string>
+    <string name="mac_desktop_launch_cmd_label">Başlatma komutu</string>
+    <string name="mac_desktop_launch_tip_macos">Cmd, Ctrl ve Sol Option tuşlarının macOS\'a gitmesi için scrcpy\'nin kendi kısayol tuşu olarak Sağ Option kullanılır. scrcpy birden fazla ADB aygıtı bildirirse (ör. USB + kablosuz), -d (USB) veya -e (kablosuz) ekleyin.</string>
+    <string name="mac_desktop_launch_tip_pc">Ctrl, Alt ve Super/Win tuşlarının macOS\'a gitmesi için scrcpy\'nin kendi kısayol tuşu olarak Sağ Ctrl kullanılır. scrcpy birden fazla ADB aygıtı bildirirse (ör. USB + kablosuz), -d (USB) veya -e (kablosuz) ekleyin.</string>
+    <string name="mac_desktop_launch_external_note">USB-C HDMI/DP monitörünüzü bağlayın veya DeX / masaüstü modunu etkinleştirin, ardından Başlat\'a dokunun. macOS otomatik olarak harici ekrana geçer ve bu telefon ekranını bir izleme dörtgenine dönüştürür.</string>
+    <string name="mac_desktop_copy">Kopyala</string>
+    <string name="mac_desktop_copied">Kopyalandı</string>
+    <string name="mac_desktop_share">Paylaş</string>
+    <string name="mac_desktop_share_title">scrcpy komutunu paylaş</string>
+    <string name="mac_desktop_start">Başlat</string>
+    <string name="mac_desktop_restarting">macOS yeniden başlatılıyor…</string>
+
+    <string name="mac_desktop_options_heading">Ekran ve giriş</string>
+    <string name="mac_desktop_enable">Bilgisayarda masaüstünü etkinleştir</string>
+    <string name="mac_desktop_enable_on">macOS başlatıldığında aşağıdaki çözünürlük ve giriş tercihlerini kullanır</string>
+    <string name="mac_desktop_enable_off">Kapalı: varsayılan ekran veya harici ekran geometrisini kullanır</string>
+    <string name="mac_desktop_resolution">Çözünürlük ve en boy oranı</string>
+    <string name="mac_desktop_resolution_auto_detail">Otomatik · hedef ekranla eşleşir (%1$s)</string>
+    <string name="mac_desktop_resolution_custom_detail">Özel · %1$s</string>
+    <string name="mac_desktop_custom_title">Özel çözünürlük</string>
+    <string name="mac_desktop_custom_hint">Yatay piksel (genişlik 640–3840, yükseklik 480–2560, çift sayıya yuvarlanır)</string>
+    <string name="mac_desktop_custom_width">Genişlik (px)</string>
+    <string name="mac_desktop_custom_height">Yükseklik (px)</string>
+
+    <string name="mac_desktop_mode">Bağlantı modu</string>
+    <string name="mac_desktop_mode_virtual_uhid">Sanal Ekran + UHID</string>
+    <string name="mac_desktop_mode_virtual_uhid_desc">Tam en boy oranında tam ekran bilgisayar penceresi, donanım UHID klavye ve fare (Android 15+)</string>
+    <string name="mac_desktop_mode_mirror_uhid">Yansıtma + UHID</string>
+    <string name="mac_desktop_mode_mirror_uhid_desc">Android 11–14\'te tam UHID klavye ve fare (telefon ekranını kapatır)</string>
+    <string name="mac_desktop_mode_virtual_sdk">Sanal Ekran (SDK)</string>
+    <string name="mac_desktop_mode_virtual_sdk_desc">SDK faresi ve klavyesiyle sanal bilgisayar penceresi (Android 10–14)</string>
+    <string name="mac_desktop_mode_mirror_sdk">Yansıtma (SDK)</string>
+    <string name="mac_desktop_mode_mirror_sdk_desc">Android 8.0–9 için SDK girişiyle uyumlu ekran yansıtma</string>
+    <string name="mac_desktop_mode_external">Harici Ekran / DeX</string>
+    <string name="mac_desktop_mode_external_desc">scrcpy olmadan doğrudan USB-C HDMI/DP, DeX veya geliştirici masaüstü ekranı</string>
+
+    <string name="mac_desktop_swap_alt_cmd">Alt ↔ Cmd değiştir</string>
+    <string name="mac_desktop_swap_alt_cmd_on">Alt, Command (⌘) ve Meta/Win, Option (⌥) olarak davranır — Windows/Linux klavyelerde kullanışlıdır</string>
+    <string name="mac_desktop_swap_alt_cmd_off">Standart eşleme: Alt → Option (⌥), Meta/Win/Cmd → Command (⌘)</string>
+    <string name="mac_desktop_natural_scroll">Doğal kaydırma</string>
+    <string name="mac_desktop_natural_scroll_on">Kaydırma yönü izleme dörtgenindeki parmak hareketiyle aynıdır</string>
+    <string name="mac_desktop_natural_scroll_off">Standart bilgisayar fare tekerleği kaydırma yönü</string>
+    <string name="mac_desktop_hide_overlay">Ekran klavyesi düğmesini gizle</string>
+    <string name="mac_desktop_hide_overlay_on">Fiziksel klavye takılıyken yüzen ⌨ düğmesini gizler</string>
+    <string name="mac_desktop_hide_overlay_off">Ayarlar\'da etkinleştirildiğinde yüzen ⌨ düğmesini ekranda tutar</string>
+    <string name="mac_desktop_forward_audio">Sesi bilgisayara ilet</string>
+    <string name="mac_desktop_forward_audio_on">macOS sesini scrcpy üzerinden bilgisayar hoparlörlerine aktarır</string>
+    <string name="mac_desktop_forward_audio_off">Sesi telefonda tutar (--no-audio)</string>
+    <string name="mac_desktop_turn_screen_off">Telefon ekranını kapat</string>
+    <string name="mac_desktop_turn_screen_off_on">Yansıtma sırasında telefon ekranını kapatır (--turn-screen-off)</string>
+    <string name="mac_desktop_turn_screen_off_off">Yansıtma sırasında telefon ekranını açık tutar</string>
+    <string name="mac_desktop_footer">Çözünürlük ve en boy oranı macOS başladığında veya yeniden başlatıldığında uygulanır.</string>
+
+    <string name="mac_desktop_restart_title">macOS %1$s çözünürlüğünde yeniden başlatılsın mı?</string>
+    <string name="mac_desktop_restart_body">macOS şu anda %1$s çözünürlüğünde çalışıyor. Yeni çözünürlük ve en boy oranının etkili olması için şimdi yeniden başlatılsın mı?</string>
+    <string name="mac_desktop_restart_body_unknown">macOS önceki bir oturumdan zaten çalışıyor. %1$s değerinin etkili olması için şimdi yeniden başlatılsın mı?</string>
+    <string name="mac_desktop_restart_now">Yeniden başlat ve başlat</string>
+    <string name="mac_desktop_open_without_restart">Geçerli oturumu aç</string>
+</resources>

@@ -1,0 +1,668 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: citrine <111177829+ci-r@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:19:16 +0530
+Subject: [PATCH] Wait for GPU submissions via SYNC_FD + eventfd on
+ Linux/Android
+
+Mesa Turnip KGSL exposes timeline semaphores with VK_SYNC_FEATURE_WAIT_ANY but
+wait_many = NULL, so vkWaitSemaphores(ANY) over [done.progress, ..., done.wake]
+falls back to tight CPU polling in userspace.
+
+Enable VK_KHR_external_fence_fd when listed, export a SYNC_FD from the last
+vkQueueSubmit2 chunk in submit() on Linux/Android when external_fence_fd
+supports SYNC_FD export (deferring vkResetFences until get_fence_status ==
+Ok(true) if export fails so VUID-vkResetFences-pFences-01123 holds), and block
+m2v-complete in libc::poll([sync_fd, wake_eventfd], 2, -1) for target when no
+watched event semaphores are pending. Done::wake() signals wake_eventfd after
+signal_wake succeeds so host wakes remain race-free and unit-test wake-failure
+injection continues to behave identically.
+
+Upstream-Status: Pending
+Signed-off-by: citrine <111177829+ci-r@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/metal2vulkan-runtime/README.md       |   1 +
+ crates/metal2vulkan-runtime/src/complete.rs | 339 +++++++++++++++++++-
+ crates/metal2vulkan-runtime/src/device.rs   |   2 +
+ crates/metal2vulkan-runtime/src/floor.rs    |   1 +
+ crates/metal2vulkan-runtime/src/submit.rs   |  59 +++-
+ 5 files changed, 379 insertions(+), 23 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 409c66fcb0e7e53b18153082c409d796899598e1..06b5383552d8071c60d9739f047179936cc113c8 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -8320,6 +8320,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `VK_EXT_vertex_attribute_divisor` | device, where listed | the same, on a device that lists only this extension, which the KHR was promoted from with the same feature and pipeline structures |
+ | `VK_EXT_external_memory_host` | device, where listed | importing host memory by its address (`Device::import_host_memory`) |
+ | `VK_KHR_external_memory_fd` | device, where listed | importing a dma-buf by its fd, with the extension below, and exporting a block as an opaque fd or, with it, a dma-buf (`Device::new_exported_block`) |
++| `VK_KHR_external_fence_fd` | device, where listed | exporting a submission fence as a `SYNC_FD` on Linux and Android so the completion thread sleeps on `poll` instead of timeline `WAIT_ANY` |
+ | `VK_EXT_external_memory_dma_buf` | device, where listed | importing a dma-buf (`Device::import_dma_buf`) or several behind one buffer (`Device::import_dma_bufs`), and exporting a block as one |
+ | `VK_KHR_external_memory_win32` | device, where listed | exporting a block as an NT handle (`Device::new_exported_block`) |
+ | `VK_EXT_queue_family_foreign` | device, where listed | the foreign queue family that a dma-buf export's ownership transfers name |
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index 523c6509a371df7f824a3532883932e7e0ca322a..26f3ec803d8e1b079556c3e39af9c2f187c89c0b 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -37,6 +37,10 @@ use crate::submit::{Ended, Finished, Upload};
+ use crate::times::{self, Calibration, OwnEnd, Spans, Spent};
+ use ash::vk;
+ use std::collections::VecDeque;
++#[cfg(any(target_os = "linux", target_os = "android"))]
++use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
++#[cfg(any(target_os = "linux", target_os = "android"))]
++use std::sync::atomic::AtomicBool;
+ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+ use std::time::{Duration, Instant};
+@@ -83,6 +87,10 @@ pub(crate) struct Done {
+     pub(crate) progress: vk::Semaphore,
+     /// The host signals it to wake the completion thread from a GPU wait.
+     wake: vk::Semaphore,
++    /// Optional `SYNC_FD` + `eventfd` waiter used on Linux/Android to avoid busy-spinning inside
++    /// Mesa's `VK_SEMAPHORE_WAIT_ANY_BIT` fallback across timeline semaphores.
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    sync_wait: std::sync::OnceLock<SyncWait>,
+     /// The highest progress value the completion thread has seen reached, or, at a loss, that
+     /// the lost device's idle wait covered.
+     completed: AtomicU64,
+@@ -95,6 +103,10 @@ pub(crate) struct Done {
+ struct DoneState {
+     /// Work submitted, by progress value: each retires once the progress semaphore reaches it.
+     flight: VecDeque<Retiree>,
++    /// Exported `SYNC_FD` fences keyed by their submission's progress value (`Sent::value`), kept
++    /// until retired or consumed.
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    syncs: VecDeque<(u64, Arc<OwnedFd>)>,
+     /// Command buffers that ended without anything in flight: they retire at once.
+     ended: Vec<Retiree>,
+     /// Events with submitted signals the completion thread has not yet seen.
+@@ -157,6 +169,89 @@ struct Retiree {
+ pub(crate) struct Sent {
+     pub(crate) value: u64,
+     pub(crate) held: bool,
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    pub(crate) sync_fd: Option<OwnedFd>,
++}
++
++#[cfg(any(target_os = "linux", target_os = "android"))]
++struct SyncWait {
++    loader: ash::khr::external_fence_fd::Device,
++    // Queue submissions use this fence under core.queue. Teardown waits for the device.
++    fence: vk::Fence,
++    fence_pending: AtomicBool,
++    wake_fd: OwnedFd,
++}
++
++#[cfg(any(target_os = "linux", target_os = "android"))]
++fn drain_eventfd(fd: &OwnedFd) {
++    let mut buf = 0u64;
++    loop {
++        // SAFETY: `buf` points to 8 writable bytes; `fd` is a non-blocking eventfd.
++        let n = unsafe {
++            libc::read(
++                fd.as_raw_fd(),
++                (&raw mut buf).cast::<libc::c_void>(),
++                std::mem::size_of::<u64>(),
++            )
++        };
++        if n < 0 {
++            let err = std::io::Error::last_os_error().raw_os_error();
++            if err == Some(libc::EINTR) {
++                continue;
++            }
++            break;
++        }
++        if n == 0 {
++            break;
++        }
++    }
++}
++
++#[cfg(any(target_os = "linux", target_os = "android"))]
++fn signal_eventfd(fd: &OwnedFd) {
++    let val = 1u64;
++    loop {
++        // SAFETY: `val` points to 8 readable bytes; `fd` is an eventfd.
++        let n = unsafe {
++            libc::write(
++                fd.as_raw_fd(),
++                (&raw const val).cast::<libc::c_void>(),
++                std::mem::size_of::<u64>(),
++            )
++        };
++        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
++            continue;
++        }
++        break;
++    }
++}
++
++#[cfg(any(target_os = "linux", target_os = "android"))]
++fn poll_sync_or_wake(sync_fd: &OwnedFd, wake_fd: &OwnedFd) -> bool {
++    let mut fds = [
++        libc::pollfd {
++            fd: sync_fd.as_raw_fd(),
++            events: libc::POLLIN,
++            revents: 0,
++        },
++        libc::pollfd {
++            fd: wake_fd.as_raw_fd(),
++            events: libc::POLLIN,
++            revents: 0,
++        },
++    ];
++    loop {
++        // SAFETY: `fds` points to 2 valid `pollfd` entries.
++        let ret = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
++        if ret < 0 {
++            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
++                continue;
++            }
++            return true;
++        }
++        return (fds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL))
++            != 0;
++    }
+ }
+ 
+ enum Item {
+@@ -241,6 +336,8 @@ impl Done {
+         Ok(Done {
+             state: Mutex::new(DoneState {
+                 flight: VecDeque::new(),
++                #[cfg(any(target_os = "linux", target_os = "android"))]
++                syncs: VecDeque::new(),
+                 ended: Vec::new(),
+                 watched: Vec::new(),
+                 fire: Vec::new(),
+@@ -258,12 +355,111 @@ impl Done {
+             changed: Condvar::new(),
+             progress,
+             wake,
++            #[cfg(any(target_os = "linux", target_os = "android"))]
++            sync_wait: std::sync::OnceLock::new(),
+             completed: AtomicU64::new(0),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             step: Mutex::new("none yet".to_owned()),
+         })
+     }
+ 
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    pub(crate) fn init_sync_wait(
++        &self,
++        instance: &ash::Instance,
++        physical: vk::PhysicalDevice,
++        device: &ash::Device,
++        extensions: &[&'static std::ffi::CStr],
++    ) {
++        if !extensions.contains(&ash::khr::external_fence_fd::NAME) {
++            return;
++        }
++        let info = vk::PhysicalDeviceExternalFenceInfo::default()
++            .handle_type(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
++        let mut props = vk::ExternalFenceProperties::default();
++        // SAFETY: physical device is valid and Vulkan 1.1+ provides this call.
++        unsafe {
++            instance.get_physical_device_external_fence_properties(physical, &info, &mut props)
++        };
++        if !props
++            .external_fence_features
++            .contains(vk::ExternalFenceFeatureFlags::EXPORTABLE)
++        {
++            return;
++        }
++        // SAFETY: `eventfd` creates a new non-blocking cloexec fd.
++        let wake_raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
++        if wake_raw < 0 {
++            return;
++        }
++        // SAFETY: `wake_raw` is a freshly opened valid fd.
++        let wake_fd = unsafe { OwnedFd::from_raw_fd(wake_raw) };
++        let mut export = vk::ExportFenceCreateInfo::default()
++            .handle_types(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
++        let fence_info = vk::FenceCreateInfo::default().push_next(&mut export);
++        // SAFETY: `device` is live and `export` lives through the call.
++        let Ok(fence) = (unsafe { device.create_fence(&fence_info, None) }) else {
++            return;
++        };
++        let loader = ash::khr::external_fence_fd::Device::new(instance, device);
++        if self
++            .sync_wait
++            .set(SyncWait {
++                loader,
++                fence,
++                fence_pending: AtomicBool::new(false),
++                wake_fd,
++            })
++            .is_err()
++        {
++            // SAFETY: `fence` was just created and never submitted.
++            unsafe { device.destroy_fence(fence, None) };
++        }
++    }
++
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    pub(crate) fn sync_fence(&self, device: &ash::Device) -> Option<vk::Fence> {
++        let sync = self.sync_wait.get()?;
++        if sync.fence_pending.load(Ordering::Acquire) {
++            // Previous `get_fence_fd` failed, so `fence` stayed attached to that submission.
++            // Reset only once Vulkan reports it signaled (VUID-vkResetFences-pFences-01123).
++            // SAFETY: `sync.fence` is held exclusively under the queue lock.
++            match unsafe { device.get_fence_status(sync.fence) } {
++                Ok(true) => {
++                    // SAFETY: `sync.fence` just returned signaled and is not in any pending submit.
++                    if unsafe { device.reset_fences(&[sync.fence]) }.is_err() {
++                        return None;
++                    }
++                    sync.fence_pending.store(false, Ordering::Release);
++                }
++                Ok(false) | Err(_) => return None,
++            }
++        }
++        Some(sync.fence)
++    }
++
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    pub(crate) fn export_sync_fd(&self) -> Option<OwnedFd> {
++        let sync = self.sync_wait.get()?;
++        let info = vk::FenceGetFdInfoKHR::default()
++            .fence(sync.fence)
++            .handle_type(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
++        // SAFETY: `sync.fence` was just submitted in `queue_submit2` under the queue lock.
++        match unsafe { sync.loader.get_fence_fd(&info) } {
++            Ok(fd) if fd >= 0 => {
++                // SAFETY: Vulkan transferred ownership of `fd` to us and reset `sync.fence`.
++                Some(unsafe { OwnedFd::from_raw_fd(fd) })
++            }
++            Ok(_) => None,
++            Err(_) => {
++                // `sync.fence` remains attached to the in-flight submission until signaled; defer
++                // resetting until `sync_fence()` observes `get_fence_status() == Ok(true)`.
++                sync.fence_pending.store(true, Ordering::Release);
++                None
++            }
++        }
++    }
++
+     /// Destroys the semaphores.
+     ///
+     /// # Safety
+@@ -272,6 +468,10 @@ impl Done {
+     pub(crate) unsafe fn destroy(&mut self, device: &ash::Device) {
+         // SAFETY: the caller's contract.
+         unsafe {
++            #[cfg(any(target_os = "linux", target_os = "android"))]
++            if let Some(sync) = self.sync_wait.take() {
++                device.destroy_fence(sync.fence, None);
++            }
+             device.destroy_semaphore(self.progress, None);
+             device.destroy_semaphore(self.wake, None);
+         }
+@@ -432,6 +632,10 @@ impl Done {
+                 if state.owed {
+                     return;
+                 }
++                #[cfg(any(target_os = "linux", target_os = "android"))]
++                if let Some(sync) = self.sync_wait.get() {
++                    signal_eventfd(&sync.wake_fd);
++                }
+             }
+         }
+         state.waiting = Waiting::Not;
+@@ -470,10 +674,21 @@ impl Done {
+         finished: Vec<Finished>,
+         watch: Vec<Arc<EventInner>>,
+     ) {
++        #[cfg(any(target_os = "linux", target_os = "android"))]
++        let Sent {
++            value,
++            held,
++            sync_fd,
++        } = sent;
++        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+         let Sent { value, held } = sent;
+         let (held, last) = (held.then_some(value), value);
+         let part = uploads.is_empty() && copy_ins.is_empty() && finished.is_empty();
+         let mut state = self.lock();
++        #[cfg(any(target_os = "linux", target_os = "android"))]
++        if let Some(fd) = sync_fd {
++            state.syncs.push_back((value, Arc::new(fd)));
++        }
+         let flight_only = watch.is_empty();
+         state.cbs_in_flight += finished.len() as u64;
+         if part {
+@@ -888,6 +1103,8 @@ pub(crate) fn run(core: Arc<Core>) {
+                 state.cbs_in_flight -= commands as u64;
+                 retire.extend(state.flight.drain(..idle).map(Retiree::lost));
+             }
++            #[cfg(any(target_os = "linux", target_os = "android"))]
++            state.syncs.clear();
+         } else {
+             if let (Some(front), Some(back)) = (state.flight.front(), state.flight.back()) {
+                 // A retirement tells the guest its command buffer completed and lets it read
+@@ -930,6 +1147,14 @@ pub(crate) fn run(core: Arc<Core>) {
+                         {
+                             retire.extend(state.flight.pop_front());
+                         }
++                        #[cfg(any(target_os = "linux", target_os = "android"))]
++                        while state
++                            .syncs
++                            .front()
++                            .is_some_and(|(value, _)| *value <= reached)
++                        {
++                            state.syncs.pop_front();
++                        }
+                         // A round that took work: its time, with the command buffers still in
+                         // flight, for a loss's timing (`Done::loss_timing`).
+                         if retire.len() > before {
+@@ -1146,19 +1371,39 @@ pub(crate) fn run(core: Arc<Core>) {
+         };
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         state.waits_for.clone_from(&values);
++        #[cfg(any(target_os = "linux", target_os = "android"))]
++        let sync_target = state
++            .watched
++            .is_empty()
++            .then_some(target)
++            .flatten()
++            .and_then(|t| {
++                let sync = done.sync_wait.get()?;
++                let (_, fd) = state.syncs.iter().find(|(v, _)| *v == t)?;
++                drain_eventfd(&sync.wake_fd);
++                Some((sync, Arc::clone(fd)))
++            });
+         drop(state);
+-        let wait = vk::SemaphoreWaitInfo::default()
+-            .flags(vk::SemaphoreWaitFlags::ANY)
+-            .semaphores(&semaphores)
+-            .values(&values);
+-        // The wait's start, which a loss at it names: how long the failing wait was in the driver
+-        // (`LossTiming::call_nanos`), a read at the loss alone giving its end.
++        let wait_timelines = || {
++            let wait = vk::SemaphoreWaitInfo::default()
++                .flags(vk::SemaphoreWaitFlags::ANY)
++                .semaphores(&semaphores)
++                .values(&values);
++            // SAFETY: each timeline semaphore belongs to the device and stays live
++            // while the state holds its event or the core lives.
++            unsafe { device.wait_semaphores(&wait, u64::MAX) }
++        };
+         let began = times::host_time();
+-        // SAFETY: every semaphore is a timeline semaphore of the device, live while the state
+-        // holds its event or the core lives.
+-        let result = unsafe { device.wait_semaphores(&wait, u64::MAX) };
+-        // For the device tests: the wait fails as out of host memory once the driver's call
+-        // returned (`Core::fail_gpu_waits`).
++        #[cfg(any(target_os = "linux", target_os = "android"))]
++        let (result, consumed_fd) = if let Some((sync, sync_fd)) = sync_target {
++            let sync_ready = poll_sync_or_wake(&sync_fd, &sync.wake_fd);
++            (Ok(()), sync_ready.then_some(sync_fd))
++        } else {
++            (wait_timelines(), None)
++        };
++        #[cfg(not(any(target_os = "linux", target_os = "android")))]
++        let result = wait_timelines();
++        // Apply the device tests' failure after either wait returns.
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         let result =
+             match (core.fail_gpu_waits).try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+@@ -1173,6 +1418,16 @@ pub(crate) fn run(core: Arc<Core>) {
+         state.waiting = Waiting::Not;
+         // The round reads every change, an owed wake's among them.
+         state.owed = false;
++        #[cfg(any(target_os = "linux", target_os = "android"))]
++        if let Some(sync_fd) = consumed_fd {
++            if let Some(pos) = state
++                .syncs
++                .iter()
++                .position(|(_, fd)| Arc::ptr_eq(fd, &sync_fd))
++            {
++                state.syncs.remove(pos);
++            }
++        }
+         match result {
+             Err(vk::Result::TIMEOUT) | Ok(()) => {}
+             Err(result) => {
+@@ -1190,6 +1445,8 @@ pub(crate) fn run(core: Arc<Core>) {
+     }
+     let watched = std::mem::take(&mut state.watched);
+     let fired = std::mem::take(&mut state.fire);
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    state.syncs.clear();
+     drop(state);
+     drop((watched, fired));
+ }
+@@ -1215,3 +1472,63 @@ impl Core {
+         result != Err(vk::Result::TIMEOUT)
+     }
+ }
++
++#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
++mod tests {
++    use super::*;
++
++    fn pipe_fds() -> (OwnedFd, OwnedFd) {
++        let mut fds = [-1; 2];
++        // SAFETY: `fds` points to 2 writable `c_int` entries.
++        assert_eq!(
++            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
++            0
++        );
++        // SAFETY: `pipe2` returned 0, yielding two valid open file descriptors.
++        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
++    }
++
++    fn nonblocking_eventfd() -> OwnedFd {
++        // SAFETY: valid flags for `eventfd`.
++        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
++        assert!(fd >= 0);
++        // SAFETY: `fd >= 0` is a freshly created eventfd.
++        unsafe { OwnedFd::from_raw_fd(fd) }
++    }
++
++    #[test]
++    fn poll_sync_or_wake_prefers_ready_sync_fd() {
++        let (sync_read, sync_write) = pipe_fds();
++        let wake_fd = nonblocking_eventfd();
++        let byte = 1u8;
++        // SAFETY: `byte` is 1 readable byte and `sync_write` is an open pipe write end.
++        assert_eq!(
++            unsafe { libc::write(sync_write.as_raw_fd(), (&raw const byte).cast(), 1) },
++            1
++        );
++        assert!(poll_sync_or_wake(&sync_read, &wake_fd));
++    }
++
++    #[test]
++    fn poll_sync_or_wake_returns_false_on_wake_eventfd_and_drains() {
++        let (sync_read, _sync_write) = pipe_fds();
++        let wake_fd = nonblocking_eventfd();
++        signal_eventfd(&wake_fd);
++        assert!(!poll_sync_or_wake(&sync_read, &wake_fd));
++        drain_eventfd(&wake_fd);
++        let mut buf = 0u64;
++        // SAFETY: `buf` is 8 writable bytes and `wake_fd` is non-blocking.
++        let n = unsafe {
++            libc::read(
++                wake_fd.as_raw_fd(),
++                (&raw mut buf).cast(),
++                std::mem::size_of::<u64>(),
++            )
++        };
++        assert_eq!(n, -1);
++        assert_eq!(
++            std::io::Error::last_os_error().raw_os_error(),
++            Some(libc::EAGAIN)
++        );
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 6c9b9f098e202710cb607e070d3c0752fb621092..fe1bdb08e48398aa8624c9218ad6f972cec69adc 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1235,6 +1235,8 @@ impl Device {
+         );
+         let submit_calls = Arc::new(SubmitCalls::new(counters.clone()));
+         let reaper = Reaper::new(counters.clone());
++        #[cfg(any(target_os = "linux", target_os = "android"))]
++        done.init_sync_wait(vk_instance, raw, &device, &capabilities.extensions);
+         let live = instance.teardowns().live();
+         let core = Arc::new(Core {
+             instance,
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 21df28462e01f95b8e690742dcc90022017fdffc..7f0d461bf9246c6c56d15feaf3e2e2351b4c243f 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -88,6 +88,7 @@ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
+     ash::ext::vertex_attribute_divisor::NAME,
+     ash::ext::external_memory_host::NAME,
+     ash::khr::external_memory_fd::NAME,
++    ash::khr::external_fence_fd::NAME,
+     ash::ext::external_memory_dma_buf::NAME,
+     ash::khr::external_memory_win32::NAME,
+     ash::ext::queue_family_foreign::NAME,
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 3c8c28842a7eb6b1fc685c42d2ce7b6138bad368..0ee4476029cf84d2f81edbbf66ae7063955a3149 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -3958,6 +3958,8 @@ fn submit(
+             None => core.recorders.give_back(core, recorder),
+         }
+     }
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    let mut sync_fd = None;
+     if ok.is_ok() {
+         // The host's writes to the Shared memory its command buffers and copy-ins reach are the
+         // GPU's before it runs, where the Shared type is not host-coherent (`crate::coherence`).
+@@ -4005,12 +4007,13 @@ fn submit(
+         // buffers and each copy-in ahead of the one that takes it: counted before the calls, as
+         // each call is.
+         (core.counters).runtime_command_buffers((uploads.len() + copy_ins.len()) as u64);
++        let mut sync_used = false;
+         let mut lost = |result, timing| {
+             timed = Some(timing);
+             DeviceLoss::of("vkQueueSubmit2")(result)
+         };
+         match calls(core, &queue, &parts, 0) {
+-            Ok(()) => {}
++            Ok(used) => sync_used = used,
+             Err((_, result, timing)) if !short_of_memory(result) => ok = Err(lost(result, timing)),
+             Err((from, _, _)) => {
+                 core.counters.count(Metric::SubmitRetries);
+@@ -4030,7 +4033,7 @@ fn submit(
+                 (core.pool).free_idle_now(std::time::Instant::now() + complete::LOSS_POLL);
+                 queue = lock(&core.queue);
+                 match calls(core, &queue, &parts, from) {
+-                    Ok(()) => {}
++                    Ok(used) => sync_used = used,
+                     Err((_, result, timing)) if !short_of_memory(result) => {
+                         ok = Err(lost(result, timing))
+                     }
+@@ -4045,14 +4048,21 @@ fn submit(
+                         uploads.extend(settles);
+                         queue = lock(&core.queue);
+                         if ok.is_ok() {
+-                            if let Err((_, result, timing)) = calls(core, &queue, &parts, from) {
+-                                ok = Err(lost(result, timing));
++                            match calls(core, &queue, &parts, from) {
++                                Ok(used) => sync_used = used,
++                                Err((_, result, timing)) => ok = Err(lost(result, timing)),
+                             }
+                         }
+                     }
+                 }
+             }
+         }
++        #[cfg(any(target_os = "linux", target_os = "android"))]
++        if ok.is_ok() && sync_used {
++            sync_fd = core.done.export_sync_fd();
++        }
++        #[cfg(not(any(target_os = "linux", target_os = "android")))]
++        let _ = sync_used;
+         drop(queue);
+     }
+     // A command buffer withdrawn from the submission sent none of its commands, so its pair of
+@@ -4091,7 +4101,12 @@ fn submit(
+     }
+     core.done.submitted(
+         core,
+-        complete::Sent { value, held },
++        complete::Sent {
++            value,
++            held,
++            #[cfg(any(target_os = "linux", target_os = "android"))]
++            sync_fd,
++        },
+         uploads,
+         copy_ins,
+         finished,
+@@ -4126,11 +4141,13 @@ fn calls(
+     queue: &vk::Queue,
+     parts: &[(u64, Vec<Staged>)],
+     from: usize,
+-) -> Result<(), (usize, vk::Result, Timed)> {
++) -> Result<bool, (usize, vk::Result, Timed)> {
++    let mut sync_used = false;
+     for (at, (_, part)) in parts.iter().enumerate().skip(from) {
+-        call(core, queue, part).map_err(|(result, timed)| (at, result, timed))?;
++        let last = at + 1 == parts.len();
++        sync_used = call(core, queue, part, last).map_err(|(result, timed)| (at, result, timed))?;
+     }
+-    Ok(())
++    Ok(sync_used)
+ }
+ 
+ /// Whether a failed Vulkan call answered out of host or device memory: a `vkQueueSubmit2` that so
+@@ -4151,7 +4168,12 @@ pub(crate) fn short_of_memory(result: vk::Result) -> bool {
+ /// began beside as it returns. A failed call answers its result with its own time in the driver
+ /// and whether it met a free, for a loss's timing (`LossTiming::call_nanos`), from the reads
+ /// already made for the counts.
+-fn call(core: &Core, queue: &vk::Queue, part: &[Staged]) -> Result<(), (vk::Result, Timed)> {
++fn call(
++    core: &Core,
++    queue: &vk::Queue,
++    part: &[Staged],
++    last: bool,
++) -> Result<bool, (vk::Result, Timed)> {
+     let merged = infos(part);
+     let infos: Vec<vk::SubmitInfo2<'_>> = merged
+         .iter()
+@@ -4187,13 +4209,24 @@ fn call(core: &Core, queue: &vk::Queue, part: &[Staged]) -> Result<(), (vk::Resu
+     };
+     #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
+     let failed = false;
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    let fence = if last {
++        core.done
++            .sync_fence(&core.device)
++            .unwrap_or(vk::Fence::null())
++    } else {
++        vk::Fence::null()
++    };
++    #[cfg(not(any(target_os = "linux", target_os = "android")))]
++    let (fence, _) = (vk::Fence::null(), last);
+     let result = match failed {
+         true => Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+         // SAFETY: every command buffer is executable and in no other pending submission; each
+         // wait is a sparse bind's, on a signal submitted earlier, or an exported surface's
+         // release point, a sync file imported into its own binary semaphore for this one wait
+-        // (`crate::release`), and every signal raises its semaphore; the queue is held.
+-        false => unsafe { core.device.queue_submit2(*queue, &infos, vk::Fence::null()) },
++        // (`crate::release`), and every signal raises its semaphore; the queue is held. The last
++        // part alone can take an unsignaled fence with no outstanding submission.
++        false => unsafe { core.device.queue_submit2(*queue, &infos, fence) },
+     };
+     let nanos = times::host_time().saturating_sub(began);
+     core.counters.submit_call(nanos);
+@@ -4205,7 +4238,9 @@ fn call(core: &Core, queue: &vk::Queue, part: &[Staged]) -> Result<(), (vk::Resu
+         core.counters.submit_call_during_free(nanos);
+     }
+     let met_free = Some(met_free);
+-    result.map_err(|result| (result, Timed { nanos, met_free }))
++    result
++        .map(|()| fence != vk::Fence::null())
++        .map_err(|result| (result, Timed { nanos, met_free }))
+ }
+ 
+ /// Withdraws the command buffers of the guest's from `parts`, the parts of a submission whose

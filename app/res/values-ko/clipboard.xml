@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="clip_send">iOS로 텍스트 보내기</string>
+    <string name="clip_get">iOS에서 텍스트 복사</string>
+    <string name="clip_ok">텍스트가 복사됨</string>
+    <string name="clip_failed">텍스트가 없거나 클립보드를 사용할 수 없습니다</string>
+    <string name="clip_long">텍스트가 UTF-8 4087바이트를 넘습니다</string>
+    <string name="clip_title">클립보드</string>
+    <string name="clip_detail">iDroid Assistant로 일반 텍스트 주고받기</string>
+</resources>

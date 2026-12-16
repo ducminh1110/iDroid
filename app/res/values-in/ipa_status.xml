@@ -1,0 +1,33 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="ipa_history">Riwayat instalasi IPA</string>
+    <string name="ipa_history_detail">Progres, pendaftaran, dan hasil pemulihan</string>
+    <string name="ipa_status_error">Tidak dapat menyimpan status instalasi.</string>
+    <string name="ipa_none">Belum ada instalasi di lingkungan ini.</string>
+    <string name="ipa_note">Terdaftar belum tentu berarti aplikasi dapat dibuka. Anda dapat menutup panel ini selagi instalasi berlangsung.</string>
+    <string name="ipa_queued_job">Dalam antrean</string>
+    <string name="ipa_unpacking">Mengekstrak</string>
+    <string name="ipa_waiting">Menunggu iOS</string>
+    <string name="ipa_checking">Memeriksa aplikasi</string>
+    <string name="ipa_moving">Mengganti bundel aplikasi</string>
+    <string name="ipa_registering">Mendaftarkan ke iOS</string>
+    <string name="ipa_installed">Terdaftar di iOS</string>
+    <string name="ipa_restoring">Memulihkan versi sebelumnya</string>
+    <string name="ipa_restored">Pembaruan gagal · Versi sebelumnya dipulihkan</string>
+    <string name="ipa_recovery">Pemulihan tertunda · Mulai ulang iOS untuk mencoba lagi</string>
+    <string name="ipa_invalid">Validasi aplikasi gagal</string>
+    <string name="ipa_failed">Instalasi gagal</string>
+    <string name="ipa_unpack_failed">Ekstraksi gagal</string>
+    <string name="ipa_interrupted">Ekstraksi terhenti · Pilih file IPA lagi</string>
+    <string name="ipa_unpacked">%1$s diekstrak</string>
+    <string name="ipa_result_unknown">Menunggu hasil instalasi</string>
+    <string name="ipa_move_reason">Gagal memindahkan bundel aplikasi.</string>
+    <string name="ipa_register_reason">LaunchServices gagal mendaftarkan aplikasi.</string>
+    <string name="ipa_interrupted_reason">Instalasi terhenti.</string>
+    <string name="ipa_bad_executable">File executable aplikasi tidak ada atau tidak lengkap.</string>
+    <string name="ipa_no_arm64">Aplikasi ini tidak mendukung ARM64. Pilih build ARM64.</string>
+    <string name="ipa_store_encrypted">Aplikasi ini dienkripsi oleh App Store. Pilih build tanpa enkripsi dari pengembang.</string>
+    <string name="ipa_bad_info">Metadata aplikasi di Info.plist tidak ada atau tidak valid.</string>
+    <string name="ipa_bad_payload">Payload harus berisi tepat satu aplikasi.</string>
+    <string name="ipa_no_receipt">Hasil instalasi tidak tersedia. Periksa Layar Utama.</string>
+</resources>

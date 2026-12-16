@@ -1,0 +1,15 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="gpu_required">iOS には描画できる GPU が必要ですが、このデバイスの GPU では描画できません。インストール済みの内容は残ります。</string>
+    <string name="gpu_unsupported">GPU は iOS を描画できません。このデバイスには対応していません。</string>
+    <string name="gpu_required_android">ハードウェアレンダリングには Android 11 以降が必要です。このデバイスには対応していません。</string>
+    <string name="gpu_required_build">このビルドのアプリには GPU サポートがありません。</string>
+    <string name="gpu_required_report">このデバイスの GPU を報告するときは、下の詳細をコピーしてください。</string>
+    <string name="gpu_cpu_anyway">それでも CPU レンダリングを使う</string>
+    <string name="gpu_cpu_title">CPU レンダリングを使いますか？</string>
+    <string name="gpu_cpu_detail">このデバイスには対応していません。GPU の代わりにプロセッサで描画すると、iOS はカクつき、フレームレートが低く、一部の画面やアプリは正しく表示されません。\n\nこれは想定された動作で、バグではありません。このデバイスでの速度や表示の問題は対応されません。</string>
+    <string name="gpu_cpu_confirm">それでも使う</string>
+    <string name="gpu_cpu_wait">それでも使う（%1$d）</string>
+    <string name="settings_cpu_rendering">CPU レンダリング（非対応）</string>
+    <string name="settings_cpu_rendering_detail">このデバイスの GPU は iOS を描画できませんが、iOS を起動します。低速で、速度や表示の問題は想定された動作です。</string>
+</resources>

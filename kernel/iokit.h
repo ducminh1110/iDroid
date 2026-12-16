@@ -39,4 +39,8 @@ void reset_after_fork();
 // Allocate the built-in display state once, before the first guest fork.
 void init_panel_power();
 
+// Override the platform serial number (IOPlatformSerialNumber and DeviceTree serial-number)
+// reported by IOKit. Empty or null keeps the registry's default.
+void set_serial(const char* serial);
+
 }  // namespace idroid::iokit

@@ -1,0 +1,15 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="gpu_required">iOS memerlukan GPU yang dapat merender grafisnya, dan GPU perangkat ini tidak dapat. Yang sudah terpasang tetap disimpan.</string>
+    <string name="gpu_unsupported">GPU tidak dapat merender grafis untuk iOS: perangkat ini tidak didukung.</string>
+    <string name="gpu_required_android">Rendering perangkat keras memerlukan Android 11 atau lebih baru: perangkat ini tidak didukung.</string>
+    <string name="gpu_required_build">Build aplikasi ini tidak memiliki dukungan GPU.</string>
+    <string name="gpu_required_report">Untuk melaporkan GPU perangkat ini, salin detail di bawah.</string>
+    <string name="gpu_cpu_anyway">Tetap gunakan rendering CPU</string>
+    <string name="gpu_cpu_title">Gunakan rendering CPU?</string>
+    <string name="gpu_cpu_detail">Perangkat ini tidak didukung. Jika dirender dengan prosesor, bukan GPU, iOS tersendat dan frame rate-nya rendah, dan beberapa layar serta aplikasi tidak tampil dengan benar.\n\nHal ini wajar, bukan bug: masalah kecepatan atau tampilan pada perangkat ini tidak akan ditangani.</string>
+    <string name="gpu_cpu_confirm">Tetap gunakan</string>
+    <string name="gpu_cpu_wait">Tetap gunakan (%1$d)</string>
+    <string name="settings_cpu_rendering">Rendering CPU (tidak didukung)</string>
+    <string name="settings_cpu_rendering_detail">iOS dimulai meskipun GPU perangkat ini tidak dapat merender grafisnya. Lambat; masalah kecepatan atau tampilan adalah hal yang wajar.</string>
+</resources>

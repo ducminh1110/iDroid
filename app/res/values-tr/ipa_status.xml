@@ -1,0 +1,33 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="ipa_history">IPA yükleme geçmişi</string>
+    <string name="ipa_history_detail">İlerleme, kayıt ve geri alma sonuçları</string>
+    <string name="ipa_status_error">Yükleme durumu kaydedilemedi.</string>
+    <string name="ipa_none">Bu ortamda henüz yükleme yok.</string>
+    <string name="ipa_note">Kayıt ilk açılışı doğrulamaz. Yükleme sürerken bu paneli kapatabilirsiniz.</string>
+    <string name="ipa_queued_job">Sırada</string>
+    <string name="ipa_unpacking">Arşivden açılıyor</string>
+    <string name="ipa_waiting">iOS bekleniyor</string>
+    <string name="ipa_checking">Uygulama denetleniyor</string>
+    <string name="ipa_moving">Uygulama paketi değiştiriliyor</string>
+    <string name="ipa_registering">iOS\'a kaydediliyor</string>
+    <string name="ipa_installed">iOS\'a kaydedildi</string>
+    <string name="ipa_restoring">Önceki sürüm geri yükleniyor</string>
+    <string name="ipa_restored">Güncelleme başarısız · Önceki sürüm geri yüklendi</string>
+    <string name="ipa_recovery">Kurtarma bekliyor · Yeniden denemek için iOS\'u yeniden başlatın</string>
+    <string name="ipa_invalid">Uygulama doğrulaması başarısız</string>
+    <string name="ipa_failed">Yükleme başarısız</string>
+    <string name="ipa_unpack_failed">Arşivden açma başarısız</string>
+    <string name="ipa_interrupted">Arşivden açma kesildi · IPA\'yı yeniden seçin</string>
+    <string name="ipa_unpacked">%1$s arşivden açıldı</string>
+    <string name="ipa_result_unknown">Yükleme sonucu bekleniyor</string>
+    <string name="ipa_move_reason">Uygulama paketi taşınamadı.</string>
+    <string name="ipa_register_reason">LaunchServices uygulamayı kaydedemedi.</string>
+    <string name="ipa_interrupted_reason">Yükleme kesildi.</string>
+    <string name="ipa_bad_executable">Uygulama çalıştırılabilir dosyası eksik veya tamamlanmamış.</string>
+    <string name="ipa_no_arm64">Bu uygulamada ARM64 desteği yok. ARM64 bir derleme seçin.</string>
+    <string name="ipa_store_encrypted">Bu uygulama App Store tarafından şifrelenmiş. Geliştiriciden şifrelenmemiş bir derleme seçin.</string>
+    <string name="ipa_bad_info">Info.plist içindeki uygulama üst verisi eksik veya geçersiz.</string>
+    <string name="ipa_bad_payload">Payload tam olarak bir uygulama içermelidir.</string>
+    <string name="ipa_no_receipt">Yükleme sonucu alınamadı. Ana Ekran\'ı kontrol edin.</string>
+</resources>

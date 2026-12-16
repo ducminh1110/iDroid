@@ -74,7 +74,7 @@
     <string name="mac_desktop_natural_scroll_off">标准电脑鼠标滚轮方向</string>
     <string name="mac_desktop_hide_overlay">隐藏屏幕键盘按钮</string>
     <string name="mac_desktop_hide_overlay_on">连接物理键盘时隐藏右下角浮动 ⌨ 按钮</string>
-    <string name="mac_desktop_hide_overlay_off">始终在屏幕上显示浮动 ⌨ 按钮</string>
+    <string name="mac_desktop_hide_overlay_off">在设置中启用时，连接物理键盘后仍保留浮动 ⌨ 按钮</string>
     <string name="mac_desktop_forward_audio">将音频转发到电脑</string>
     <string name="mac_desktop_forward_audio_on">通过 scrcpy 将 macOS 声音输出到电脑扬声器</string>
     <string name="mac_desktop_forward_audio_off">仅在手机端播放声音 (--no-audio)</string>

@@ -17,6 +17,8 @@ void init();
 
 // Allocation from the arena (zeroed). Thread- and process-safe.
 void* alloc(size_t size);
+// Uninitialized arena allocation for callers that immediately overwrite all `size` bytes.
+void* alloc_raw(size_t size);
 void free(void* p);
 // Zeroes [p, p+len) of arena memory, giving whole pages back to the system.
 void zero(void* p, size_t len);
@@ -42,6 +44,23 @@ struct Hold {
   Hold(const Hold&) = delete;
   Hold& operator=(const Hold&) = delete;
   Lock& l_;
+};
+
+// Process-local exit coordination: blocks sibling threads in this host process from
+// acquiring a new outermost shm::Lock and waits briefly for any sibling currently inside
+// a shm::Lock to finish and park on unlock, so _exit() does not abandon shared locks
+// mid-critical-section.
+void quiesce_others();
+// Clears process-local quiesce state in a forked child before it takes any shm::Lock.
+void reset_after_fork();
+
+// Retains process-local quiescence participation across post-unlock shared-state work
+// (such as flushing deferred IPC futex wakes and handles after releasing ipc::g->lock).
+struct QuiesceGuard {
+  QuiesceGuard();
+  ~QuiesceGuard();
+  QuiesceGuard(const QuiesceGuard&) = delete;
+  QuiesceGuard& operator=(const QuiesceGuard&) = delete;
 };
 
 // Shared futex helpers.

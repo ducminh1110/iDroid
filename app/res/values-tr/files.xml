@@ -1,0 +1,16 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="files_root_files">iPhone\'umda</string>
+    <string name="files_root_files_summary">iOS Dosyalar uygulaması depolaması</string>
+    <string name="files_root_mobile">iOS kullanıcı klasörü</string>
+    <string name="files_root_mobile_summary">iOS\'un tüm kullanıcı verileri: dikkatli değiştirin</string>
+    <string name="send_target">iOS\'a gönder</string>
+    <string name="send_no_files_app">Önce iOS\'ta Dosyalar uygulamasını bir kez açın, sonra yeniden gönderin.</string>
+    <string name="send_folder">Android\'den</string>
+    <plurals name="send_files_done">
+        <item quantity="one">iPhone\'umda › Android\'den: %1$d/%2$d dosya eklendi</item>
+        <item quantity="other">iPhone\'umda › Android\'den: %1$d/%2$d dosya eklendi</item>
+    </plurals>
+    <string name="send_to_android_channel">iOS\'tan dosyalar</string>
+    <string name="send_to_android_received">iOS\'tan alındı (Download/iOS)</string>
+</resources>

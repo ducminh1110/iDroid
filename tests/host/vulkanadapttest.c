@@ -38,6 +38,23 @@ static void VKAPI_CALL writes(VkDevice dev, uint32_t nw, const VkWriteDescriptor
     calls++;
 }
 
+// Check the last representable bit, and the next write in the large-batch path.
+static void VKAPI_CALL sparse_writes(VkDevice dev, uint32_t nw, const VkWriteDescriptorSet* w,
+                                     uint32_t nc, const VkCopyDescriptorSet* copies) {
+    assert((nw == 64 || nw == 65) && !nc && !copies && w != original);
+    for (unsigned i = 0; i < nw; i++) {
+        assert(w[i].dstBinding == i);
+        if (i == 31 || i >= 63) {
+            assert(w[i].pImageInfo != original[i].pImageInfo);
+            assert(w[i].pImageInfo[0].imageLayout == VK_IMAGE_LAYOUT_GENERAL);
+            assert(w[i].pImageInfo[1].imageLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        } else {
+            assert(w[i].pImageInfo == original[i].pImageInfo);
+        }
+    }
+    calls++;
+}
+
 // A worker can retire a buffer that another recorder last used, and the driver
 // can return the very same handle on the next allocation.
 static void* retire(void* handle) {
@@ -259,6 +276,16 @@ int main(void) {
     UpdateDescriptorSets(dev, 2, w, 0, NULL);
     UpdateDescriptorSets(dev, 18, w, 0, NULL);
     assert(calls == 3 && infos[1].imageLayout == VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL);
+    VkWriteDescriptorSet mixed[65];
+    for (unsigned i = 0; i < 65; i++) {
+        mixed[i] = w[i == 31 || i >= 63 ? 1 : 0];
+        mixed[i].dstBinding = i;
+    }
+    original = mixed;
+    device.UpdateDescriptorSets = sparse_writes;
+    UpdateDescriptorSets(dev, 64, mixed, 0, NULL);
+    UpdateDescriptorSets(dev, 65, mixed, 0, NULL);
+    assert(calls == 5 && infos[1].imageLayout == VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL);
     puts("Vulkan adapter: 20 image barriers in 4 calls, descriptor updates passed");
 
     assert(!adaptable_api(VK_MAKE_API_VERSION(0, 1, 0, 68)));

@@ -5,6 +5,7 @@
 // rather than pointers so the tables can move to memory shared between processes (P2).
 #pragma once
 #include <cstdint>
+#include <optional>
 
 #include "mig.h"
 #include "trap.h"
@@ -32,13 +33,18 @@ void notify_fileport_drop(int task);
 // switch to it in the new process, and its teardown when the process ends.
 // The guest pid of task t (-1: none).
 int32_t pid_of_task(int t);
-int task_create_for_spawn(int32_t pid, int parent_task);
+int task_create_for_spawn(int32_t pid, int parent_task, bool inherit_vm = false);
 void become_task(int task);
 // A late reaper must not destroy another process that reused the slot.
 void task_destroy(int task, int32_t pid);
 // A send right to task t's task port, inserted into this task's space; with a pid, only
 // while task t is that process's (0 when it is not).
 uint32_t task_port_name(int task, int32_t pid = -1);
+// Published deferred reclamation ring range per task (for mach_vm_deferred_reclamation_buffer_query).
+void set_reclaim_buffer(uint64_t addr, uint64_t size);
+bool get_reclaim_buffer(int task, uint64_t* addr, uint64_t* size);
+// A send right to the restricted task_name port.
+uint32_t task_name_port_name(int task, int32_t expected_pid);
 // Task special ports (TASK_BOOTSTRAP_PORT 4, ...): get inserts a send right into this
 // task's space; set takes a name from this task's space.
 int special_port_get(int task, int which, uint32_t* name);
@@ -53,8 +59,8 @@ int registered_set(int task, int which, uint32_t name);
 uint32_t semaphore_create(int32_t value);
 uint64_t semaphore_destroy(uint32_t name);
 uint64_t semaphore_signal(uint32_t name, bool all);
-// timeout_ns < 0: forever. Returns KERN_SUCCESS or KERN_OPERATION_TIMED_OUT.
-uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns);
+// timeout_ns < 0: forever. A supplied signal name (even zero) must be checked before waiting.
+uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_t> signal_name = std::nullopt);
 // How many threads are in semaphore_wait on it, asleep or about to be (tests/host); -1: no semaphore.
 int semaphore_waiters(uint32_t name);
 
@@ -119,6 +125,7 @@ enum : uint32_t {
 uint32_t port_allocate(uint32_t right);  // MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4
 uint32_t port_construct(uint64_t options_ptr, uint64_t context);
 int port_destruct(uint32_t name, int32_t srdelta, uint64_t guard);
+int port_destroy(int task, uint32_t name, int32_t expected_pid = -1);
 int port_deallocate(uint32_t name);
 int port_mod_refs(uint32_t name, uint32_t right, int32_t delta);
 int port_get_refs(int task, uint32_t name, uint32_t right, uint32_t* refs);
@@ -171,7 +178,7 @@ using ReadyHook = void (*)(uint64_t cookie);
 using ReadyBatchHook = void (*)(const uint64_t* cookies, int n);
 void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie);
 void set_ready_batch_hook(ReadyBatchHook hook);
-void clear_ready_hook(uint32_t name);
+void clear_ready_hook(uint32_t name, uint64_t cookie);
 
 // --- mk_timer ----------------------------------------------------------------------
 uint32_t mk_timer_create();

@@ -1,0 +1,424 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cris <114834266+crisazas@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 02:01:12 -0600
+Subject: [PATCH] cmdbuf: pre-scan render pass for own-inputs pipelines
+
+Extend the existing single-pass pre-scan in framing_op
+(render_scissor_bounds -> render_pass_hints) to also detect whether any
+draw executes with a RenderPipeline whose uses_own_inputs() reports static
+colour-attachment in-place reads ([[color(n)]]), and forward it via
+RenderPassDescriptor::set_prefer_own_inputs(true).
+
+On Adreno with lazy two-subpass own_inputs, this opens mixed passes
+(opaque draw followed by framebuffer-fetch draw) directly in two-subpass
+own_inputs with zero mid-pass upgrade interrupts while keeping non-fetching
+passes on the fast single-subpass FlexRender path.
+
+Test: render_scissor_bounds_computes_union_and_bails_when_unbounded.
+
+Upstream-Status: Pending
+Signed-off-by: Cris <114834266+crisazas@users.noreply.github.com>
+---
+ .../src/core/platform/descriptor.rs           |   4 +
+ .../src/core/platform/resource.rs             |   5 +
+ .../src/rt_platform/descriptor.rs             |   8 +
+ .../src/rt_platform/render_pipeline.rs        |   4 +
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 171 +++++++++++++++---
+ .../reims-vgpu/src/graphics/decode/render.rs  |  51 ++++--
+ 6 files changed, 194 insertions(+), 49 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs
+index dc87c01a6670e77a686e2d7f4747b58d36071176..3a6ebd5835413e315c353feb5746bcd13477fd73 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/descriptor.rs
+@@ -85,4 +85,8 @@ pub trait RenderPassDescriptor<P: Platform>: Handle {
+     /// Vulkan hint: every draw in this pass is clipped to `[x, y, width, height]`, so a Vulkan
+     /// backend may narrow its render area when load/store semantics preserve pixels outside it.
+     fn set_render_area_hint(&self, _hint: [u32; 4]) {}
++    /// Vulkan hint: at least one draw in this pass reads a colour attachment in place
++    /// (`[[color(n)]]`), so a Vulkan backend that defers two-subpass own-inputs setup can open
++    /// directly in its own-inputs form without a mid-pass upgrade.
++    fn set_prefer_own_inputs(&self, _prefer: bool) {}
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+index fa913d9e3d02077443255cdbebb01f17046e7b86..32306481e02a874e5085f5e0e9d78982c3954d21 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -677,6 +677,11 @@ pub trait RenderPipeline: Handle {
+     fn texture_slot_writes(&self, _function: RenderFunction, _index: u64) -> Option<bool> {
+         None
+     }
++    /// No Metal counterpart: whether draws with this pipeline statically read a colour attachment
++    /// in place (framebuffer fetch / own-pixel colour input).
++    fn uses_own_inputs(&self) -> bool {
++        false
++    }
+     /// No Metal counterpart: the second step of the state's make, as
+     /// [`ComputePipeline::finish`] is a compute state's, run once on the thread that made it
+     /// before the state is stored for the guest's draws, or kept for the display's
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+index 11fb8473de4a2dc50678116042b4ec27867737fb..8aa513bbf948ef84fabc0f9c751edc6d93b5f37a 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+@@ -412,6 +412,8 @@ struct Pass {
+     visibility_result_type: u64,
+     /// Optional Vulkan `renderArea` hint `[x, y, width, height]` derived from draw scissor bounds.
+     render_area_hint: Option<[u32; 4]>,
++    /// Optional Vulkan hint that a draw in this pass reads a colour attachment in place.
++    prefer_own_inputs: bool,
+ }
+ 
+ impl Default for Pass {
+@@ -439,6 +441,7 @@ impl Default for Pass {
+             visibility_result_buffer: None,
+             visibility_result_type: VISIBILITY_RESET,
+             render_area_hint: None,
++            prefer_own_inputs: false,
+         }
+     }
+ }
+@@ -530,6 +533,7 @@ impl PassFields {
+             raw => return Err(format!("the visibility result type {raw}")),
+         };
+         out.render_area_hint = pass.render_area_hint;
++        out.prefer_own_inputs = pass.prefer_own_inputs;
+         Ok(out)
+     }
+ 
+@@ -789,6 +793,10 @@ impl RenderPassDescriptor<RtPlatform> for RtObj<PassFields> {
+     fn set_render_area_hint(&self, hint: [u32; 4]) {
+         self.lock().render_area_hint = Some(hint);
+     }
++
++    fn set_prefer_own_inputs(&self, prefer: bool) {
++        self.lock().prefer_own_inputs = prefer;
++    }
+ }
+ 
+ /// `MTLRasterizationRateMapDescriptor`, unbuilt ([`Unbuilt::RateMap`]): no layer exists to set
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index df0cd48f8f85b1850c40ee9c0bd6e5496b201435..7bba3f88006b04fefd5fd316fa7e1d87ff6d7afc 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -623,6 +623,10 @@ impl RenderPipeline for RtObj<RtRenderPipeline> {
+         Some(writes(written, index))
+     }
+ 
++    fn uses_own_inputs(&self) -> bool {
++        self.rt.uses_own_inputs()
++    }
++
+     /// The driver's creates of the state's main pipelines (its content's triangle or patch
+     /// class, and the line or point class its `inputPrimitiveTopology` names), which rt's make of
+     /// the state (`make`) leaves to `RenderPipelineState::finish_pipeline`, on this thread, as a
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 48a993b0584c710f41f690b46d18368dffe0d3bc..54d9324e3b5992dfb76ca6ea9ad8c66a63754c99 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -4539,9 +4539,19 @@ impl<P: Platform> GraphicsDecoder<P> {
+                     }
+                     built => built?,
+                 };
+-                if let Some(hint) = render_scissor_bounds(rest) {
++                let hints = render_pass_hints(rest, |id| {
++                    use reims_vgpu_vulkan::core::platform::resource::RenderPipeline as _;
++                    self.get_render_pipeline(id)
++                        .ok()
++                        .flatten()
++                        .is_some_and(|p| p.uses_own_inputs())
++                });
++                if let Some(hint) = hints.render_area {
+                     pass.set_render_area_hint(hint);
+                 }
++                if hints.prefer_own_inputs {
++                    pass.set_prefer_own_inputs(true);
++                }
+                 // A pass the platform makes no encoder of is skipped whole ([`unmade`]).
+                 *encoder = Some(match cb.render_encoder(ON, &pass)? {
+                     Some(enc) => {
+@@ -4952,21 +4962,48 @@ fn unknown_op(tag: u16) -> Raise {
+     op_fault(format_args!("unknown op {tag:#06x}"))
+ }
+ 
+-/// Pre-scans the render ops of one pass (`ops`, immediately after `ENCODER_BEGIN_RENDER`) and
+-/// returns `[x, y, width, height]` covering the union of every draw's explicit scissor rect(s)
+-/// up to `ENCODER_END`. Skips framing metadata ops accepted by `framing_op` while an encoder is
+-/// open, and returns `None` if any draw uses the default (unset) scissor, if the pass has no
+-/// draws with a non-empty scissor, if any tile dispatch, ICB, deferred resolve/store-action
+-/// change, unexpected non-render op, or malformed/unterminated stream is encountered.
+-fn render_scissor_bounds(mut ops: &[u8]) -> Option<[u32; 4]> {
+-    let mut current: Option<Option<[u32; 4]>> = None;
++#[derive(Debug, Default, PartialEq, Eq)]
++struct RenderPassHints {
++    render_area: Option<[u32; 4]>,
++    prefer_own_inputs: bool,
++}
++
++/// Pre-scans the render ops of one pass (`ops`, immediately after `ENCODER_BEGIN_RENDER`) up to
++/// `ENCODER_END` in a single linear pass, returning:
++/// - `render_area`: `[x, y, width, height]` covering the union of every draw's explicit scissor
++///   rect(s), or `None` if any draw uses the default (unset) scissor, if the pass has no draws
++///   with a non-empty scissor, if any tile dispatch, ICB, deferred resolve/store-action change,
++///   unexpected non-render op, or malformed/unterminated stream is encountered.
++/// - `prefer_own_inputs`: whether any draw runs with a pipeline whose `pipeline_uses_own_inputs`
++///   reports static colour-attachment in-place reads (`[[color(n)]]`).
++fn render_pass_hints(
++    mut ops: &[u8],
++    mut pipeline_uses_own_inputs: impl FnMut(u64) -> bool,
++) -> RenderPassHints {
++    let mut scissor_valid = true;
++    let mut current_scissor: Option<Option<[u32; 4]>> = None;
+     let mut bounds: Option<[u32; 4]> = None;
++    let mut pipeline_fetches = false;
++    let mut prefer_own_inputs = false;
+     while !ops.is_empty() {
+-        let (tag, body, len) = next_op(ops)?;
++        let Some((tag, body, len)) = next_op(ops) else {
++            return RenderPassHints {
++                render_area: None,
++                prefer_own_inputs,
++            };
++        };
+         if tag == RGFX_OP_ENCODER_END {
+-            return bounds.and_then(|[x0, y0, x1, y1]| {
+-                (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+-            });
++            let render_area = if scissor_valid {
++                bounds.and_then(|[x0, y0, x1, y1]| {
++                    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
++                })
++            } else {
++                None
++            };
++            return RenderPassHints {
++                render_area,
++                prefer_own_inputs,
++            };
+         }
+         if matches!(
+             tag,
+@@ -4981,28 +5018,59 @@ fn render_scissor_bounds(mut ops: &[u8]) -> Option<[u32; 4]> {
+             continue;
+         }
+         if op_group(tag) != RGFX_OP_GROUP_RENDER {
+-            return None;
++            return RenderPassHints {
++                render_area: None,
++                prefer_own_inputs,
++            };
+         }
+-        match render::classify_scissor_op(tag, body) {
+-            render::ScissorOp::Set(rect) => current = Some(rect),
+-            render::ScissorOp::Draw => match current {
+-                None => return None,
+-                Some(None) => {}
+-                Some(Some([x0, y0, x1, y1])) => {
+-                    bounds = Some(match bounds {
+-                        None => [x0, y0, x1, y1],
+-                        Some([bx0, by0, bx1, by1]) => {
+-                            [bx0.min(x0), by0.min(y0), bx1.max(x1), by1.max(y1)]
++        match render::classify_pass_op(tag, body) {
++            render::PassOp::SetScissor(rect) => current_scissor = Some(rect),
++            render::PassOp::SetPipeline(id) => pipeline_fetches = pipeline_uses_own_inputs(id),
++            render::PassOp::Draw => {
++                if pipeline_fetches {
++                    prefer_own_inputs = true;
++                }
++                if scissor_valid {
++                    match current_scissor {
++                        None => scissor_valid = false,
++                        Some(None) => {}
++                        Some(Some([x0, y0, x1, y1])) => {
++                            bounds = Some(match bounds {
++                                None => [x0, y0, x1, y1],
++                                Some([bx0, by0, bx1, by1]) => {
++                                    [bx0.min(x0), by0.min(y0), bx1.max(x1), by1.max(y1)]
++                                }
++                            });
+                         }
+-                    });
++                    }
+                 }
+-            },
+-            render::ScissorOp::Unbounded => return None,
+-            render::ScissorOp::Other => {}
++            }
++            render::PassOp::UnboundedDraw => {
++                if pipeline_fetches {
++                    prefer_own_inputs = true;
++                }
++                scissor_valid = false;
++            }
++            render::PassOp::Unbounded => scissor_valid = false,
++            render::PassOp::Other => {}
++        }
++        if !scissor_valid && prefer_own_inputs {
++            return RenderPassHints {
++                render_area: None,
++                prefer_own_inputs: true,
++            };
+         }
+         ops = &ops[len..];
+     }
+-    None
++    RenderPassHints {
++        render_area: None,
++        prefer_own_inputs,
++    }
++}
++
++#[cfg(test)]
++fn render_scissor_bounds(ops: &[u8]) -> Option<[u32; 4]> {
++    render_pass_hints(ops, |_| false).render_area
+ }
+ 
+ /// The op at the start of `ops`: its tag, its body and its whole length, or `None` where its
+@@ -16833,5 +16901,50 @@ mod tests {
+             .concat();
+             assert_eq!(render_scissor_bounds(&ops), None, "tag {tag:#x}");
+         }
++
++        // prefer_own_inputs: detects draws with a fetching pipeline even when scissor is unset or
++        // unbounded, and ignores a fetching pipeline that is bound with no subsequent draw.
++        let set_pipe = |id| {
++            op(
++                RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE,
++                RgfxOpSetRenderPipelineState {
++                    pipeline_obj_id: id,
++                }
++                .as_bytes(),
++            )
++        };
++        let mixed_scissored = [
++            set_pipe(1),
++            scissor(10, 20, 30, 40),
++            draw(),
++            set_pipe(2),
++            scissor(20, 30, 50, 60),
++            draw(),
++            end.clone(),
++        ]
++        .concat();
++        assert_eq!(
++            render_pass_hints(&mixed_scissored, |id| id == 2),
++            RenderPassHints {
++                render_area: Some([10, 20, 60, 70]),
++                prefer_own_inputs: true,
++            }
++        );
++        let mixed_unbounded = [set_pipe(1), draw(), set_pipe(2), draw(), end.clone()].concat();
++        assert_eq!(
++            render_pass_hints(&mixed_unbounded, |id| id == 2),
++            RenderPassHints {
++                render_area: None,
++                prefer_own_inputs: true,
++            }
++        );
++        let bound_without_draw = [set_pipe(1), draw(), set_pipe(2), end.clone()].concat();
++        assert_eq!(
++            render_pass_hints(&bound_without_draw, |id| id == 2),
++            RenderPassHints {
++                render_area: None,
++                prefer_own_inputs: false,
++            }
++        );
+     }
+ }
+diff --git a/crates/reims-vgpu/src/graphics/decode/render.rs b/crates/reims-vgpu/src/graphics/decode/render.rs
+index 3905822ee72b14b7a95a7876018b460ea8e63a3c..8ebec6d1e1f501ee9f0d7092ae588092bd15903e 100644
+--- a/crates/reims-vgpu/src/graphics/decode/render.rs
++++ b/crates/reims-vgpu/src/graphics/decode/render.rs
+@@ -309,21 +309,26 @@ fn resolve_resources<'a, P: Platform>(
+     Ok(resources)
+ }
+ 
+-/// Classification of one render op for pre-pass scissor bounding-box scanning.
+-pub(super) enum ScissorOp {
++/// Classification of one render op for pre-pass scissor and own-inputs hint scanning.
++pub(super) enum PassOp {
+     /// Sets the active scissor bounding box (`None` = empty scissor, `Some([x0, y0, x1, y1])`).
+-    Set(Option<[u32; 4]>),
++    SetScissor(Option<[u32; 4]>),
++    /// Binds a render pipeline state by object ID.
++    SetPipeline(u64),
+     /// A rasterized draw clipped to the active scissor rectangle(s).
+     Draw,
+-    /// An op whose pixel reach cannot be bounded by active scissor rectangle(s) (tile dispatch,
+-    /// indirect command buffer, deferred resolve/store-action change, or malformed scissor op).
++    /// A draw-like op (tile dispatch or indirect command buffer) whose pixel reach cannot be
++    /// bounded by active scissor rectangle(s), but still runs with the active pipeline.
++    UnboundedDraw,
++    /// An op whose pixel reach cannot be bounded by active scissor rectangle(s) (deferred
++    /// resolve/store-action change, or malformed scissor op).
+     Unbounded,
+-    /// State op that neither draws nor alters scissor state.
++    /// State op that neither draws nor alters scissor or pipeline state.
+     Other,
+ }
+ 
+-/// Classifies render op `tag` (with `payload`) for pre-pass scissor bounding-box scanning.
+-pub(super) fn classify_scissor_op(tag: u16, payload: &[u8]) -> ScissorOp {
++/// Classifies render op `tag` (with `payload`) for pre-pass scissor and own-inputs hint scanning.
++pub(super) fn classify_pass_op(tag: u16, payload: &[u8]) -> PassOp {
+     let rect_bounds = |x: u64, y: u64, w: u64, h: u64| -> Option<[u32; 4]> {
+         if w == 0 || h == 0 {
+             return None;
+@@ -337,40 +342,46 @@ pub(super) fn classify_scissor_op(tag: u16, payload: &[u8]) -> ScissorOp {
+     match tag {
+         RGFX_OP_RENDER_SET_SCISSOR_RECT => {
+             let Ok((m, _)) = RgfxOpSetScissorRect::read_from_prefix(payload) else {
+-                return ScissorOp::Unbounded;
++                return PassOp::Unbounded;
+             };
+-            ScissorOp::Set(rect_bounds(m.x, m.y, m.width, m.height))
++            PassOp::SetScissor(rect_bounds(m.x, m.y, m.width, m.height))
+         }
+         RGFX_OP_RENDER_SET_SCISSOR_RECTS => {
+             let Ok((m, _)) = RgfxOpSetScissorRects::read_from_prefix(payload) else {
+-                return ScissorOp::Unbounded;
++                return PassOp::Unbounded;
+             };
+             // Only a single scissor rect is guaranteed accepted on every device (devices without
+             // multiViewport refuse count > 1 and keep the previous scissor).
+             if m.count != 1 {
+-                return ScissorOp::Unbounded;
++                return PassOp::Unbounded;
+             }
+             let Some(tail) = payload.get(size_of::<RgfxOpSetScissorRects>()..) else {
+-                return ScissorOp::Unbounded;
++                return PassOp::Unbounded;
+             };
+             let Ok((e, _)) = RgfxScissorRectElem::read_from_prefix(tail) else {
+-                return ScissorOp::Unbounded;
++                return PassOp::Unbounded;
+             };
+-            ScissorOp::Set(rect_bounds(e.x, e.y, e.width, e.height))
++            PassOp::SetScissor(rect_bounds(e.x, e.y, e.width, e.height))
++        }
++        RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE => {
++            let Ok((m, _)) = RgfxOpSetRenderPipelineState::read_from_prefix(payload) else {
++                return PassOp::Other;
++            };
++            PassOp::SetPipeline(m.pipeline_obj_id)
+         }
+         RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE
+         | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION
+         | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION_INDEX
+         | RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER
+-        | RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT
+-        | RGFX_OP_RENDER_SET_COLOR_RESOLVE_TEXTURE
++        | RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT => PassOp::UnboundedDraw,
++        RGFX_OP_RENDER_SET_COLOR_RESOLVE_TEXTURE
+         | RGFX_OP_RENDER_SET_DEPTH_RESOLVE_TEXTURE
+         | RGFX_OP_RENDER_SET_STENCIL_RESOLVE_TEXTURE
+         | RGFX_OP_RENDER_SET_COLOR_STORE_ACTION
+         | RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION
+-        | RGFX_OP_RENDER_SET_STENCIL_STORE_ACTION => ScissorOp::Unbounded,
+-        tag if draws(tag) => ScissorOp::Draw,
+-        _ => ScissorOp::Other,
++        | RGFX_OP_RENDER_SET_STENCIL_STORE_ACTION => PassOp::Unbounded,
++        tag if draws(tag) => PassOp::Draw,
++        _ => PassOp::Other,
+     }
+ }
+ 

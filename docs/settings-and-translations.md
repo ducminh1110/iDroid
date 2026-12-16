@@ -31,6 +31,15 @@ can use the same groups. On a branch with a single list, put the row beside its 
   longer explanation of scope, when a change applies, how to undo it or what data
   would be shared.
 
+The **Language** group sits above **Device**. **App language** offers the system default
+and the translated languages listed in [AppLanguage](../app/src/dev/idroid/panel/AppLanguage.java);
+it changes only this app's interface through wrapped contexts and leaves the guest's
+preferences alone. On iOS, **Guest system language** defaults to **Follow Android**, which
+passes Android's languages to `Locales.apply`; choosing a language there is the only way
+to override the guest's language and region, at the next boot. `Locales.apply` also adds
+the simple keyboards it names by language and region; Japanese and Chinese input methods
+stay configured in iOS Settings.
+
 The refresh rate row uses the shared [Ui](../app/src/dev/idroid/panel/Ui.java) helper.
 
 ```java
@@ -78,12 +87,14 @@ For example, a translation of the information button goes in
   placeholders into new locales just to reach full coverage.
 - A translation-only PR can cover one feature. Include the locale, tested screens
   and remaining gaps. Follow the [sign-off rules](../CONTRIBUTING.md#sign-off-developer-certificate-of-origin).
-- Following the system requires no Java language list. If the manifest declares
-  [Android 13+ app languages](https://developer.android.com/guide/topics/resources/app-languages),
-  add a reviewed language's BCP 47 tag (e.g. `pt-BR`) to the referenced locale config
-  when ready to offer it in the picker. This project builds with aapt2, without Gradle.
-  Keep the Android UI language separate from the system preferences passed to the
-  guest by `Locales.apply` and `fwprep locale`.
+- Add a reviewed language to `AppLanguage.TAGS` and its native name to
+  `AppLanguage.NATIVE_NAMES` when it should appear in Settings → Language. Offered
+  languages should have a complete translation (`values-tr` is complete). This
+  project builds with aapt2, without Gradle, and uses `AppLanguage` rather than a
+  manifest locale config. Keep the Android UI language separate from the system
+  preferences passed to the guest by `Locales.apply` and `fwprep locale`: App language
+  changes only the app, while the separate Guest system language row defaults to
+  Follow Android and is the explicit guest override.
 
 ## Checks
 
@@ -92,6 +103,7 @@ python3 scripts/check-translations.py
 python3 tests/android/test_translations.py
 # Optional full coverage check for selected directories
 python3 scripts/check-translations.py --require-complete values-zh values-ja
+python3 scripts/check-translations.py --require-complete values-tr
 ```
 
 The Test workflow checks `string` and `string-array` resources in the default and
@@ -106,5 +118,6 @@ Review placement and wording separately. Test the applicable device types and on
 unsupported case. Check a long translation, large text, screen reader focus and, for
 right-to-left languages, direction and button order. Open and dismiss help without
 changing the setting or collecting data. Check the primary action still works. Try a
-missing translation and a language change. Where per-app languages are available,
-also verify that changing just the app language leaves guest preferences alone.
+missing translation and a language change. Verify that changing App language leaves
+guest preferences alone, and that changing Guest system language takes effect on the
+guest at the next boot.

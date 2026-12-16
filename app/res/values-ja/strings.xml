@@ -44,10 +44,11 @@
     <string name="device_unsupported">このデバイスでは iOS を実行できません。</string>
 
     <string name="gpu_title">グラフィックス</string>
-    <string name="gpu_body">iOS は可能な限りこのデバイスの GPU で描画します。利用できない場合はプロセッサで描画するため、動作はしますが遅くなります。</string>
+    <string name="gpu_body">iOS はこのデバイスの GPU で描画します。GPU が iOS を描画できないデバイスには対応していません。</string>
     <string name="gpu_checking">GPU を確認中…</string>
     <string name="gpu_ok">GPU で iOS を描画できます。</string>
     <string name="gpu_experimental">実験的な GPU サポート（PanVK）：GPU で iOS を描画できます。</string>
+    <string name="gpu_pad_services">iPadOS は CPU で描画します。内蔵壁紙には GPU を使用できます。</string>
     <string name="gpu_services">iOS は CPU で描画します。内蔵壁紙に加え、カメラコンポーネントがインストールされている場合はカメラのプレビューにも GPU を使用できます。</string>
     <string name="diag_service_gpu">CPU（一部の機能は GPU）</string>
     <string name="gpu_apps">文字盤とアプリは GPU で描画でき、画面合成はプロセッサで行います。</string>
@@ -64,7 +65,8 @@
     <string name="phantom_item">子プロセス数の制限</string>
     <string name="phantom_off">解除済み</string>
     <string name="phantom_adb_confirmed">ADB で解除済み（自己申告）</string>
-    <string name="phantom_on">有効：iOS が強制終了される可能性があります</string>
+    <string name="phantom_on">制限の解除を確認できません</string>
+    <string name="phantom_adb_verify">ADB を使用済みの場合は次のコマンドで確認してください。max_phantom_processes=2147483647 と表示されたら、警告が残っていても下の「%1$s」をタップできます。それ以外の場合は手順に従って制限を解除してください。</string>
     <string name="phantom_not_needed">この Android バージョンにはこの制限はありません。</string>
     <string name="phantom_how_settings">開発者向けオプションで <b>子プロセス制限を無効にする</b> をオンにしてから戻ってください。</string>
     <string name="phantom_how_devoptions">開発者向けオプションが非表示です。<b>デバイス情報</b> を開き、<b>ビルド番号</b>（端末によっては OS バージョン）を 7 回タップしてから戻ってください。</string>
@@ -118,17 +120,10 @@
     <string name="notification_title_install">iOS ファームウェアを準備中</string>
     <string name="firmware_delete">ダウンロードを削除</string>
 
-    <string name="notice_title">iPhone の動作が遅くなります</string>
-    <string name="notice_banner_title">このデバイスは iDroid の推奨環境を下回っています</string>
-    <string name="notice_banner_body">iOS は起動して使用できますが、場面によっては動作が重くなります。このデバイスでは想定内の挙動です。</string>
-    <string name="notice_cpu">GPU ではなくプロセッサで描画するため、アニメーションやスクロールがカクついたり、一部の画面やアプリが正しく描画されなかったりする場合があります。</string>
-    <string name="notice_memory">%1$s。8 GB 以上を推奨します。複数アプリを開くと終了したり、メモリ不足時に Android が iOS を終了したりする場合があります。</string>
-    <string name="notice_expected">これらはこのデバイスにおける想定内の現象であり、不具合ではありません。問題を報告する際は、本来のバグと切り分けられるよう機種名とメモリ容量を明記してください。</string>
-    <string name="notice_continue">了解しました</string>
 
     <string name="first_boot_title">初回起動</string>
-    <string name="first_boot_body">iOS の初回起動ではアプリレジストリとホーム画面を構築します。これには <b>約 1 分</b> かかります。次回以降はより速く起動します。\n\n• iDroid を開いたまま画面をオンに保ってください。履歴画面からスワイプして閉じると iOS が停止します。\n• プロセッサに高い負荷がかかるため、充電しながらの起動をおすすめします。\n• Android の左端からの戻るジェスチャーが iOS の「戻る」に対応します。音量ボタンは iPhone の音量ボタンとして動作します。</string>
-    <string name="first_boot_body_mac">macOS の初回起動では LoginWindow まで起動し、デスクトップセッションを構築します。これには <b>約 1 分</b> かかります。次回以降はより速く起動します。\n\n• LoginWindow でアカウント <b>darwin</b>、初期パスワード <b>darwin</b> でサインインしてください。\n• 右下のフローティング <b>⌨</b> ボタンをタップすると、Android キーボードと Mac 修飾キーバーが開きます。\n• 画面は相対トラックパッドとして機能します。1 本指でポインタ移動、タップでクリック、0.5 秒長押ししてからスライドでタイトルバーのドラッグ、2 本指で右クリックやスクロールができます。\n• iDroid を開いたまま画面をオンに保ってください。高い負荷がかかるため充電しながらの使用をおすすめします。</string>
+    <string name="first_boot_body">iOS の初回起動ではアプリレジストリとホーム画面を構築します。これには <b>約 1 分</b> かかります。次回以降はより速く起動します。\n\n• iDroid を開いたまま画面をオンに保ってください。履歴画面からスワイプして閉じると 設定が中断される場合があります。\n• プロセッサに高い負荷がかかるため、充電しながらの起動をおすすめします。\n• Android の左端からの戻るジェスチャーが iOS の「戻る」に対応します。音量ボタンは iPhone の音量ボタンとして動作します。</string>
+    <string name="first_boot_body_mac">macOS の初回起動では LoginWindow まで起動し、デスクトップセッションを構築します。これには <b>約 1 分</b> かかります。次回以降はより速く起動します。\n\n• LoginWindow でアカウント <b>darwin</b>、初期パスワード <b>darwin</b> でサインインしてください。\n• 画面はデフォルトでネイティブタッチに対応しています。上部中央の小さなノッチタブを下に引く（またはタップする）と Mac コントロールバーが開き、ネイティブタッチと<b>トラックパッド</b>モードをいつでも切り替えられます（1 本指でポインタ移動、タップでクリック、0.5 秒長押し後にスライドでドラッグ、2 本指で右クリック・スクロール）。\n• Android キーボードと Mac 修飾キーは上部バーまたは右下のフローティング <b>⌨</b> ボタンから開けます（設定で非表示にできます）。\n• iDroid を開いたまま画面をオンに保ってください。高い負荷がかかるため充電しながらの使用をおすすめします。</string>
     <string name="first_boot_start">iOS を起動</string>
     <string name="first_boot_no_firmware">ファームウェアがまだインストールされていません。</string>
 
@@ -141,6 +136,13 @@
     <!-- Installing an IPA file shared to iDroid or opened with it (InstallActivity, Installer). -->
     <string name="ipa_pick">IPA をインストール</string>
     <string name="ipa_pick_detail">%1$s にインストールするローカルの .ipa または .tipa ファイルを選択</string>
+    <string name="folder_title">Android の共有フォルダ</string>
+    <string name="folder_detail">読み取り専用で共有するフォルダを選択し、iOS の iDroid アシスタントで接続してください。ダウンロードしたコピーは iOS に残ります。</string>
+    <string name="folder_selected">%1$s を共有中です。共有を停止してもダウンロード済みのコピーは iOS に残ります。</string>
+    <string name="folder_choose">フォルダを選択</string>
+    <string name="folder_stop">共有を停止</string>
+    <string name="folder_ready">許可しました。iOS の iDroid アシスタントで接続してください。</string>
+    <string name="folder_failed">フォルダの読み取り権限を保持できません</string>
     <string name="share_install">iDroid アシスタント</string>
     <string name="share_detail">共有された IPA・TIPA ファイルのインストールやクリップボード転送に使う iOS アプリを管理</string>
     <string name="share_detail_pad">共有された IPA・TIPA ファイルをインストールする iPad アプリを管理</string>
@@ -169,6 +171,9 @@
 
     <string name="pad_zoom_guest">iPadOS 内で 2 本指操作を使用</string>
     <string name="pad_zoom_panel">2 本指で iPad 画面を拡大・縮小</string>
+    <string name="settings_pad_zoom">パネルのズーム</string>
+    <string name="settings_pad_zoom_on">2 本指で iPad 画面を拡大・縮小・移動します。オフにするとピンチは iPadOS へ送られます</string>
+    <string name="settings_pad_zoom_off">2 本指はピンチとして iPadOS へ送られます。オンにすると iPad 画面を拡大・縮小・移動できます</string>
 
     <string name="local_open">ローカルの IPSW を開く</string>
     <string name="local_install">ローカルの IPSW から準備中</string>
@@ -182,6 +187,13 @@
     <string name="settings_beta">ベータ版を受け取る</string>
     <string name="settings_beta_detail">コードが更新されるたびにビルドされるベータ版も通知します</string>
     <string name="settings_beta_note">ベータ版はテストされずに公開されます。オフにしても、インストール済みのベータ版は次の正式リリースまでそのまま残ります（Android では新しいバージョンの上に古いバージョンをインストールできません）。</string>
+    <string name="settings_language">言語</string>
+    <string name="settings_language_app">アプリの言語</string>
+    <string name="settings_language_system">システムの既定値</string>
+    <string name="settings_language_note">iDroid の画面はこの言語を使用します。</string>
+    <string name="settings_language_guest">ゲストシステムの言語</string>
+    <string name="settings_language_guest_system">Android に従う</string>
+    <string name="settings_language_guest_note">ゲストシステムは次回の起動時にこの言語を使用します。</string>
     <string name="settings_device">デバイス</string>
     <string name="settings_device_current">現在実行中</string>
     <string name="settings_device_switch">%1$s に切り替えますか？</string>
@@ -189,10 +201,18 @@
     <string name="settings_nav_bar">Android ナビゲーションバー</string>
     <string name="settings_nav_bar_on">画面下に常時表示し、画面下端からの上スワイプが常に iOS に届くようにします</string>
     <string name="settings_nav_bar_off">非表示。画面下端からのスワイプで再表示されることがあります</string>
+    <string name="location_access">Android の位置情報の権限</string>
+    <string name="location_allowed">許可済み。ゲスト側でもアプリごとに許可が必要です。</string>
+    <string name="location_denied">未許可。マップで現在地を使うには、ここをタップし「権限 → 位置情報」で iDroid の使用中のみ許可してください。</string>
     <string name="settings_camera">iPhone のカメラ</string>
     <string name="settings_camera_detail">カメラが不要なときはオフにすると、メモリと GPU の使用量を抑えられます。次回の iOS 起動時に反映されます。</string>
+    <string name="camera_permission_off">Android の iDroid 設定でカメラを許可してください。</string>
+    <string name="camera_wide">超広角を優先</string>
+    <string name="camera_wide_detail">次に iPhone の背面カメラを開くときに最も広い画角を使います。iOS のズーム表示は変わりません。</string>
     <string name="settings_pip">ピクチャーインピクチャー</string>
     <string name="settings_pip_on">Android のホームに戻ったとき、%1$s を小窓で表示します</string>
+    <string name="stop_on_remove">履歴から削除すると iOS を終了</string>
+    <string name="stop_on_remove_detail">Android の履歴から iPhone を削除するとセッションが終了し、未保存の内容が失われる場合があります。ホームに戻るだけなら実行は続きます。</string>
     <string name="settings_pip_off">Android のホームに戻ったとき、%1$s をバックグラウンドに移行します</string>
     <string name="settings_watch_charger">Watch を充電器に載せる</string>
     <string name="settings_watch_charger_on">この端末に合わせて充電し、放置するとナイトスタンドモードを表示します</string>
@@ -207,10 +227,19 @@
     <string name="settings_delete_system_delete">削除</string>
     <string name="settings_delete_system_done">システムを削除しました（%1$s を解放）</string>
     <string name="settings_delete_system_failed">システムを完全には削除できませんでした。</string>
+    <string name="settings_delete_system_installing">アプリをインストール中です。完了してからもう一度お試しください。</string>
+    <string name="settings_shutdown_all">すべてのインスタンスをシャットダウン</string>
+    <string name="settings_shutdown_all_detail">実行中のすべての iDroid システムを停止し、アプリを終了してメモリを解放します</string>
+    <string name="settings_shutdown_all_confirm">すべてのインスタンスをシャットダウンしますか？</string>
+    <string name="settings_shutdown_all_confirm_detail">実行中のすべての iDroid システムが停止し、アプリが閉じます。インストール済みのアプリとデータは残ります。</string>
+    <string name="settings_shutdown_all_action">シャットダウン</string>
     <string name="settings_mac_touch">macOS のタッチ入力</string>
     <string name="settings_mac_touchscreen">ネイティブタッチスクリーン</string>
     <string name="settings_mac_trackpad">トラックパッド</string>
     <string name="settings_mac_touch_external">macOS を外部ディスプレイに表示しているときは、この端末がトラックパッドになります。</string>
+    <string name="settings_mac_keyboard_button">フローティングキーボードボタン</string>
+    <string name="settings_mac_keyboard_button_detail">右下に ⌨ ボタンを表示します。オフにしても上部バーからキーボードを開けます。</string>
+    <string name="mac_bar_handle_desc">Mac コントロールバーを開く</string>
     <string name="settings_refresh">リフレッシュレート</string>
     <string name="settings_refresh_auto">自動</string>
     <string name="settings_refresh_auto_detail">自動：この画面のリフレッシュレートに合わせて描画します</string>
@@ -226,8 +255,12 @@
     <string name="settings_turnip_sysmem">Sysmem フォールバック</string>
     <string name="settings_feedback">問題を報告</string>
     <string name="settings_feedback_detail">GitHub でバグ報告・質問・アイデアを投稿</string>
+    <string name="feedback_prefill">以下の情報を入力してバグ報告を開く</string>
+    <string name="feedback_chooser">端末情報を共有せずに GitHub で選択</string>
     <string name="settings_logs">ログを共有</string>
     <string name="settings_logs_detail">iOS、GPU、セットアップのログを ZIP ファイルにまとめます</string>
+    <string name="logs_text">ログをテキストで表示</string>
+    <string name="logs_text_detail">ZIP をアップロードできない場合に端末情報とログの抜粋を確認できます。共有前に個人情報を削除してください。</string>
     <string name="logs_collecting">ログを収集中…</string>
     <string name="logs_failed">ログを収集できませんでした：%1$s</string>
     <string name="settings_about">このアプリについて</string>
@@ -262,7 +295,7 @@
     <string name="diag_none">このアプリセッションでのローカル起動記録はありません。</string>
     <string name="diag_ended">終了</string>
     <string name="diag_host">空きメモリ  %1$d / %2$d MiB\nAndroid サーマル状態  %3$s</string>
-    <string name="diag_boot">起動経過時間  %1$s\nプロセス開始  %2$s\nパネル接続  %3$s\n初回フレーム検出  %4$s\nホーム準備完了信号  %5$s\n要求された描画方式  %9$s\n\n最終フレームからの経過  %6$s\n直近のサンプル  %7$s fps（%8$s 前）\n\nパネル表示中のみ計測されます。静止画面では更新が 0 になることがあります。</string>
+    <string name="diag_boot">起動経過時間  %1$s\nプロセス開始  %2$s\nパネル接続  %3$s\n初回フレーム検出  %4$s\nホーム準備完了信号  %5$s\n要求された描画方式  %9$s\n\n最終フレームからの経過  %6$s\n直近のサンプル  %7$s fps（%8$s 前）\nAndroid のリフレッシュ レート  %10$s Hz\n\nパネル表示中のみ計測されます。静止画面では更新が 0 になることがあります。</string>
     <string-array name="diag_heat"><item>正常</item><item>軽度</item><item>中度</item><item>重度</item><item>危険</item><item>緊急</item><item>シャットダウン</item></string-array>
 
     <string name="exit_title">直近のゲスト異常終了</string>

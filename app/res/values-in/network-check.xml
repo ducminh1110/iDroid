@@ -1,0 +1,30 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="net_lan">Jaringan lokal</string>
+    <string name="net_lan_on">Diizinkan · Kelola akses di Pengaturan Android</string>
+    <string name="net_lan_off">Izinkan aplikasi sistem tamu terhubung ke perangkat di jaringan lokal Anda</string>
+    <string name="net_check">Diagnostik jaringan</string>
+    <string name="net_check_detail">Periksa konektivitas Android serta DNS dan HTTPS sistem tamu</string>
+    <string name="net_host">Android · %s</string>
+    <string name="net_validated">Internet terverifikasi</string>
+    <string name="net_unverified">Internet belum terverifikasi</string>
+    <string name="net_unknown">Status tidak diketahui</string>
+    <string name="net_offline">Tidak ada jaringan aktif</string>
+    <string name="net_consent">Jaringan sistem tamu belum diuji. Jalankan pemeriksaan di dalam %1$s? Ini akan memeriksa antarmuka, menguji resolusi DNS example.com, dan mengirim permintaan HTTPS HEAD ke https://example.com/ tanpa cookie, kredensial, atau file. Situs tersebut dapat melihat alamat IP publik Anda.</string>
+    <string name="net_run">Jalankan pemeriksaan</string>
+    <string name="net_not_running">Sistem tamu belum diuji. Mulai sistem yang dipilih lalu coba lagi.</string>
+    <string name="net_unavailable">Tidak ada hasil dari sistem tamu. Pastikan sistem tamu menjalankan versi helper iDroid yang sesuai.</string>
+    <string name="net_in_progress">Memeriksa %s…</string>
+    <string name="net_busy">Pemeriksaan sebelumnya masih berjalan di %s. Coba lagi nanti.</string>
+    <string name="net_previous">Pemeriksaan sebelumnya\n\n%s</string>
+    <string name="net_report">%1$s · example.com\nAntarmuka (en0 IPv4) · %2$s\nDNS · %3$s\nHTTPS · %4$s</string>
+    <string name="net_ok">Berhasil</string>
+    <string name="net_failed">Gagal</string>
+    <string name="net_timeout">Waktu habis</string>
+    <string name="net_skipped">Tidak diuji</string>
+    <string name="net_http">Terhubung, server mengembalikan status selain 2xx</string>
+    <string name="net_tls">Kesalahan TLS atau sertifikat</string>
+    <string name="net_context">VPN · %1$s\nDNS Pribadi · %2$s</string>
+    <string name="net_enabled">Aktif</string>
+    <string name="net_disabled">Nonaktif</string>
+</resources>

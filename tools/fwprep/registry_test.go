@@ -107,6 +107,8 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 		{name: "version 2 without a retained tree", stamp: "2\n", hasBattery: true},
 		{name: "version 3 without a retained tree", stamp: "3\n", hasBattery: true},
 		{name: "version 4 without a retained tree", stamp: "4\n", hasBattery: true, motion: []string{"accel", "gyro", "compass"}},
+		{name: "version 7 without a retained tree", stamp: "7\n", hasBattery: true,
+			motion: []string{"accel", "gyro", "compass", "devicemotion", "orientation"}},
 		{name: "version 6 without a retained tree", stamp: "6\n", hasBattery: true,
 			motion: []string{"accel", "gyro", "compass", "devicemotion", "orientation"}},
 	} {
@@ -299,9 +301,8 @@ func TestMotionServicesAreThePhonesAlone(t *testing.T) {
 	}
 }
 
-// A panel lit from behind has its backlight's driver, with the product's range from the
-// tree; one whose pixels light themselves (the phone's) has none.
-func TestBacklightDriverIsTheLitPanelsAlone(t *testing.T) {
+// Both the LCD driver and the phone's virtual slider use the product's range.
+func TestBacklightControl(t *testing.T) {
 	tree := func(model string, lit bool) *dtNode {
 		light := &dtNode{props: []dtProp{{name: "name", value: []byte("backlight\x00")},
 			{name: "LmaxProduct", value: u32(500 << 16)}, {name: "LmidProduct", value: u32(140 << 16)},
@@ -326,8 +327,11 @@ func TestBacklightDriverIsTheLitPanelsAlone(t *testing.T) {
 		}
 		return nil
 	}
-	if d := find(buildRegistry(tree("iPhone14,7", false), false)); d != nil {
-		t.Error("phone: a backlight driver")
+	if d := find(buildRegistry(tree("iPhone14,7", false), false)); d == nil {
+		t.Error("phone: missing virtual brightness control")
+	}
+	if d := find(buildRegistry(tree("Watch6,1", false), false)); d != nil {
+		t.Error("watch: unexpected brightness control")
 	}
 	d := find(buildRegistry(tree("iPad14,1", true), false))
 	if d == nil {
@@ -619,4 +623,19 @@ func TestFramebufferHasOneLayer(t *testing.T) {
 func readRegistryBytes(b []byte) (value, error) {
 	r := registryReader{data: b[4:]}
 	return r.value(0)
+}
+
+func TestMigrateBacklightControl(t *testing.T) {
+	node := nodeValue(&regNode{name: "backlight", props: vDict{{"LmaxProduct", vData(u32(500 << 16))}}})
+	next := &ids{42}
+	addBacklightControl(node, next)
+	addBacklightControl(node, next)
+	_, children, _ := registryNodes(node)
+	if len(children) != 1 {
+		t.Fatalf("got %d controls", len(children))
+	}
+	driver, _, _ := registryNodes(children[0])
+	if id, _ := driver.get("id"); id != vNum(42) {
+		t.Errorf("driver ID %v", id)
+	}
 }

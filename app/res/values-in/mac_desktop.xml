@@ -1,0 +1,91 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="mac_desktop_title">Desktop di komputer</string>
+    <string name="mac_desktop_summary_off">Gunakan macOS layar penuh di komputer melalui scrcpy atau layar eksternal</string>
+    <string name="mac_desktop_summary_on">Siap · %1$s</string>
+    <string name="mac_desktop_summary_connected">Layar terhubung · %1$s</string>
+
+    <string name="mac_desktop_status_heading">Pemeriksaan lingkungan</string>
+    <string name="mac_desktop_check_android">Android &amp; input UHID</string>
+    <string name="mac_desktop_check_android_uhid">Android %1$s (API %2$d): layar virtual + mouse &amp; keyboard UHID didukung</string>
+    <string name="mac_desktop_check_android_mirror">Android %1$s (API %2$d): disarankan Pencerminan + UHID atau Layar Eksternal (perlu Android 15+ untuk mouse UHID di layar virtual)</string>
+    <string name="mac_desktop_check_android_sdk">Android %1$s (API %2$d): mode Layar Virtual (SDK) atau Layar Eksternal (perlu Android 11+ untuk UHID &amp; audio)</string>
+    <string name="mac_desktop_check_android_mirror_sdk">Android %1$s (API %2$d): mode Pencerminan (SDK) atau Layar Eksternal (perlu Android 10+ untuk layar virtual, Android 11+ untuk UHID &amp; audio)</string>
+    <string name="mac_desktop_check_dev">Opsi pengembang</string>
+    <string name="mac_desktop_check_dev_on">Aktif</string>
+    <string name="mac_desktop_check_dev_off">Nonaktif: aktifkan di Tentang ponsel (ketuk Nomor build 7 kali) untuk menggunakan ADB dan scrcpy</string>
+    <string name="mac_desktop_check_adb">Debugging USB</string>
+    <string name="mac_desktop_check_adb_on">Aktif</string>
+    <string name="mac_desktop_check_adb_off">Nonaktif: aktifkan Debugging USB di Opsi pengembang agar scrcpy dapat terhubung dari komputer</string>
+    <string name="mac_desktop_check_display">Layar eksternal</string>
+    <string name="mac_desktop_check_display_found">Terhubung: %1$s</string>
+    <string name="mac_desktop_check_display_none">Belum ada yang terhubung. Sambungkan USB-C HDMI/DP atau jalankan scrcpy di komputer Anda</string>
+
+    <string name="mac_desktop_setup_heading">Penyiapan komputer (scrcpy)</string>
+    <string name="mac_desktop_setup_body">Instal scrcpy (disarankan v3.3 atau lebih baru) dan ADB di komputer Anda, lalu hubungkan ponsel melalui USB atau ADB nirkabel. Aktifkan Desktop di komputer atau ketuk Mulai sebelum menjalankan perintah resolusi khusus. Pilih OS komputer Anda di kanan atas kotak perintah:</string>
+    <string name="mac_desktop_setup_install_label">Instal scrcpy</string>
+    <string name="mac_desktop_setup_linux_note">Jika distribusi Linux Anda menyertakan scrcpy versi lama (&lt; 3.3), unduh rilis terbaru dari GitHub.</string>
+    <string name="mac_desktop_setup_releases">Buka Rilis scrcpy</string>
+    <string name="mac_desktop_setup_done">Sudah menginstal scrcpy</string>
+    <string name="mac_desktop_setup_reopen">Panduan penyiapan komputer</string>
+    <string name="mac_desktop_setup_reopen_detail">Petunjuk instalasi scrcpy &amp; ADB (ketuk untuk melihat lagi)</string>
+
+    <string name="mac_desktop_launch_heading">Peluncuran &amp; perintah</string>
+    <string name="mac_desktop_launch_cmd_label">Perintah peluncuran</string>
+    <string name="mac_desktop_launch_tip_macos">Menggunakan Option kanan sebagai tombol pintasan scrcpy agar Cmd, Ctrl, dan Option kiri diteruskan ke macOS. Jika scrcpy mendeteksi beberapa perangkat ADB (misalnya USB + nirkabel), tambahkan -d (USB) atau -e (nirkabel).</string>
+    <string name="mac_desktop_launch_tip_pc">Menggunakan Ctrl kanan sebagai tombol pintasan scrcpy agar Ctrl, Alt, dan Super/Win diteruskan ke macOS. Jika scrcpy mendeteksi beberapa perangkat ADB (misalnya USB + nirkabel), tambahkan -d (USB) atau -e (nirkabel).</string>
+    <string name="mac_desktop_launch_external_note">Hubungkan monitor USB-C HDMI/DP Anda atau aktifkan DeX / mode desktop, lalu ketuk Mulai. macOS akan otomatis beralih ke layar eksternal dan mengubah layar ponsel ini menjadi trackpad.</string>
+    <string name="mac_desktop_copy">Salin</string>
+    <string name="mac_desktop_copied">Disalin</string>
+    <string name="mac_desktop_share">Bagikan</string>
+    <string name="mac_desktop_share_title">Bagikan perintah scrcpy</string>
+    <string name="mac_desktop_start">Mulai</string>
+    <string name="mac_desktop_restarting">Memulai ulang macOS…</string>
+
+    <string name="mac_desktop_options_heading">Layar &amp; input</string>
+    <string name="mac_desktop_enable">Aktifkan Desktop di komputer</string>
+    <string name="mac_desktop_enable_on">Menggunakan preferensi resolusi dan input di bawah ini saat macOS dimulai</string>
+    <string name="mac_desktop_enable_off">Nonaktif: menggunakan ukuran layar bawaan atau ukuran layar eksternal</string>
+    <string name="mac_desktop_resolution">Resolusi &amp; rasio aspek</string>
+    <string name="mac_desktop_resolution_auto_detail">Otomatis · menyesuaikan layar target (%1$s)</string>
+    <string name="mac_desktop_resolution_custom_detail">Khusus · %1$s</string>
+    <string name="mac_desktop_custom_title">Resolusi khusus</string>
+    <string name="mac_desktop_custom_hint">Piksel lanskap (lebar 640–3840, tinggi 480–2560, dibulatkan ke angka genap)</string>
+    <string name="mac_desktop_custom_width">Lebar (px)</string>
+    <string name="mac_desktop_custom_height">Tinggi (px)</string>
+
+    <string name="mac_desktop_mode">Mode koneksi</string>
+    <string name="mac_desktop_mode_virtual_uhid">Layar Virtual + UHID</string>
+    <string name="mac_desktop_mode_virtual_uhid_desc">Jendela komputer layar penuh dengan rasio aspek presisi serta keyboard &amp; mouse UHID perangkat keras (Android 15+)</string>
+    <string name="mac_desktop_mode_mirror_uhid">Pencerminan + UHID</string>
+    <string name="mac_desktop_mode_mirror_uhid_desc">Keyboard &amp; mouse UHID penuh di Android 11–14 (mematikan layar ponsel)</string>
+    <string name="mac_desktop_mode_virtual_sdk">Layar Virtual (SDK)</string>
+    <string name="mac_desktop_mode_virtual_sdk_desc">Jendela komputer virtual dengan mouse &amp; keyboard SDK (Android 10–14)</string>
+    <string name="mac_desktop_mode_mirror_sdk">Pencerminan (SDK)</string>
+    <string name="mac_desktop_mode_mirror_sdk_desc">Pencerminan layar mode kompatibilitas dengan input SDK untuk Android 8.0–9</string>
+    <string name="mac_desktop_mode_external">Layar Eksternal / DeX</string>
+    <string name="mac_desktop_mode_external_desc">Langsung lewat USB-C HDMI/DP, DeX, atau layar desktop pengembang tanpa scrcpy</string>
+
+    <string name="mac_desktop_swap_alt_cmd">Tukar Alt ↔ Cmd</string>
+    <string name="mac_desktop_swap_alt_cmd_on">Alt berfungsi sebagai Command (⌘) dan Meta/Win berfungsi sebagai Option (⌥), praktis untuk keyboard Windows/Linux</string>
+    <string name="mac_desktop_swap_alt_cmd_off">Pemetaan standar: Alt → Option (⌥), Meta/Win/Cmd → Command (⌘)</string>
+    <string name="mac_desktop_natural_scroll">Gulir alami</string>
+    <string name="mac_desktop_natural_scroll_on">Arah gulir mengikuti gerakan jari pada trackpad</string>
+    <string name="mac_desktop_natural_scroll_off">Arah gulir standar roda mouse komputer</string>
+    <string name="mac_desktop_hide_overlay">Sembunyikan tombol keyboard di layar</string>
+    <string name="mac_desktop_hide_overlay_on">Menyembunyikan tombol ⌨ mengambang saat keyboard fisik terhubung</string>
+    <string name="mac_desktop_hide_overlay_off">Tetap menampilkan tombol ⌨ mengambang di layar jika diaktifkan di Pengaturan</string>
+    <string name="mac_desktop_forward_audio">Teruskan audio ke komputer</string>
+    <string name="mac_desktop_forward_audio_on">Mengirim suara macOS lewat scrcpy ke speaker komputer Anda</string>
+    <string name="mac_desktop_forward_audio_off">Tetap memutar suara di ponsel (--no-audio)</string>
+    <string name="mac_desktop_turn_screen_off">Matikan layar ponsel</string>
+    <string name="mac_desktop_turn_screen_off_on">Mematikan layar ponsel selama pencerminan (--turn-screen-off)</string>
+    <string name="mac_desktop_turn_screen_off_off">Membiarkan layar ponsel tetap menyala selama pencerminan</string>
+    <string name="mac_desktop_footer">Resolusi dan rasio aspek berlaku saat macOS dimulai atau dimulai ulang.</string>
+
+    <string name="mac_desktop_restart_title">Mulai ulang macOS pada %1$s?</string>
+    <string name="mac_desktop_restart_body">macOS saat ini berjalan pada %1$s. Mulai ulang sekarang agar resolusi dan rasio aspek baru berlaku?</string>
+    <string name="mac_desktop_restart_body_unknown">macOS sudah berjalan dari sesi sebelumnya. Mulai ulang sekarang agar %1$s berlaku?</string>
+    <string name="mac_desktop_restart_now">Mulai ulang &amp; buka</string>
+    <string name="mac_desktop_open_without_restart">Buka sesi saat ini</string>
+</resources>

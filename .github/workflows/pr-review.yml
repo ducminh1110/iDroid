@@ -1,6 +1,7 @@
 # Reviews every pull request with Codex, in three stages (requirement, approach, code), and
 # publishes one advisory review signed "iDroid Bot" with a verdict label (codex-review:pass,
-# :changes, :clarify, or :error when the run itself failed). The rules it reviews by are
+# :changes, :clarify, :evidence when all that is missing is a device run or a screenshot, or
+# :error when the run itself failed). The rules it reviews by are
 # .github/prompts/codex-pr-review.md; .github/scripts/pr-review.cjs finds the pull requests,
 # checks the model's answer and publishes it.
 #

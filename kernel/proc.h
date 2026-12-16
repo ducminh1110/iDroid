@@ -25,6 +25,11 @@ void* shared_slot(const char* name, size_t size);
 std::atomic<uint32_t>* events_word();
 bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status);
 
+// Resolves `guest_path` to its canonical guest path (falling back to `guest_path` if resolution
+// fails), opens and holds the executable for csops, and stores path, comm, and image under the
+// process table lock. Writes the stored path to `canonical_out` when non-null.
+void record_exec_image(const char* guest_path, char* canonical_out, size_t canonical_cap);
+
 // Replaces this process's guest image with `path` and enters it (dyld). The strings are
 // copied before the old image goes. Used by the first process, posix_spawn's child and
 // execve.
@@ -40,8 +45,12 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a);
 trap::Sys fork();
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a);
 trap::Sys kill(trap::Ctx& c, const uint64_t* a);
+// proc_info(PROC_INFO_CALL_TERMINATE)'s action: send SIGKILL to a guest process (the
+// memorystatus clean-process path) and wake its parent's child-event waiters.
+// Returns 0 or a Darwin errno.
+int terminate_process(int32_t pid);
 trap::Sys getppid();
-// The guest path of a process's executable (false: no such process).
+// The canonical guest path of a process's executable (false: no such process).
 bool path_of(int32_t pid, char* out, size_t cap);
 // The file a process's executable was mapped from at exec. XNU ties a process's code
 // signature to that file (its vnode), not to whatever its path names later: an app
@@ -82,6 +91,14 @@ int32_t memorystatus_level();
 bool host_mem_available_bytes(uint64_t* out);
 // True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
 bool is_protected_daemon(const char* path);
+// True for restartable background widget/poster/wallpaper .appex extensions that may be
+// shed early under ZRAM swap pressure (12-35% MemAvailable) without disrupting interactive
+// extensions such as Share.appex or Folder.appex.
+bool is_early_shed_appex(const char* path);
+// Whether tier-0 early-shed .appex extensions should be shed given /proc/meminfo counters
+// and the current live early-shed .appex count (accounts for Android ZRAM swap pressure).
+bool should_shed_tier0(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
+                       int tier0_appex_count);
 // Finds children of this process that died without saying so (see proc.cpp). Returns
 // whether it has children that run.
 bool poll_children();
@@ -90,6 +107,33 @@ int host_pids(int32_t* out, int cap);
 inline constexpr int kMaxProcs = 512;
 // Snapshot the live guest PIDs for proc_listpids(PROC_ALL_PIDS).
 int guest_pids(int32_t (&out)[kMaxProcs]);
+// Snapshot live guest PIDs matching a proc_listpids filter (ALL/PGRP/UID/RUID/PPID).
+int filter_pids(int type, uint32_t arg, int32_t (&out)[kMaxProcs]);
+
+struct Memory {
+  uint64_t size, resident, peak, anon, file, swap, locked, csw;
+  uint64_t footprint() const { return anon + swap; }
+};
+// Sum of non-PROT_NONE mappings within the guest address range (excludes ikernel's reservation).
+uint64_t guest_vsize(int host_pid);
+bool memory(int host_pid, Memory& out, bool want_vsize = false);
+struct DiskIO {
+  uint64_t read, written;
+};
+DiskIO disk_io(int host_pid);
+
+// Track the process-wide virtual working directory in the shared process table for cross-process queries.
+void set_cwd(const char* guest_cwd);
+bool cwd_of(int32_t pid, char* out, size_t cap);
+
+bool coalition_of_pid(int32_t pid, uint64_t (&ids)[2]);
+struct CoalitionEntry {
+  uint64_t id;
+  uint32_t type;
+  uint32_t tasks;
+};
+int list_coalitions(int type, bool own_only, uint32_t euid, CoalitionEntry* out, int max_out);
+int coalition_pids(uint64_t cid, bool own_only, uint32_t euid, int32_t* out, int max_out, bool* exists_any = nullptr);
 
 struct Transfers {
   std::atomic<uint64_t> reads, writes, read_bytes, written_bytes;
@@ -114,6 +158,7 @@ uint64_t start_abstime_of(int32_t pid);
 // This process's credentials (XNU keeps them per process, across fork and exec).
 struct Cred {
   uint32_t ruid, euid, svuid, rgid, egid, svgid;
+  bool sugid = false;  // issetugid(): a set-ID exec or inherited tainted process
 };
 // The calling thread's: the process's, unless the thread has assumed another identity
 // (settid, pthread_setugid_np), which then is what it acts as.
@@ -152,6 +197,9 @@ bool sandboxed(int32_t pid);
 // The sandbox data container path of a process (empty if uncontainerized).
 void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);
+// Per-task dyld_all_image_infos for SET_DYLD_IMAGES and TASK_DYLD_INFO.
+bool update_dyld_info(uint64_t addr, uint64_t size);
+bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size);
 // A targeted sandbox container extension takes effect only when the recipient consumes it.
 void issue_container(int32_t pid, const char* path);
 void consume_container(const char* path);

@@ -35,4 +35,20 @@ typedef NS_ENUM(NSUInteger, MTLDeviceLocation) {
 	MTLDeviceLocationUnspecified = NSUIntegerMax,
 };
 
+// iOS 27 Metal names used by the Dec 15 reims-vgpu bundle (mirroring src/RgfxSdkCompat.h for
+// builds on the iOS 26 SDK).
+#if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED < 270000
+typedef NSInteger MTLTensorPlaneType;
+typedef NSInteger MTLForwardProgressUsage;
+@class MTLTensorBufferAttachments;
+
+@interface MTLComputePipelineDescriptor (RgfxIOSSdkCompat)
+@property(nonatomic) MTLForwardProgressUsage forwardProgressUsage;
+@end
+
+@interface MTLTextureViewDescriptor (RgfxIOSSdkCompat)
+@property(nonatomic) float minLOD;
+@end
+#endif
+
 #endif

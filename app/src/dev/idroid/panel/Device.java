@@ -144,6 +144,18 @@ enum Device {
         return new File(home, "root/sbin/launchd").exists();
     }
 
+    /** Resolve the same physical panel for the settings preview and both guest renderers. */
+    static PhoneDisplay phoneDisplay(Context c, int points, int quality) {
+        android.hardware.display.DisplayManager dm = c.getSystemService(android.hardware.display.DisplayManager.class);
+        android.view.Display d = dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+        android.view.Display.Mode mode = d == null ? null : d.getMode();
+        int w = mode == null ? 0 : mode.getPhysicalWidth();
+        int h = mode == null ? 0 : mode.getPhysicalHeight();
+        android.os.PowerManager power = c.getSystemService(android.os.PowerManager.class);
+        return new PhoneDisplay(points, quality, power != null && power.isPowerSaveMode(),
+                Math.min(w, h), Math.max(w, h));
+    }
+
     /** Target display metrics {widthPixels, heightPixels, densityDpi} for macOS. */
     @SuppressWarnings("deprecation")
     static int[] macTargetDisplayMetrics(Context c) {

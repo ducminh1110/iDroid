@@ -69,8 +69,9 @@ static void checkNetwork(void) {
                    ((struct sockaddr_in *)answer->ai_addr)->sin_addr.s_addr;
       if (answer) freeaddrinfo(answer);
       if (NSProcessInfo.processInfo.systemUptime - start >= 10) { finish('T'); return; }
-      if (!found) { finish('-'); return; }
-      write(fd, "+", 1);
+      // URLSession can resolve through Network.framework even when libc fails.
+      // 'D' keeps HTTPS pending. Older helpers ended the report with '-' instead.
+      write(fd, found ? "+" : "D", 1);
       NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
       config.HTTPCookieStorage = nil;
       config.HTTPShouldSetCookies = NO;

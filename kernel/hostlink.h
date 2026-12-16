@@ -1,20 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // The host's end of the device's panel. The phone has a display and a touch sensor wired
-// to the SoC; here both end at a TCP socket on the loopback interface, where host programs
-// (the Android app showing the screen, a tool beside it) take the frames the framebuffer
-// presents and send the touches the digitizer reports.
+// to the SoC; here both end at a socket, where host programs take the frames the framebuffer
+// presents and send the touches the digitizer reports. The Android app's is a Unix socket
+// in its private directory (--panel-socket), which only the app's own processes can reach:
+// any program on the phone can connect to a TCP port on the loopback interface and so read
+// the screen and touch it (#1521). A tool beside a shell's boot (tools/panel.py) uses TCP on
+// 127.0.0.1 (--panel-port, 27042 by default; the app's boots pass 0, none).
 //
 // Server to client, 16-byte headers:
 //   a frame: u32 'IDFB', u32 width, u32 height, u32 sequence, then width * height * 4
 //     bytes of RGBA (sent when the picture is not the one sent last);
-//   the panel's power: u32 'IDPW', u32 on, u32 refresh rate, u32 0 (off: the screen is dark
+//   the panel's power: u32 'IDPW', u32 on, u32 refresh rate, u32 slider + 1
+//     (0: unavailable, otherwise 1..65537. Off: the screen is dark
 //     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
 //     is what the client's screen should refresh at: 0 from a server that does not say);
 //   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
 //     4 device motion, 5 orientation), u32 microseconds between the samples iOS wants of it,
 //     0: none (sensor off), u32 0. Sent when it changes and, for the sensors that are on, to
 //     a client that connects.
+//   a hardware cursor image: u32 'IDCB', u32 width, u32 height, u32 sequence, then
+//     width * height * 4 bytes of RGBA8888 (sent when the cursor pixels change);
+//   a hardware cursor position: u32 'IDCP', u32 (x_i16 | y_i16 << 16),
+//     u32 (w_u16 | h_u16 << 16), u32 ((visible ? 0x80000000 : 0) | panel_w | (panel_h << 16))
+//     in framebuffer pixels (sent immediately without the CPU scanout frame rate cap).
 // Client to server, 20 bytes each but 'IDDM':
 //   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
 //     f32 y (0..1 across the panel, origin top left);
@@ -46,17 +55,20 @@
 //     gravity, as the accelerometer's), u32 0;
 //   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
-//     no use for. With u32 0, every picture again.
+//     no use for. With u32 0, every picture again;
+//   hardware cursor layer opt-in: u32 'IDCU', u32 enable (1: send 'IDCB'/'IDCP' cursor
+//     packets to this client, 0: omit them), then zeros. Clients that never send 'IDCU'
+//     do not receive cursor packets.
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
 //
-// The speaker ends at a second socket, on the port after the panel's. The audio driver in
-// the guest (guest/audio) writes what the audio server mixes for the built-in speaker to
-// /dev/idroid-audio: 16 bytes that say what the samples are (u32 'IDAU', u32 sample rate,
-// u32 channels, u32 bits per sample), then interleaved PCM, one write per IO cycle while
-// there is sound. The process that opens the device (audiomxd) serves the socket: a client
-// gets the 16 bytes, then the samples as they are played. One that does not keep up loses
-// whole cycles, never part of one.
+// The speaker ends at a second socket: --audio-socket, and on TCP the port after the
+// panel's. The audio driver in the guest (guest/audio) writes what the audio server mixes
+// for the built-in speaker to /dev/idroid-audio: 16 bytes that say what the samples are
+// (u32 'IDAU', u32 sample rate, u32 channels, u32 bits per sample), then interleaved PCM,
+// one write per IO cycle while there is sound. The process that opens the device
+// (audiomxd) serves the socket: a client gets the 16 bytes, then the samples as they are
+// played. One that does not keep up loses whole cycles, never part of one.
 //
 // The battery's fuel gauge uses a Unix socket in the Android app's private directory.
 // The host's battery (Android's BatteryManager) is the phone's. The client writes one 40-byte
@@ -90,6 +102,8 @@ namespace idroid::hostlink {
 
 inline constexpr int kDefaultPort = 27042;
 extern int g_port;        // --panel-port; 0: no socket
+extern const char* g_panel_socket;  // --panel-socket: the panel's Unix socket, or nullptr
+extern const char* g_audio_socket;  // --audio-socket: the speaker's Unix socket, or nullptr
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
 // The motion sensors, by their number in 'IDSR' and 'IDSN'.
@@ -157,6 +171,7 @@ struct TorchSession {
 
 // The panel is switched on or off (it starts on).
 void power(bool on);
+void brightness(uint32_t slider);
 
 // How often iOS wants a motion sensor's samples (microseconds between them, 0: none).
 void sensor_interval(Sensor sensor, uint32_t us);
@@ -176,6 +191,9 @@ void set_scanout(bool (*lock)(Picture*), void (*unlock)());
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
 // that takes those too reads it.
 void changed(bool shown_by_host = false);
+void cursor_image(uint32_t width, uint32_t height, const uint8_t* rgba);
+void cursor_pos(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t panel_w, uint32_t panel_h,
+                bool visible);
 
 // Opens the speaker (kAudioDevice in devfs): the descriptor the guest writes to, with
 // O_CLOEXEC if asked. Writes never wait. -1 with errno on failure.
@@ -187,6 +205,11 @@ int audio_open(bool cloexec);
 // changes. The app reads them from a socket beside the root (g_volume_socket).
 inline constexpr char kVolumeDevice[] = "/dev/idroid-volume";
 inline constexpr uint32_t kVolumeMagic = 0x4C564449;  // 'IDVL'
+// The same record, marked: the level kept while the app was away, sent to a link that comes
+// back. The app answers whose volume is newer before it reads one, and a marked record is
+// that answer's replay, to drop when the phone's was changed outside. A level of iOS's own
+// is never marked.
+inline constexpr uint32_t kVolumeReplayMagic = 0x52564449;  // 'IDVR'
 extern const char* g_volume_socket;
 int volume_open(bool cloexec);
 void volume_before_fork();

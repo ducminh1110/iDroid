@@ -6,8 +6,10 @@
 // plus short-buffer, unknown-flavor, retired-thread, and invalid-kobject error handling.
 //   scripts/test-host.sh
 #include <pthread.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -54,6 +56,10 @@ int protect(uint64_t, uint64_t, int) { return 0; }
 int deallocate(uint64_t, uint64_t) { return 0; }
 bool write_held(uint64_t) { return false; }
 uint64_t mapped_bytes() { return 0; }
+int reclaim_allocate(uint32_t, uint32_t, uint64_t*, uint64_t*) { return 4; }
+int reclaim_flush(uint32_t, uint64_t*, uint64_t*) { return 4; }
+int reclaim_resize(uint32_t, uint64_t*, uint64_t*) { return 4; }
+int reclaim_query(uint64_t*, uint64_t*) { return 4; }
 }  // namespace vm
 
 namespace ipc {
@@ -72,13 +78,31 @@ uint64_t eventlink_associate(uint32_t, uint8_t) { return 0; }
 int registered_get(int, int, uint32_t*) { return 4; }
 int registered_set(int, int, uint32_t) { return 0; }
 int port_deallocate(uint32_t) { return 0; }
+static int port_destroy_calls = 0;
+static int port_destroy_task = -1;
+static uint32_t port_destroy_name = 0;
+static int32_t port_destroy_pid = -1;
+static int port_destroy_rc = 0;
+int port_destroy(int task, uint32_t name, int32_t expected_pid) {
+  ++port_destroy_calls;
+  port_destroy_task = task;
+  port_destroy_name = name;
+  port_destroy_pid = expected_pid;
+  return port_destroy_rc;
+}
 int port_get_refs(int, uint32_t, uint32_t, uint32_t*) { return 4; }
 int port_get_context(uint32_t, uint64_t*) { return 4; }
 int port_set_context(uint32_t, uint64_t) { return 0; }
 mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }
 uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
+static uint32_t owned_thread;
+uint64_t kobject_key(uint32_t name, mig::Kobj kind) {
+  return name && name == owned_thread && kind == mig::Kobj::kThread ? 1 : 0;
+}
 void processor_set_counts(uint32_t& tasks, uint32_t& threads) { tasks = 1; threads = 1; }
 bool port_space_basic_info(int, uint32_t& table_size, uint32_t& inuse) { table_size = 0; inuse = 0; return false; }
+void set_reclaim_buffer(uint64_t, uint64_t) {}
+bool get_reclaim_buffer(int, uint64_t*, uint64_t*) { return false; }
 }  // namespace ipc
 
 namespace proc {
@@ -86,8 +110,9 @@ int32_t self_pid() { return getpid(); }
 void stay_if_ending() {}
 int32_t asid_of_pid(int32_t) { return 100000; }
 bool cred_of_pid(int32_t, Cred*) { return false; }
+bool dyld_info_of_pid(int32_t, uint64_t*, uint64_t*) { return false; }
 Cred& cred() { static Cred c{}; return c; }
-int32_t host_pid_of(int32_t) { return -1; }
+int32_t host_pid_of(int32_t p) { return p == getpid() ? getpid() : -1; }
 int task_of_pid(int32_t) { return -1; }
 int32_t memorystatus_level() { return 0; }
 bool host_mem_available_bytes(uint64_t*) { return false; }
@@ -107,6 +132,7 @@ int vm_copy(uint64_t, uint64_t, uint64_t) { return 4; }
 Ledger ledger_of(uint64_t) { return Ledger::kNone; }
 int logical_prot(uint64_t, int p) { return p; }
 bool cow_fault(uint64_t) { return false; }
+bool prepare_write(uint64_t, uint64_t) { return false; }
 bool region(uint64_t, Region*) { return false; }
 }  // namespace memobj
 
@@ -124,6 +150,12 @@ void dump_state() {}
 
 namespace trap {
 void dispatch(Ctx&, int) {}
+void task_counters(int, uint8_t (&)[96], bool) {}
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!vm::range_in_guest(dst, n)) return false;
+  iovec local{const_cast<void*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
+  return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
 int translate_signal(int s) { return s; }
 bool deliver_signal(int, const siginfo_t*, ucontext_t*) { return false; }
 int32_t audit_auid_of(int32_t) { return -1; }
@@ -312,6 +344,16 @@ int main() {
         "peer basic CPU time range");
   check(pbi[5] == 1 && (pbi[6] == 1 || pbi[6] == 3) && pbi[8] == 0, "peer basic running/waiting");
 
+  ReplyView sched{};
+  check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 10, 5, 8, &sched) &&
+        sched.ret == kKernInvalidArgument, "timeshare requires a live local send right");
+  ipc::owned_thread = PeerState::kPort;
+  check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 10, 32, 8, &sched) &&
+        sched.ret == kKernSuccess && sched.count == 5 && sched.words[0] == 63 && sched.words[1] == 31 &&
+        sched.words[2] == 31 && !sched.words[3] && sched.words[4] == ~0u, "peer timeshare defaults");
+  check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 10, 4, 8, &sched) &&
+        sched.ret == kKernInvalidArgument, "timeshare short count rejected");
+
   ReplyView pidr{};
   check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 4, 6, 8, &pidr), "peer identifier parsed");
   check(pidr.ret == kKernSuccess && pidr.count == 6, "peer identifier KERN_SUCCESS count 6");
@@ -360,6 +402,83 @@ int main() {
   ReplyView pgone{};
   check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 3, 10, 8, &pgone), "retired peer reply parsed");
   check(pgone.ret == kKernInvalidArgument, "retired peer returns KERN_INVALID_ARGUMENT");
+  check(call_thread_info(PeerState::kPort, mig::Kobj::kThread, 10, 5, 8, &sched) &&
+        sched.ret == kKernInvalidArgument, "retired peer timeshare rejected");
+
+  // 4b. mach_port_destroy (MIG 3205) wire validation, kobject checks, and argument forwarding.
+  {
+    auto call_port_destroy = [](mig::Kobj kind, uint64_t kdata, int32_t kpid, uint32_t bits,
+                                uint32_t name, uint32_t payload_bytes, uint32_t* rsize_out,
+                                uint32_t* rid_out, int32_t* ret_out) {
+      uint8_t body[24] = {0, 0, 0, 0, 1, 0, 0, 0};
+      uint32_t hdr_len = 8;
+      if (bits & 0x80000000u) {
+        memset(body, 0, sizeof body);
+        static const uint8_t kNdr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
+        memcpy(body + 4, kNdr, 8);  // 0 descriptors + NDR
+        memcpy(body + 12, &name, 4);
+        hdr_len = 12;
+      } else {
+        memcpy(body + 8, &name, 4);
+      }
+      mig::Request rq{};
+      rq.bits = bits;
+      rq.size = 24 + hdr_len + payload_bytes;
+      rq.remote = 0x103;
+      rq.local = 0x2003;
+      rq.id = 3205;  // MIG_mach_port_destroy
+      rq.body = body;
+      rq.kobj_data = kdata;
+      rq.kobj_pid = kpid;
+      if (!mig::parse(rq)) return false;
+      trap::Ctx ctx{};
+      uint8_t reply[128] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      if (rsize < 36) return false;
+      *rsize_out = rsize;
+      memcpy(rid_out, reply + 20, 4);
+      memcpy(ret_out, reply + 32, 4);
+      return true;
+    };
+
+    uint32_t rsize = 0, rid = 0;
+    int32_t ret = -1;
+    ipc::port_destroy_calls = 0;
+    ipc::port_destroy_rc = 0;
+    check(call_port_destroy(mig::Kobj::kTask, 3, 4242, 0, 0x1503, 4, &rsize, &rid, &ret) &&
+              rsize == 36 && rid == 3305 && ret == kKernSuccess &&
+              ipc::port_destroy_calls == 1 && ipc::port_destroy_task == 3 &&
+              ipc::port_destroy_name == 0x1503 && ipc::port_destroy_pid == 4242,
+          "mach_port_destroy forwards task, name, and pid and returns 36-byte reply");
+
+    ipc::port_destroy_rc = 15;  // KERN_INVALID_NAME
+    check(call_port_destroy(mig::Kobj::kTask, 3, 4242, 0, 0x9903, 4, &rsize, &rid, &ret) &&
+              rsize == 36 && rid == 3305 && ret == 15 && ipc::port_destroy_calls == 2,
+          "mach_port_destroy propagates KERN_INVALID_NAME");
+
+    ipc::port_destroy_rc = 0;
+    int before = ipc::port_destroy_calls;
+    check(call_port_destroy(mig::Kobj::kTask, 3, 4242, 0x80000000u, 0x1503, 4, &rsize, &rid, &ret) &&
+              ret == -304 && ipc::port_destroy_calls == before,
+          "mach_port_destroy rejects complex request with MIG_BAD_ARGUMENTS");
+    check(call_port_destroy(mig::Kobj::kTask, 3, 4242, 0, 0x1503, 0, &rsize, &rid, &ret) &&
+              ret == -304 && ipc::port_destroy_calls == before,
+          "mach_port_destroy rejects truncated request with MIG_BAD_ARGUMENTS");
+    check(call_port_destroy(mig::Kobj::kTask, 3, 4242, 0, 0x1503, 8, &rsize, &rid, &ret) &&
+              ret == -304 && ipc::port_destroy_calls == before,
+          "mach_port_destroy rejects oversized request with MIG_BAD_ARGUMENTS");
+    check(call_port_destroy(mig::Kobj::kHost, 0, -1, 0, 0x1503, 4, &rsize, &rid, &ret) &&
+              ret == 16 && ipc::port_destroy_calls == before,
+          "mach_port_destroy rejects non-task kobject with KERN_INVALID_TASK");
+    check(call_port_destroy(mig::Kobj::kTaskName, 3, 4242, 0, 0x1503, 4, &rsize, &rid, &ret) &&
+              ret == kKernInvalidArgument && ipc::port_destroy_calls == before,
+          "mach_port_destroy rejects task_name port via MIG kobject filter");
+    check(call_port_destroy(mig::Kobj::kTaskInfo, 3, 4242, 0, 0x1503, 4, &rsize, &rid, &ret) &&
+              ret == -303 && ipc::port_destroy_calls == before,
+          "mach_port_destroy rejects task_info port via MIG kobject filter");
+  }
 
   // 5. Error paths: short buffers, unknown flavor, invalid kobject, unknown port, short request.
   ReplyView err{};
@@ -377,6 +496,187 @@ int main() {
         "unknown port rejected");
   check(call_thread_info(kSelfPort, mig::Kobj::kThread, 3, 10, 4, &err) && err.ret == kKernInvalidArgument,
         "truncated request rejected");
+
+  // 6. THREAD_IDENTIFIER_INFO reports tsd + dispatchqueue_offset once bsdthread_register sets it,
+  // guest_signals_on_exec resets it, and POLICY_RR_INFO (11) / POLICY_FIFO_INFO (12) return
+  // KERN_INVALID_POLICY (28) on timeshare threads after validating buffer count.
+  {
+    const uint64_t saved_tsd = self->tsd;
+    self->tsd = 0x16fe00000ull;
+    set_dispatchqueue_offset(0xa0ull);
+    ReplyView rdq{};
+    check(call_thread_info(kSelfPort, mig::Kobj::kThread, 4, 6, 8, &rdq) && rdq.ret == kKernSuccess,
+          "THREAD_IDENTIFIER_INFO with dispatchqueue_offset succeeds");
+    uint64_t id_words[3] = {};
+    memcpy(id_words, rdq.words, sizeof id_words);
+    check(id_words[1] == 0x16fe00000ull && id_words[2] == 0x16fe000a0ull,
+          "THREAD_IDENTIFIER_INFO populates dispatch_qaddr = tsd + dispatchqueue_offset");
+    guest_signals_on_exec(nullptr);
+    ReplyView rdq0{};
+    check(call_thread_info(kSelfPort, mig::Kobj::kThread, 4, 6, 8, &rdq0) && rdq0.ret == kKernSuccess,
+          "THREAD_IDENTIFIER_INFO after guest_signals_on_exec succeeds");
+    memcpy(id_words, rdq0.words, sizeof id_words);
+    check(id_words[2] == 0, "guest_signals_on_exec resets dispatchqueue_offset to 0");
+    self->tsd = saved_tsd;
+
+    ReplyView rrr_short{}, rrr{}, rfifo_short{}, rfifo{};
+    check(call_thread_info(kSelfPort, mig::Kobj::kThread, 11, 4, 8, &rrr_short) &&
+              rrr_short.ret == kKernInvalidArgument,
+          "POLICY_RR_INFO short buffer returns KERN_INVALID_ARGUMENT");
+    check(call_thread_info(kSelfPort, mig::Kobj::kThread, 11, 5, 8, &rrr) && rrr.ret == 28,
+          "POLICY_RR_INFO on timeshare thread returns KERN_INVALID_POLICY");
+    check(call_thread_info(kSelfPort, mig::Kobj::kThread, 12, 3, 8, &rfifo_short) &&
+              rfifo_short.ret == kKernInvalidArgument,
+          "POLICY_FIFO_INFO short buffer returns KERN_INVALID_ARGUMENT");
+    check(call_thread_info(kSelfPort, mig::Kobj::kThread, 12, 4, 8, &rfifo) && rfifo.ret == 28,
+          "POLICY_FIFO_INFO on timeshare thread returns KERN_INVALID_POLICY");
+
+    uint32_t exc[4] = {1, 2, 3, 4}, exc_cnt = 4;
+    check(thread_get_state_port(kSelfPort, 7, exc, &exc_cnt) == 0 && exc_cnt == 4 &&
+              exc[0] == 0 && exc[1] == 0 && exc[2] == 0 && exc[3] == 0,
+          "ARM_EXCEPTION_STATE64 answers 4 zero words");
+  }
+
+  // 7. task_info (MIG 3405) exact and short capacities for flavors 7, 14, 19, 24, 28.
+  {
+    auto call_task_info = [](int32_t fl, uint32_t cnt, int32_t* ret_out, uint32_t* cnt_out, uint32_t* first_word) {
+      uint8_t body[16] = {0, 0, 0, 0, 1, 0, 0, 0};
+      memcpy(body + 8, &fl, 4);
+      memcpy(body + 12, &cnt, 4);
+      mig::Request rq{};
+      rq.size = 40;
+      rq.remote = 0x103;
+      rq.local = 0x2003;
+      rq.id = 3405;  // MIG_task_info_from_user
+      rq.kobj_pid = getpid();
+      rq.body = body;
+      if (!mig::parse(rq)) return false;
+      trap::Ctx ctx{};
+      uint8_t reply[512] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, mig::Kobj::kTask, rq, reply, sizeof reply, &rsize, &notifier);
+      memcpy(ret_out, reply + 32, 4);
+      if (*ret_out == 0) {
+        memcpy(cnt_out, reply + 36, 4);
+        if (first_word) memcpy(first_word, reply + 40, 4);
+      }
+      return true;
+    };
+    int32_t tret = -1;
+    uint32_t tcnt = 0, tw0 = 0;
+    check(call_task_info(7, 7, &tret, &tcnt, nullptr) && tret == kKernInvalidArgument,
+          "TASK_KERNELMEMORY_INFO (7) rejects short 7-word buffer");
+    check(call_task_info(7, 8, &tret, &tcnt, nullptr) && tret == kKernSuccess && tcnt == 8,
+          "TASK_KERNELMEMORY_INFO (7) returns 8 words");
+    check(call_task_info(14, 16, &tret, &tcnt, nullptr) && tret == kKernInvalidArgument,
+          "obsolete TASK_SCHED_INFO (14) returns KERN_INVALID_ARGUMENT");
+    check(call_task_info(19, 15, &tret, &tcnt, nullptr) && tret == kKernInvalidArgument,
+          "TASK_EXTMOD_INFO (19) rejects short 15-word buffer");
+    check(call_task_info(19, 16, &tret, &tcnt, nullptr) && tret == kKernSuccess && tcnt == 16,
+          "TASK_EXTMOD_INFO (19) returns 16 words");
+    check(call_task_info(24, 16, &tret, &tcnt, nullptr) && tret == 46 /*KERN_NOT_SUPPORTED*/,
+          "obsolete TASK_TRACE_MEMORY_INFO (24) returns KERN_NOT_SUPPORTED");
+    check(call_task_info(28, 1, &tret, &tcnt, &tw0) && tret == kKernSuccess && tcnt == 1 && tw0 == 0x3u,
+          "TASK_FLAGS_INFO (28) returns TF_LP64 | TF_64B_DATA");
+  }
+
+  // 8. Staged mach_vm_read_overwrite (4808) / vm_read_overwrite (3809) and verified x18 TSD fault recovery.
+  {
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+    uint64_t gbase = 0;
+    for (int step = 0; step < 256; ++step) {
+      uint64_t cand = vm::kGuestLo + static_cast<uint64_t>(step) * 0x8000ull;
+      void* mp = mmap(reinterpret_cast<void*>(cand), 0x8000, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+      if (mp == reinterpret_cast<void*>(cand)) {
+        // Leave the second 16 KiB page unmapped to test cross-page partial reads deterministically.
+        munmap(reinterpret_cast<void*>(cand + 0x4000), 0x4000);
+        gbase = cand;
+        break;
+      }
+      if (mp != MAP_FAILED) munmap(mp, 0x8000);
+    }
+    check(gbase != 0, "reserve guest page pair for mach_vm_read_overwrite and TSD tests");
+    if (gbase != 0) {
+      auto run_read_overwrite = [](uint32_t mig_id, uint64_t src_addr, uint64_t sz, uint64_t dst_addr,
+                                   int32_t* ret_out, uint64_t* outsize_out) {
+        uint8_t body[32] = {0, 0, 0, 0, 1, 0, 0, 0};
+        memcpy(body + 8, &src_addr, 8);
+        memcpy(body + 16, &sz, 8);
+        memcpy(body + 24, &dst_addr, 8);
+        mig::Request rq{};
+        rq.size = 24 + sizeof body;
+        rq.remote = 0x103;
+        rq.local = 0x2003;
+        rq.id = mig_id;
+        rq.body = body;
+        if (!mig::parse(rq)) return false;
+        trap::Ctx ctx{};
+        uint8_t reply[128] = {};
+        uint32_t rsize = 0;
+        uint64_t notifier = 0;
+        mig::serve(ctx, mig::Kobj::kTask, rq, reply, sizeof reply, &rsize, &notifier);
+        memcpy(ret_out, reply + 32, 4);
+        if (*ret_out == 0 && outsize_out) memcpy(outsize_out, reply + 36, 8);
+        return true;
+      };
+
+      const char kSrcText[16] = "vm_read_ok_1234";
+      int32_t ret = -1;
+      uint64_t outsize = 0;
+      check(run_read_overwrite(4808, reinterpret_cast<uint64_t>(kSrcText), sizeof kSrcText, gbase + 256, &ret, &outsize) &&
+                ret == kKernSuccess && outsize == sizeof kSrcText &&
+                memcmp(reinterpret_cast<void*>(gbase + 256), kSrcText, sizeof kSrcText) == 0,
+            "mach_vm_read_overwrite copies bytes into guest buffer");
+
+      // Overlapping same-task range: dst = src + 4 must copy the original pre-write bytes cleanly.
+      memcpy(reinterpret_cast<void*>(gbase + 512), "0123456789abcdef", 16);
+      check(run_read_overwrite(3809, gbase + 512, 16, gbase + 516, &ret, &outsize) &&
+                ret == kKernSuccess && outsize == 16 &&
+                memcmp(reinterpret_cast<void*>(gbase + 516), "0123456789abcdef", 16) == 0,
+            "vm_read_overwrite stages overlapping same-task range without aliasing");
+
+      // Source spanning [mapped tail, unmapped next page) must fail without modifying sentinel dst.
+      memcpy(reinterpret_cast<void*>(gbase + 0x4000 - 8), "TAILBYTE", 8);
+      memset(reinterpret_cast<void*>(gbase + 1024), 0xa5, 32);
+      check(run_read_overwrite(4808, gbase + 0x4000 - 8, 16, gbase + 1024, &ret, nullptr) &&
+                ret == 1 /*KERN_INVALID_ADDRESS*/,
+            "mach_vm_read_overwrite across unmapped boundary returns KERN_INVALID_ADDRESS");
+      bool untouched = true;
+      for (int i = 0; i < 32; ++i)
+        if (reinterpret_cast<const uint8_t*>(gbase + 1024)[i] != 0xa5) untouched = false;
+      check(untouched, "failed partial mach_vm_read_overwrite leaves destination sentinel untouched");
+
+      // Verified TSD fault recovery vs unrelated null store with x18 == 0.
+      auto* code = reinterpret_cast<uint32_t*>(gbase + 2048);
+      code[0] = 0xAA1203E8u;  // mov x8, x18 (rewritten mrs x8, tpidrro_el0)
+      code[1] = 0x927DF108u;  // and x8, x8, #-8
+      code[2] = 0xF9401D00u;  // ldr x0, [x8, #0x38]
+      ucontext_t uc{};
+      uc.uc_mcontext.pc = gbase + 2048 + 8;
+      uc.uc_mcontext.regs[18] = 0;
+      uc.uc_mcontext.regs[8] = 0;
+      check(try_heal_zero_x18_tsd_fault(&uc, 0x38, 0x16fe00003ull) &&
+                uc.uc_mcontext.regs[18] == 0x16fe00003ull &&
+                uc.uc_mcontext.regs[8] == 0x16fe00000ull,
+            "try_heal_zero_x18_tsd_fault heals verified rewritten TPIDRRO_EL0 sequence");
+
+      code[4] = 0xD2800000u;  // movz x0, #0
+      code[5] = 0xF9000001u;  // str x1, [x0]
+      ucontext_t uc_null{};
+      uc_null.uc_mcontext.pc = gbase + 2048 + 20;
+      uc_null.uc_mcontext.regs[18] = 0;
+      uc_null.uc_mcontext.regs[0] = 0;
+      check(!try_heal_zero_x18_tsd_fault(&uc_null, 0, 0x16fe00003ull) &&
+                uc_null.uc_mcontext.regs[18] == 0 && uc_null.uc_mcontext.regs[0] == 0,
+            "try_heal_zero_x18_tsd_fault rejects unrelated null store when x18 is cleared");
+
+      munmap(reinterpret_cast<void*>(gbase), 0x4000);
+    }
+  }
 
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;

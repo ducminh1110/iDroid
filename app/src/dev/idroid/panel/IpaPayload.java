@@ -1,13 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.idroid.panel;
 
+import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.RandomAccessFile;
+import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.w3c.dom.Document;
@@ -219,6 +232,258 @@ final class IpaPayload {
         int width = 1 << power;
         long value = unsigned(data, pos + 1, width);
         next[0] = pos + 1 + width;
+        return value;
+    }
+
+    private static final long EOCD_SIG = 0x06054b50L;
+    private static final long ZIP64_EOCD_LOCATOR_SIG = 0x07064b50L;
+    private static final long ZIP64_EOCD_SIG = 0x06064b50L;
+    private static final long CD_HEADER_SIG = 0x02014b50L;
+    private static final int UNIX_CREATOR_OS = 3;
+    private static final int UNIX_FILE_TYPE_MASK = 0170000;
+    private static final int UNIX_SYMLINK_MODE = 0120000;
+    private static final int MAX_SYMLINK_NAME_BYTES = 4096;
+
+    /** Per-entry ZIP central-directory symlink flags keyed by archive entry name. */
+    static final class Symlinks {
+        static final Symlinks EMPTY = new Symlinks(Collections.<String, Deque<Boolean>>emptyMap());
+        private final Map<String, Deque<Boolean>> byName;
+
+        Symlinks(Map<String, Deque<Boolean>> byName) {
+            this.byName = byName;
+        }
+
+        boolean isEmpty() {
+            return byName.isEmpty();
+        }
+
+        boolean nextIsSymlink(String name) {
+            Deque<Boolean> flags = byName.get(name);
+            return flags != null && !flags.isEmpty() && flags.removeFirst();
+        }
+
+        Set<String> names() {
+            Set<String> out = new HashSet<>();
+            for (Map.Entry<String, Deque<Boolean>> e : byName.entrySet()) {
+                if (e.getValue().contains(Boolean.TRUE)) out.add(e.getKey());
+            }
+            return out;
+        }
+    }
+
+    private static final class EntryOrder {
+        final long localOffset;
+        final int cdIndex;
+        final boolean symlink;
+
+        EntryOrder(long localOffset, int cdIndex, boolean symlink) {
+            this.localOffset = localOffset;
+            this.cdIndex = cdIndex;
+            this.symlink = symlink;
+        }
+    }
+
+    /**
+     * Reads ZIP central-directory UNIX symlink flags ({@code S_IFLNK}) per archive entry occurrence.
+     * {@link java.util.zip.ZipInputStream} exposes only local file headers, which omit external
+     * file attributes needed to distinguish symlinks from regular files.
+     */
+    static Symlinks readSymlinks(File zipFile) {
+        if (zipFile == null) return Symlinks.EMPTY;
+        try (RandomAccessFile raf = new RandomAccessFile(zipFile, "r")) {
+            long len = raf.length();
+            if (len < 22) return Symlinks.EMPTY;
+            int tailLen = (int) Math.min(len, 22L + 65535L);
+            long tailStart = len - tailLen;
+            byte[] tail = new byte[tailLen];
+            raf.seek(tailStart);
+            raf.readFully(tail);
+
+            int eocd = -1;
+            for (int i = tailLen - 22; i >= 0; i--) {
+                if (le32(tail, i) == EOCD_SIG && i + 22 + le16(tail, i + 20) == tailLen) {
+                    eocd = i;
+                    break;
+                }
+            }
+            if (eocd < 0) return Symlinks.EMPTY;
+
+            int entries16 = le16(tail, eocd + 10);
+            long cdSize = le32(tail, eocd + 12);
+            long cdOffset = le32(tail, eocd + 16);
+            if (entries16 == 0xffff || cdSize == 0xffffffffL || cdOffset == 0xffffffffL) {
+                long locPos = tailStart + eocd - 20;
+                if (locPos < 0) return Symlinks.EMPTY;
+                byte[] loc = new byte[20];
+                raf.seek(locPos);
+                raf.readFully(loc);
+                if (le32(loc, 0) != ZIP64_EOCD_LOCATOR_SIG) return Symlinks.EMPTY;
+                long zip64Offset = le64(loc, 8);
+                if (zip64Offset < 0 || zip64Offset > len - 56) return Symlinks.EMPTY;
+                byte[] z64 = new byte[56];
+                raf.seek(zip64Offset);
+                raf.readFully(z64);
+                if (le32(z64, 0) != ZIP64_EOCD_SIG) return Symlinks.EMPTY;
+                cdSize = le64(z64, 40);
+                cdOffset = le64(z64, 48);
+            }
+            if (cdOffset < 0 || cdSize <= 0 || cdOffset > len || cdSize > len - cdOffset) {
+                return Symlinks.EMPTY;
+            }
+
+            // Pass 1: find all names that appear as UNIX symlinks at least once.
+            Set<String> symlinkNames = new HashSet<>();
+            raf.seek(cdOffset);
+            InputStream pass1 = new BufferedInputStream(Channels.newInputStream(raf.getChannel()), 1 << 16);
+            byte[] hdr = new byte[46];
+            long consumed = 0;
+            while (consumed + 46 <= cdSize) {
+                if (!readExact(pass1, hdr, 46) || le32(hdr, 0) != CD_HEADER_SIG) break;
+                int verMadeBy = le16(hdr, 4);
+                int nameLen = le16(hdr, 28);
+                int extraLen = le16(hdr, 30);
+                int commentLen = le16(hdr, 32);
+                long extAttrs = le32(hdr, 38);
+                long entryBytes = 46L + nameLen + extraLen + commentLen;
+                if (consumed + entryBytes > cdSize) break;
+                boolean symlink = (verMadeBy >>> 8) == UNIX_CREATOR_OS
+                        && (((extAttrs >>> 16) & UNIX_FILE_TYPE_MASK) == UNIX_SYMLINK_MODE);
+                if (symlink && nameLen > 0 && nameLen <= MAX_SYMLINK_NAME_BYTES) {
+                    byte[] nameBytes = new byte[nameLen];
+                    if (!readExact(pass1, nameBytes, nameLen)) break;
+                    symlinkNames.add(new String(nameBytes, StandardCharsets.UTF_8));
+                    if (!skipExact(pass1, (long) extraLen + commentLen)) break;
+                } else {
+                    if (!skipExact(pass1, (long) nameLen + extraLen + commentLen)) break;
+                }
+                consumed += entryBytes;
+            }
+            if (symlinkNames.isEmpty()) return Symlinks.EMPTY;
+
+            // Pass 2: record per-occurrence types in stream order for symlinkNames (handles mixed duplicates).
+            Map<String, List<EntryOrder>> occurrences = new HashMap<>();
+            raf.seek(cdOffset);
+            try (BufferedInputStream pass2 = new BufferedInputStream(Channels.newInputStream(raf.getChannel()), 1 << 16)) {
+                consumed = 0;
+                int cdIndex = 0;
+                while (consumed + 46 <= cdSize) {
+                    if (!readExact(pass2, hdr, 46) || le32(hdr, 0) != CD_HEADER_SIG) break;
+                    int verMadeBy = le16(hdr, 4);
+                    int nameLen = le16(hdr, 28);
+                    int extraLen = le16(hdr, 30);
+                    int commentLen = le16(hdr, 32);
+                    long extAttrs = le32(hdr, 38);
+                    long localOffset = le32(hdr, 42);
+                    long entryBytes = 46L + nameLen + extraLen + commentLen;
+                    if (consumed + entryBytes > cdSize) break;
+                    if (nameLen > 0 && nameLen <= MAX_SYMLINK_NAME_BYTES) {
+                        byte[] nameBytes = new byte[nameLen];
+                        if (!readExact(pass2, nameBytes, nameLen)) break;
+                        String name = new String(nameBytes, StandardCharsets.UTF_8);
+                        if (symlinkNames.contains(name)) {
+                            boolean symlink = (verMadeBy >>> 8) == UNIX_CREATOR_OS
+                                    && (((extAttrs >>> 16) & UNIX_FILE_TYPE_MASK) == UNIX_SYMLINK_MODE);
+                            List<EntryOrder> list = occurrences.get(name);
+                            if (list == null) {
+                                list = new ArrayList<>();
+                                occurrences.put(name, list);
+                            }
+                            list.add(new EntryOrder(localOffset, cdIndex, symlink));
+                        }
+                        if (!skipExact(pass2, (long) extraLen + commentLen)) break;
+                    } else {
+                        if (!skipExact(pass2, (long) nameLen + extraLen + commentLen)) break;
+                    }
+                    consumed += entryBytes;
+                    cdIndex++;
+                }
+            }
+
+            Map<String, Deque<Boolean>> byName = new HashMap<>();
+            Comparator<EntryOrder> byStreamOrder = new Comparator<EntryOrder>() {
+                @Override public int compare(EntryOrder a, EntryOrder b) {
+                    int c = Long.compare(a.localOffset, b.localOffset);
+                    return c != 0 ? c : Integer.compare(a.cdIndex, b.cdIndex);
+                }
+            };
+            for (Map.Entry<String, List<EntryOrder>> e : occurrences.entrySet()) {
+                List<EntryOrder> list = e.getValue();
+                if (list.size() > 1) Collections.sort(list, byStreamOrder);
+                Deque<Boolean> flags = new ArrayDeque<>(list.size());
+                for (EntryOrder item : list) flags.addLast(item.symlink);
+                byName.put(e.getKey(), flags);
+            }
+            return new Symlinks(byName);
+        } catch (IOException | RuntimeException unavailable) {
+            return Symlinks.EMPTY;
+        }
+    }
+
+    /**
+     * Checks that a symlink target is a non-empty relative path whose lexically normalized
+     * destination stays strictly inside the owning {@code .app} bundle (or {@code payloadRoot} if
+     * the link is not inside a top-level {@code .app}).
+     */
+    static boolean symlinkTargetSafe(File payloadRoot, File linkFile, String rawTarget) {
+        if (payloadRoot == null || linkFile == null || rawTarget == null
+                || rawTarget.isEmpty() || rawTarget.indexOf('\0') >= 0 || rawTarget.startsWith("/")) {
+            return false;
+        }
+        File parent = linkFile.getParentFile();
+        if (parent == null) return false;
+        Path root = payloadRoot.toPath().toAbsolutePath().normalize();
+        Path parentPath = parent.toPath().toAbsolutePath().normalize();
+        Path linkPath = linkFile.toPath().toAbsolutePath().normalize();
+        if (!parentPath.startsWith(root) || !linkPath.startsWith(root) || linkPath.equals(root)) {
+            return false;
+        }
+        Path relLink = root.relativize(linkPath);
+        Path boundary = relLink.getNameCount() >= 2 && relLink.getName(0).toString().endsWith(".app")
+                ? root.resolve(relLink.getName(0))
+                : root;
+        Path resolved = parentPath.resolve(rawTarget).normalize();
+        return resolved.startsWith(boundary) && !resolved.equals(boundary);
+    }
+
+    private static boolean readExact(InputStream in, byte[] dst, int len) throws IOException {
+        int off = 0;
+        while (off < len) {
+            int n = in.read(dst, off, len - off);
+            if (n < 0) return false;
+            off += n;
+        }
+        return true;
+    }
+
+    private static boolean skipExact(InputStream in, long bytes) throws IOException {
+        long left = bytes;
+        while (left > 0) {
+            long skipped = in.skip(left);
+            if (skipped > 0) {
+                left -= skipped;
+            } else if (in.read() < 0) {
+                return false;
+            } else {
+                left--;
+            }
+        }
+        return true;
+    }
+
+    private static int le16(byte[] b, int off) {
+        return (b[off] & 0xff) | ((b[off + 1] & 0xff) << 8);
+    }
+
+    private static long le32(byte[] b, int off) {
+        return (b[off] & 0xffL)
+                | ((b[off + 1] & 0xffL) << 8)
+                | ((b[off + 2] & 0xffL) << 16)
+                | ((b[off + 3] & 0xffL) << 24);
+    }
+
+    private static long le64(byte[] b, int off) {
+        long value = 0;
+        for (int i = 0; i < 8; i++) value |= (b[off + i] & 0xffL) << (i * 8);
         return value;
     }
 

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import plistlib
 import posixpath
+import re
 import stat
 import struct
 import sys
@@ -100,10 +101,14 @@ def check_executable(stream, size):
         previous_end = start + length
 
 
+def member_name(path):
+    return re.sub(r"^(?:\./)+", "", path)
+
+
 def preflight(archive):
     apps = set()
     for path in archive.namelist():
-        parts = path.split("/", 2)
+        parts = member_name(path).split("/", 2)
         if len(parts) == 3 and parts[0] == "Payload" and parts[1].endswith(".app") and not parts[1].startswith("._"):
             apps.add(parts[1])
     if len(apps) != 1:
@@ -113,11 +118,12 @@ def preflight(archive):
     # Retain ZipInfo for reading while matching the extractor's treatment of ./.
     members = {}
     for entry in archive.infolist():
-        if entry.is_dir() or not entry.filename.startswith(root):
+        name = member_name(entry.filename)
+        if entry.is_dir() or not name.startswith(root):
             continue
         if ".." in entry.filename.split("/"):
             fail("invalid app member path")
-        path = posixpath.normpath(entry.filename)
+        path = posixpath.normpath(name)
         if path in members:
             fail(f"ambiguous app member: {path}")
         members[path] = entry

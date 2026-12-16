@@ -5,8 +5,10 @@
 #   scripts/triage-log.sh ikernel.log
 # Kinds: guest crashes (a fault or a breakpoint: the guest's own code), aborts with a reason
 # (the guest gave up and said why), library messages (uncaught exceptions, libc's abort text),
-# host signal observations (the sender is unknown), and faults that were only reported (os_fault_with_payload: often the cause of a
-# crash that follows).
+# host signal observations (the sender is unknown), faults that were only reported
+# (os_fault_with_payload: often the cause of a crash that follows), and - for a screen that
+# stays empty or frozen without any crash - the display and GPU's own lines, memory pressure
+# (jetsam), and the links that did not come up.
 set -e
 L="${1:?usage: scripts/triage-log.sh ikernel.log}"
 [ -f "$L" ] && [ -r "$L" ] || { echo "cannot read log: $L" >&2; exit 1; }
@@ -36,9 +38,38 @@ grep -aE 'ended without notice: host signal' "$L" | grep -avE 'host signal 9$' |
 section "faults only reported (os_fault_with_payload)"
 grep -aE '^ikernel: os_fault_with_payload' "$L" | sed -E 's/^ikernel: os_fault_with_payload //' | count 15
 
+section "display and GPU (empty or frozen screen, no crash)"
+# A white or black screen often ends nothing: the window server falls back to the CPU,
+# the GPU's host is missing, or an app is shed before it draws. These are its lines.
+grep -aE '^ikernel: .*the window server stays on the CPU$' "$L" |
+  sed -E 's/^ikernel: //' | count 10
+grep -aE "^ikernel: --gpu .*(no host there|the host gave no device|not a socket)" "$L" |
+  sed -E 's/^ikernel: //' | count 10
+grep -aE "^ikernel: the GPU's host at .* is gone" "$L" |
+  sed -E 's/^ikernel: //' | count 5
+grep -aE "^ikernel: no thread for the display's swaps" "$L" |
+  sed -E 's/^ikernel: //' | count 5
+grep -aE "^ikernel: IOSurface .*no surface RAM here" "$L" |
+  sed -E 's/^ikernel: //' | count 5
+
+section "memory pressure (jetsam) and reboots"
+grep -aE '^ikernel: jetsam: pid ' "$L" | sed -E 's/^ikernel: jetsam: //' | count 10
+grep -aE '^ikernel: reboot\(' "$L" | sed -E 's/^ikernel: //' | count 5
+
+section "firmware and links that did not come up"
+grep -aE '^ikernel: cannot load .*: errno [0-9]+$' "$L" | sed -E 's/^ikernel: //' | count 10
+grep -aE '^ikernel: (no IOKit registry at|out of memory entries|fatal:)' "$L" |
+  sed -E 's/^ikernel: //' | count 10
+grep -aE '^ikernel: (panel|audio|volume|torch|battery) link: ' "$L" |
+  sed -E 's/^ikernel: //' | count 10
+
 section "totals"
 printf 'crashes %s  aborts %s  host SIGKILL reports %s  reported faults %s\n' \
   "$(grep -acE '^ikernel: guest [a-z]+ .*pc 0x' "$L" || true)" \
   "$(grep -acE '^ikernel: abort_with_payload' "$L" || true)" \
   "$(grep -acE 'ended without notice: host signal 9$' "$L" || true)" \
   "$(grep -acE '^ikernel: os_fault_with_payload' "$L" || true)"
+printf 'CPU-only window server %s  jetsam %s  reboots %s\n' \
+  "$(grep -acE '^ikernel: .*the window server stays on the CPU$' "$L" || true)" \
+  "$(grep -acE '^ikernel: jetsam: pid ' "$L" || true)" \
+  "$(grep -acE '^ikernel: reboot\(' "$L" || true)"

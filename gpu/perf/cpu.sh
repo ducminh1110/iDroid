@@ -39,4 +39,4 @@ d=[int(y)-int(x) for x,y in zip(t[0][1:8],t[1][1:8])]
 print('the whole phone: %.0f%% of one CPU'%((sum(d)-d[3]-d[4])/S))
 PY
 rm -f "$WHOLE" "$WHOLE.snap"
-adb shell 'echo "cpu0 max $(($(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq)/1000)) of $(($(cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq)/1000)) MHz, cpu6 max $(($(cat /sys/devices/system/cpu/cpu6/cpufreq/scaling_max_freq)/1000)) of $(($(cat /sys/devices/system/cpu/cpu6/cpufreq/cpuinfo_max_freq)/1000)) MHz; battery $(dumpsys battery | grep -a temperature | tr -dc 0-9) (tenths of a degree)"'
+adb shell 'echo "cpu0 max $(($(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq)/1000)) of $(($(cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq)/1000)) MHz, cpu6 max $(($(cat /sys/devices/system/cpu/cpu6/cpufreq/scaling_max_freq)/1000)) of $(($(cat /sys/devices/system/cpu/cpu6/cpufreq/cpuinfo_max_freq)/1000)) MHz; battery $(dumpsys battery | grep -aE "^[[:space:]]*temperature:" | tr -dc "0-9-") (tenths of a degree)"'

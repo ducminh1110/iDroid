@@ -2,6 +2,8 @@
 
 package dev.idroid.panel;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
@@ -9,10 +11,23 @@ import java.util.stream.Stream;
 
 public final class PosterCacheTest {
     private static Path cache(Path dir, String type) throws Exception {
+        return cache(dir, type.getBytes("US-ASCII"));
+    }
+
+    // A texture as PosterBoard keeps it: ASTC blocks from 16384 on, here 64 of them, the last
+    // the padding after the picture.
+    private static byte[] texture(boolean empty) {
+        ByteBuffer b = ByteBuffer.allocate(16384 + 64 * 16 + 8).order(ByteOrder.LITTLE_ENDIAN);
+        b.put(new byte[]{'A', 'A', 'P', 'L', '\r', '\n', 0x1a, '\n'}).position(16384);
+        for (int i = 0; i < 63; i++) b.putLong(0xfffffffffffffdfcL).putLong(empty || i < 40 ? 0 : 0x1234);
+        return b.array();
+    }
+
+    private static Path cache(Path dir, byte[] image) throws Exception {
         Path db = dir.resolve("id/versions/0/scratch/SnapshotCache.cachedb");
         Path resources = db.resolve("PosterSnapshotCache.bundle/SnapshotBundles/id/Snapshot.pks/Resources");
         Files.createDirectories(resources);
-        Files.write(resources.resolve("Composite.atx"), type.getBytes("US-ASCII"));
+        Files.write(resources.resolve("Composite.atx"), image);
         return db;
     }
 
@@ -50,6 +65,17 @@ public final class PosterCacheTest {
             if (!Files.exists(current) || !Files.exists(marker) || !Files.exists(retry)
                     || Files.exists(current.resolveSibling("SnapshotCache.before-png-3")))
                 throw new AssertionError("PNG remains active");
+
+            Path photo = ext.resolve("photo");
+            Path empty = cache(photo.resolve("configurations"), texture(true));
+            Path shown = cache(photo.resolve("descriptors"), texture(false));
+            PosterCache.refreshEmpty(root.toFile());
+            if (Files.exists(empty) || !Files.exists(empty.resolveSibling("SnapshotCache.empty")) || !Files.exists(shown)
+                    || !Files.exists(gallery) || !Files.exists(other) || !Files.exists(png))
+                throw new AssertionError("empty snapshots");
+            cache(photo.resolve("configurations"), texture(true));
+            PosterCache.refreshEmpty(root.toFile());
+            if (!Files.exists(empty)) throw new AssertionError("set aside twice");
         } finally {
             try (Stream<Path> paths = Files.walk(root)) {
                 for (Path path : paths.sorted(Comparator.reverseOrder()).toArray(Path[]::new)) Files.delete(path);

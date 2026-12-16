@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin DONADIEU <martindonadieu@gmail.com>
+Date: Fri, 11 Dec 2026 02:08:38 +0000
+Subject: [PATCH] The two-subpass own inputs form is Qualcomm's driver's alone
+
+The empty load subpass is a workaround for Adreno's FlexRender: it is taken where the driver is
+VK_DRIVER_ID_QUALCOMM_PROPRIETARY and nowhere else.
+
+iDroid: 905be2f (#163)
+Upstream-Status: Pending
+Signed-off-by: Martin Donadieu <martindonadieu@gmail.com>
+Signed-off-by: suiyuan <69583108+FollowVocal@users.noreply.github.com>
+Co-authored-by: suiyuan <69583108+FollowVocal@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs      | 4 ++++
+ crates/metal2vulkan-runtime/src/render_pass.rs | 2 +-
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 976aba2600a7166611c30a595286ad4bf7f5c8fb..3ad3dec0238d4622818460d36443f335ec75c0ff 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -276,6 +276,9 @@ pub(crate) struct Core {
+     /// requirements allow.
+     pub(crate) device_local: u32,
+     unified_memory: bool,
++    /// Whether the device needs the Adreno 840 FlexRender two-subpass own-inputs workaround
++    /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`).
++    pub(crate) adreno_two_subpasses: bool,
+     pub(crate) counters: Counters,
+     /// What the device's timestamps count.
+     pub(crate) ticks: Ticks,
+@@ -1195,6 +1198,7 @@ impl Device {
+             coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
+             device_local,
+             unified_memory,
++            adreno_two_subpasses: vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY,
+             counters,
+             ticks,
+             calibrated,
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 42a296fdd1664e8ac4f91939f4b2a60829e3e619..f05a31589b723458b20bef9b05bdd50dd6c2e993 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -297,7 +297,7 @@ impl Shape {
+                 .depth_stencil_resolve_attachment(resolved);
+             subpass = subpass.push_next(&mut resolve);
+         }
+-        let two_subpasses = self.two_subpasses();
++        let two_subpasses = core.adreno_two_subpasses && self.two_subpasses();
+         let active = u32::from(two_subpasses);
+         // The own inputs form's self-dependency on the drawing subpass: a barrier recorded inside
+         // it orders its colour attachment writes before its input attachment reads, by region

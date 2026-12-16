@@ -16,6 +16,7 @@ const VERDICT_LABELS = {
     pass: { name: 'codex-review:pass', color: '0e8a16', description: 'iDroid Bot: all review stages passed, no Blocker/Major findings' },
     needs_changes: { name: 'codex-review:changes', color: 'd93f0b', description: 'iDroid Bot: review requests changes' },
     needs_clarification: { name: 'codex-review:clarify', color: 'fbca04', description: 'iDroid Bot: review needs clarification' },
+    needs_evidence: { name: 'codex-review:evidence', color: 'bfd4f2', description: 'iDroid Bot: sound so far; needs a device run or a screenshot' },
     error: { name: 'codex-review:error', color: 'b60205', description: 'iDroid Bot: review run failed; re-run the workflow' },
 };
 const VERDICT_LABEL_NAMES = Object.values(VERDICT_LABELS).map(label => label.name);
@@ -279,7 +280,8 @@ function requireTexts(value, label) {
 
 function validateAssessment(value, label, allowSkipped) {
     requireObject(value, label);
-    const statuses = allowSkipped ? [...DECISIONS, 'not_reviewed'] : DECISIONS;
+    // Only the approach can be sound and still want a run or a screenshot.
+    const statuses = allowSkipped ? [...DECISIONS, 'needs_evidence', 'not_reviewed'] : DECISIONS;
     if (!statuses.includes(value.status)) throw new Error(`${label}.status is invalid`);
     requireText(value.summary, `${label}.summary`);
     requireTexts(value.evidence, `${label}.evidence`);
@@ -288,7 +290,7 @@ function validateAssessment(value, label, allowSkipped) {
         if (value.evidence.length || value.suggestions.length) {
             throw new Error(`${label}: a skipped stage cannot contain evidence or suggestions`);
         }
-    } else if (value.status !== 'needs_clarification' && value.evidence.length === 0) {
+    } else if (['pass', 'needs_changes'].includes(value.status) && value.evidence.length === 0) {
         throw new Error(`${label}: a decision requires evidence`);
     }
     if (value.status === 'needs_changes' && value.suggestions.length === 0) {
@@ -314,16 +316,27 @@ function validateResult(raw) {
     if (requirementPassed === (result.approach.status === 'not_reviewed')) {
         throw new Error('approach must be reviewed if and only if requirement passes');
     }
-    const approachPassed = requirementPassed && result.approach.status === 'pass';
-    if (approachPassed !== (result.code.status === 'reviewed')) {
-        throw new Error('code must be reviewed if and only if both preceding stages pass');
+    // Missing evidence leaves the approach sound, so the code is reviewed beside
+    // it. A question about the approach need not cost the author a round either:
+    // the code may be reviewed while it is open.
+    const codeReviewed = result.code.status === 'reviewed';
+    const approachPassed = requirementPassed && ['pass', 'needs_evidence'].includes(result.approach.status);
+    const approachOpen = requirementPassed && result.approach.status === 'needs_clarification';
+    if (approachPassed && !codeReviewed) {
+        throw new Error('code must be reviewed when the approach is sound');
     }
-    if (!approachPassed && result.code.findings.length) {
+    if (codeReviewed && !approachPassed && !approachOpen) {
+        throw new Error('code cannot be reviewed after a rejected or skipped stage');
+    }
+    if (!codeReviewed && result.code.findings.length) {
         throw new Error('A skipped code review cannot contain findings');
     }
     if ([result.requirement, result.approach].some(stage => stage.status === 'needs_clarification')
         && result.questions.length === 0) {
         throw new Error('needs_clarification requires a concrete question');
+    }
+    if (result.approach.status === 'needs_evidence' && result.questions.length === 0) {
+        throw new Error('needs_evidence requires a concrete request');
     }
 
     for (const [index, finding] of result.code.findings.entries()) {
@@ -340,8 +353,10 @@ function validateResult(raw) {
 function verdict(result) {
     const stages = [result.requirement.status, result.approach.status];
     if (stages.includes('needs_changes')) return 'needs_changes';
-    if (stages.includes('needs_clarification')) return 'needs_clarification';
+    // Code reviewed beside an open question: a blocking finding outweighs the question.
     if (result.code.findings.some(finding => BLOCKING_SEVERITIES.includes(finding.severity))) return 'needs_changes';
+    if (stages.includes('needs_clarification')) return 'needs_clarification';
+    if (stages.includes('needs_evidence')) return 'needs_evidence';
     return 'pass';
 }
 
@@ -401,10 +416,12 @@ const LABELS = {
         follow_up_commits: 'follow-up after new commits',
         requirement: 'Requirement', approach: 'Approach', code: 'Code', testing: 'Testing', questions: 'Questions',
         pass: 'Pass', needs_changes: 'Needs changes', needs_clarification: 'Needs clarification',
+        needs_evidence: 'Needs evidence',
         not_reviewed: 'Not reviewed', reviewed: 'Reviewed', evidence: 'Evidence', suggestions: 'Suggestions',
         fix: 'Suggested fix', noFindings: 'No reportable code issues found.',
         notRun: 'Not run (automation; PR code execution is prohibited).',
-        headline: { pass: '✅ All stages passed', needs_changes: '⚠️ Needs changes', needs_clarification: '❓ Needs clarification' },
+        headline: { pass: '✅ All stages passed', needs_changes: '⚠️ Needs changes', needs_clarification: '❓ Needs clarification',
+            needs_evidence: '📷 Needs a device run or a screenshot' },
         counts: items => ` (${items.join(', ')})`,
     },
     zh: {
@@ -412,10 +429,12 @@ const LABELS = {
         follow_up_commits: '新提交后的复评',
         requirement: '需求合理性', approach: '实现方向', code: '代码实现', testing: '验证情况', questions: '待澄清问题',
         pass: '通过', needs_changes: '需要调整', needs_clarification: '需要澄清',
+        needs_evidence: '需要补充验证',
         not_reviewed: '未评审', reviewed: '已评审', evidence: '依据', suggestions: '建议',
         fix: '修复建议', noFindings: '未发现可报告的代码缺陷。',
         notRun: '未运行测试（自动评审禁止执行 PR 代码）。',
-        headline: { pass: '✅ 全部通过', needs_changes: '⚠️ 需要调整', needs_clarification: '❓ 需要澄清' },
+        headline: { pass: '✅ 全部通过', needs_changes: '⚠️ 需要调整', needs_clarification: '❓ 需要澄清',
+            needs_evidence: '📷 需要真机运行或截图' },
         counts: items => `（${items.join('，')}）`,
     },
 };

@@ -20,11 +20,12 @@ import java.util.UUID;
 final class InstallJobs {
     private static final String STAMP = "[0-9]{8}-[0-9]{6}-[0-9]{3}";
     private static final String ID = STAMP + "-[0-9a-f-]{36}";
-    final File inbox;
+    final File home, inbox;
     final File shares, pendingShares;
     private final File jobs, results, transactions;
 
     InstallJobs(File home) {
+        this.home = home;
         inbox = new File(home, "root/private/var/mobile/Media/iDroidInbox");
         shares = new File(inbox.getParentFile(), "iDroidShare");
         pendingShares = new File(home, "pending-shares");
@@ -156,7 +157,8 @@ final class InstallJobs {
     static final String HELPER = "assets/share/Payload/Install.app/";
 
     static boolean bundledHelper(java.util.zip.ZipFile apk) {
-        for (String file : new String[]{"Info.plist", "Install", "PlugIns/Share.appex/Info.plist", "PlugIns/Share.appex/Share"}) {
+        for (String file : new String[]{"Info.plist", "Install", "PlugIns/Share.appex/Info.plist", "PlugIns/Share.appex/Share",
+                "PlugIns/Folder.appex/Info.plist", "PlugIns/Folder.appex/Folder"}) {
             java.util.zip.ZipEntry entry = apk.getEntry(HELPER + file);
             if (entry == null || entry.isDirectory() || entry.getSize() <= 0) return false;
         }
@@ -179,6 +181,11 @@ final class InstallJobs {
     }
 
     static File payloadFile(File staging, String name) throws IOException {
+        // A repacked IPA can mix Payload/ and ./Payload/ entries. Strip only leading
+        // current-directory components, before the containment and duplicate checks.
+        int start = 0;
+        while (name.startsWith("./", start)) start += 2;
+        name = name.substring(start);
         if (!name.startsWith("Payload/") || name.equals("Payload/")) return null;
         File root = new File(staging.getCanonicalFile(), "Payload");
         File file = new File(staging, name).getCanonicalFile();
@@ -204,6 +211,23 @@ final class InstallJobs {
     // Check in handoff order: the daemon creates the transaction before moving the inbox entry.
     private boolean published(String id) {
         return new File(inbox, id).isDirectory() || new File(transactions, id).isDirectory();
+    }
+
+    // The Android worker may be done while the guest is still registering the bundle.
+    // Check the inbox first so a claim moving into transactions cannot slip between scans.
+    boolean guestBusy() {
+        for (File dir : new File[]{inbox, transactions}) {
+            File[] entries = dir.listFiles();
+            if (entries == null) {
+                if (dir.exists()) return true;
+                continue;
+            }
+            for (File entry : entries) {
+                String name = entry.getName();
+                if (!name.startsWith(".") && !name.endsWith(".part") && entry.isDirectory()) return true;
+            }
+        }
+        return false;
     }
 
     List<Job> list() {

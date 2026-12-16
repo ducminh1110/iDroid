@@ -148,10 +148,10 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
 constexpr const char* kOwnerAttr = "user.idroid.owner";
 constexpr const char* kFlagsAttr = "user.idroid.flags";
 
-// Files on the immutable System volume or /dev never carry user.idroid.* xattrs and are
-// always owned by root (0:0) with host permissions and flags == 0. Skipping xattr queries
-// on them avoids three getxattr syscalls per stat/getattrlist during LaunchServices and
-// dyld scans.
+// Files on the immutable System volume or /dev default to root:wheel and normally carry no
+// user.idroid.* xattrs. Set-ID firmware files are the exception: extraction records their
+// APFS owner/group so exec does not collapse a nonzero setgid group to wheel. Skipping the
+// owner query for ordinary immutable paths avoids xattr syscalls during scans.
 bool is_immutable_system_path(const char* host_path) {
   if (!host_path) return false;
   if (strncmp(host_path, "/dev/", 5) == 0 || strcmp(host_path, "/dev") == 0) return true;
@@ -259,6 +259,42 @@ uint32_t default_owner(const char* host_path, int fd) {
   return 0;
 }
 
+// Whether host_path is under the installed apps' directory: at the start of the guest's path,
+// so a tree of the same names deeper down is no installed app's.
+static bool in_app_bundles(const char* host_path) {
+  static constexpr char kApps[] = "/private/var/containers/Bundle/Application/";
+  const size_t root = path::root_len() > 1 ? path::root_len() : 0;
+  return !strncmp(host_path, path::root(), root) && !strncmp(host_path + root, kApps, sizeof kApps - 1);
+}
+
+// An app runs as mobile and does not own its bundle, so iOS refuses it changes there. Only
+// mobile and only the apps' directory are asked: elsewhere a file recorded as root's here is
+// often a service's own on a device, and the full check would refuse that service.
+int app_bundle_denies(const char* host_path, uint32_t euid, uint32_t egid, bool existing) {
+  constexpr uint32_t kMobile = 501;
+  if (euid != kMobile || !in_app_bundles(host_path)) return 0;
+  struct ::stat st;
+  if (existing && lstat(host_path, &st) != 0) return 0;  // the call itself says what is missing
+  char parent[path::kMax];
+  const size_t length = static_cast<size_t>(strrchr(host_path, '/') - host_path);
+  if (length >= sizeof parent) return 0;
+  memcpy(parent, host_path, length);
+  parent[length] = 0;
+  if (stat(parent, &st) != 0) return 0;
+  apply_guest_mode(st, parent, -1);
+  const int shift = st.st_uid == euid ? 6 : st.st_gid == egid ? 3 : 0;
+  return ((st.st_mode >> shift) & 3) == 3 ? 0 : EACCES_;  // write and search
+}
+
+int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, uint32_t egid) {
+  if (!in_app_bundles(from) && !in_app_bundles(to)) return 0;  // no lookup for other renames
+  struct ::stat st;
+  // A missing source is the rename's ENOENT, whatever the destination's directory allows.
+  if (lstat(from, &st) != 0) return 0;
+  if (int e = app_bundle_denies(from, euid, egid, true)) return e;
+  return app_bundle_denies(to, euid, egid, false);
+}
+
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {
   if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   uint32_t v[2] = {uid, gid};
@@ -299,7 +335,17 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
   }
   if (!need_owner && !need_mode) return;
   if (host_path && is_immutable_system_path(host_path)) {
-    if (need_owner) st.st_uid = st.st_gid = 0;
+    if (need_owner) {
+      st.st_uid = st.st_gid = 0;
+      if (st.st_mode & (S_ISUID | S_ISGID)) {
+        uint32_t own[2];
+        ssize_t on = getxattr(host_path, kOwnerAttr, own, sizeof own);
+        if (on == sizeof own) {
+          st.st_uid = own[0];
+          st.st_gid = own[1];
+        }
+      }
+    }
     return;
   }
   if (need_owner) {

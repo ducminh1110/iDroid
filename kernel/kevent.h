@@ -11,17 +11,23 @@
 namespace idroid::kevent {
 
 trap::Sys kqueue_create();
+bool is_kqueue(int fd);
+bool is_internal_fd(int fd);
 // Register the process's NECP notification source on the existing epoll thread.
 bool watch_network(int fd);
+// After publishing a child or registering an EVFILT_PROC, enable the local
+// process watcher. Safe before kqueue creation and while holding a table lock.
+void watch_processes();
+// Wake timer_main if running (without starting helper threads).
+void wake_timers();
 // A new stream socket: its read and write filters stay quiet until socket_ready (a connect,
 // connectx or listen through any descriptor for it) or socket_connecting. Argument
 // validation failures before connect leave it waiting. A child starts with none.
 void socket_waiting(int fd);
-void socket_duplicated(int from, int to);
 void socket_ready(int fd);
-// fd was closed or replaced behind the guest's back (posix_spawn file actions): another
-// file now, armed as any other.
-void socket_gone(int fd);
+// Track kqueue aliases and socket state across dup, replacement and spawn actions.
+void fd_duplicated(int from, int to);
+void fd_gone(int fd);
 void socket_connecting(int fd);
 // Before close or replacement: leave fd intact if moving an internal watch fails.
 int fd_closed(int fd);
@@ -38,8 +44,10 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a);  // which: 363/369
 // count and the remaining data bytes in *data_left.
 // `manager`: collect only the knotes registered for the event manager (their qos has
 // _PTHREAD_PRIORITY_EVENT_MANAGER_FLAG), else only the others.
+// If requested, snapshot remaining deliverable work before releasing the lock.
+// The exclusive manager must instead recheck after giving up ownership.
 int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_buf,
-                  uint64_t data_size, uint64_t* data_left, bool manager);
+                  uint64_t data_size, uint64_t* data_left, bool manager, bool* pending = nullptr);
 
 // Workloops: a thread serves the workloop `id`. Applies `changes` (from
 // THREAD_WORKLOOP_RETURN when `returning`), then collects its events into list (the id

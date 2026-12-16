@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cris <114834266+crisazas@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 00:01:48 -0600
+Subject: [PATCH] Runtime: expose writable vertex/fragment buffer slot masks on
+ RenderPipelineState
+
+Expose the vertex and fragment buffer slot bitmasks that draws using a compiled render pipeline can write (or (u32::MAX, u32::MAX) when draws.writes_unbound is set), so reims-vgpu can skip host-visible merge_back syncs on copied buffers bound only to read-only shader slots.
+
+Upstream-Status: Pending
+Signed-off-by: Cris <114834266+crisazas@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/render.rs | 29 +++++++++++++++++++----
+ 1 file changed, 24 insertions(+), 5 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index a74ef4722aeec42d67bb64030d2aa6b70d35da8b..943c796c2ce18a6950c2d38d8d29edd555496f1e 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -294,17 +294,21 @@ impl OffsetLayout {
+         for i in 1..starts.len() {
+             starts[i] += starts[i - 1];
+         }
++        Self {
++            starts,
++            uses: uses.into_iter().map(|(_, used)| used).collect(),
++            writable: Self::writable_slots(buffers),
++        }
++    }
++
++    fn writable_slots(buffers: &[(usize, u32, Access)]) -> [u32; TABLES] {
+         let mut writable = [0; TABLES];
+         for &(table, slot, access) in buffers {
+             if access.writes() && slot < BUFFER_SLOTS {
+                 writable[table] |= 1 << slot;
+             }
+         }
+-        Self {
+-            starts,
+-            uses: uses.into_iter().map(|(_, used)| used).collect(),
+-            writable,
+-        }
++        writable
+     }
+ 
+     fn index(table: usize, slot: u32) -> usize {
+@@ -4054,6 +4058,21 @@ impl RenderPipelineState {
+         !draws.fetched.is_empty() || draws.needs_own_inputs || !draws.in_place_colors.is_empty()
+     }
+ 
++    /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws
++    /// with this pipeline may write. Returns `(u32::MAX, u32::MAX)` if any shader writes through
++    /// an unbound address (`writes_unbound`).
++    pub fn writable_buffer_masks(&self) -> (u32, u32) {
++        let draws = &self.inner.compiled.draws;
++        if draws.writes_unbound {
++            return (u32::MAX, u32::MAX);
++        }
++        let masks = draws.offsets.as_ref().map_or_else(
++            || OffsetLayout::writable_slots(&draws.buffers),
++            |layout| layout.writable,
++        );
++        (masks[VERTEX], masks[FRAGMENT])
++    }
++
+     /// `maxTotalThreadsPerObjectThreadgroup`: a mesh state's object stage's maximum by Metal's
+     /// rule (the threads of the descriptor's required size, else its maximum, else the object
+     /// function's `[[max_total_threads_per_threadgroup(n)]]`, else 1024, as an M3 recorded them;

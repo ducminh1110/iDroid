@@ -3,8 +3,9 @@
 On the Adreno 750 (Galaxy S24 and S24 Ultra, Qualcomm's driver), the Photos Library grid drew
 each thumbnail squeezed whole into its square instead of square-cropped (#915). The full-size
 view and the scrubber, which Core Animation draws, were right. The cause is a comparison that
-Qualcomm's shader compiler folds wrongly. metal2vulkan patch 0038 avoids it on every device by
-converting a narrow unsigned integer to float as a signed one, which gives the same value.
+Qualcomm's shader compiler folds wrongly. The [metal2vulkan fix](https://github.com/steelbrain/metal2vulkan/pull/53)
+avoids it on every device by converting a narrow unsigned integer to float as a signed one,
+which gives the same value.
 
 ## What the grid computes
 
@@ -55,18 +56,18 @@ an integer and as a float's bits. The fault is in the compiler, which folds a `>
 
 ## The fix
 
-A narrow integer is held zero-extended in a 32-bit container, so the container's top bit is
-clear and its `OpConvertSToF` is the same value as its `OpConvertUToF`. metal2vulkan's patch
-0038 (`lower/arith/ops.rs`, `int_to_float`) emits `OpConvertSToF` for an unsigned integer
-narrower than its container: `uitofp` and `air.convert.f.*.u.*` of `i8`, `i16` and their
-vectors. An integer as wide as its container keeps `OpConvertUToF`. The same form is used on
-every device, with no driver switch: the first rung of metal2vulkan's workaround ladder.
+A narrow unsigned integer is held zero-extended in a 32- or 64-bit container. Its top bit is
+clear, so `OpConvertSToF` gives the same value as `OpConvertUToF`. In `lower/arith/ops.rs`,
+`int_to_float` emits `OpConvertSToF` for an unsigned integer narrower than its container.
+This covers `uitofp` and `air.convert.f.*.u.*` of `i8`, `i16` and their vectors. An integer as
+wide as its container keeps `OpConvertUToF`. The same form is used on every device.
 
 To check the form before writing the patch, the two cached PXG vertex translations in the
 app's `files/gpu/.cache/reims-vgpu-rt/g3/translations` were edited by hand: the
 `OpConvertUToF` of the gravity became `OpConvertSToF`, and no other word changed. With them,
 the grid on the S24 showed square-cropped thumbnails again.
 
-The patch moves `cache::SEMANTICS_VERSION`, so every translation is made again after the
-update. The public fixtures' golden table is due for a bless (their `air.convert.f.*.u.i8` and
-`.u.i16` conversions), which needs Xcode's `metal-as`.
+The upstream fix advanced `cache::SEMANTICS_VERSION` to 2457 so the cache would rebuild
+those translations. [Upstream refreshed the golden hashes](https://github.com/steelbrain/metal2vulkan/commit/4328769fbe63f38f5f99d9bb44ced24e1f2db15a)
+for the affected `air.convert.f.*.u.i8` and `.u.i16` conversions. The final iDroid patch
+regenerates the table for the remaining local changes.

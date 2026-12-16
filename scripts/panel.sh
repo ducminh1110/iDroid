@@ -3,7 +3,8 @@
 
 # tools/panel.py against the panel link of the device ANDROID_SERIAL names, forwarded to
 # another local port than the one tools/panel.py uses (27042): for a second device beside
-# the one that port belongs to.
+# the one that port belongs to. The app's system serves the link on TCP only with
+# `--panel-port 27042` in its files/ikernel.args (otherwise on its private socket alone).
 #   scripts/panel.sh shot out.png | tap X Y | swipe X0 Y0 X1 Y1 SECONDS | key home | wake | sleep S ...
 #   PANEL_PORT  the local port (27142)
 HERE=$(cd "$(dirname "$0")" && pwd)

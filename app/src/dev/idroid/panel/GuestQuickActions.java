@@ -116,6 +116,15 @@ final class GuestQuickActions {
         if (!Installer.quickAction(activity, (byte)command)) unavailable();
     }
 
+    private void mediaOutput() {
+        try {
+            if (android.media.MediaRouter2.getInstance(activity).showSystemOutputSwitcher()) return;
+        } catch (SecurityException denied) {
+            // The system may restrict the picker.
+        }
+        unavailable();
+    }
+
     private String network() {
         ConnectivityManager cm = activity.getSystemService(ConnectivityManager.class);
         NetworkCapabilities n = cm.getNetworkCapabilities(cm.getActiveNetwork());
@@ -137,7 +146,9 @@ final class GuestQuickActions {
         box.setPadding(dp(12), dp(12), dp(12), dp(12));
         TextView net = new TextView(activity);
         net.setGravity(Gravity.CENTER);
+        net.setTextSize(13);
         net.setTextColor(ui.textPrimary);
+        net.setPadding(0, dp(2), 0, dp(8));
         box.addView(net);
         Runnable refresh = new Runnable() {
             public void run() {
@@ -164,6 +175,8 @@ final class GuestQuickActions {
         LinearLayout middle = row(box);
         button(middle, R.drawable.nav_wifi, R.string.nav_wifi, () -> guest('W'));
         button(middle, R.drawable.nav_location, R.string.nav_location, () -> guest('L'));
+        if (Build.VERSION.SDK_INT >= 34)
+            button(row(box), R.drawable.nav_output, R.string.nav_output, this::mediaOutput);
         LinearLayout bottom = row(box);
         button(bottom, R.drawable.nav_switch, R.string.nav_switch,
                 () -> activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
@@ -172,7 +185,7 @@ final class GuestQuickActions {
         scroll.addView(box);
         dialog.setContentView(scroll);
         Window w = dialog.getWindow();
-        w.setBackgroundDrawable(ui.sheet(dp(24)));
+        w.setBackgroundDrawable(ui.sheet(dp(28)));
         if (Build.VERSION.SDK_INT >= 31) w.setBackgroundBlurRadius(dp(20));
         w.setLayout(dp(206), android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
         dialog.show();
@@ -212,10 +225,10 @@ final class GuestQuickActions {
             setImageResource(R.drawable.nav_restart);
             setColorFilter(0xffff827c);
             // Keyboard and accessibility users confirm in a dialog instead of holding the screen.
-            setOnClickListener(v -> new android.app.AlertDialog.Builder(activity)
+            setOnClickListener(v -> Dialogs.danger(Dialogs.builder(activity)
                     .setMessage(R.string.nav_confirm_restart)
                     .setNegativeButton(android.R.string.cancel, null)
-                    .setPositiveButton(android.R.string.ok, (d, which) -> restart()).show());
+                    .setPositiveButton(android.R.string.ok, (d, which) -> restart()).show()));
         }
 
         private void cancel() {

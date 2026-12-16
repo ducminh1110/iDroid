@@ -3,6 +3,10 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <ImageIO/ImageIO.h>
 #include <unistd.h>
+#ifndef SHARE_EXTENSION
+#import <FileProvider/FileProvider.h>
+#import "FolderRegistration.h"
+#endif
 
 extern void startClipboard(UILabel *label);
 extern NSDictionary *packagePreview(NSString *path, BOOL *ambiguous);
@@ -34,6 +38,8 @@ static NSString *text(NSString *zh, NSString *en) {
   UIButton *primary, *closeButton;
 #ifdef SHARE_EXTENSION
   BOOL dismissed;
+#else
+  UIButton *connectFolder;
 #endif
   NSString *request, *part, *filename, *job, *bundle;
   NSTimer *timer;
@@ -75,6 +81,10 @@ static NSString *text(NSString *zh, NSString *en) {
   UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[iconRow, title, detail, primary, closeButton]];
   stack.axis = UILayoutConstraintAxisVertical;
 #ifndef SHARE_EXTENSION
+  connectFolder = [UIButton buttonWithType:UIButtonTypeSystem];
+  [connectFolder setTitle:text(@"连接或刷新安卓目录", @"Connect or refresh Android folder") forState:UIControlStateNormal];
+  [connectFolder addTarget:self action:@selector(connect) forControlEvents:UIControlEventTouchUpInside];
+  [stack addArrangedSubview:connectFolder];
   if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone) {
     UILabel *clipboard = [UILabel new];
     clipboard.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
@@ -153,6 +163,7 @@ static NSString *text(NSString *zh, NSString *en) {
 #else
   icon.superview.hidden = YES;
   icon.image = nil;
+  connectFolder.hidden = NO;
   title.text = @"iDroid";
   detail.text = @"IPA / TIPA";
   closeButton.hidden = YES;
@@ -188,6 +199,54 @@ static NSString *text(NSString *zh, NSString *en) {
   }];
 }
 #else
+- (void)connect {
+  connectFolder.enabled = primary.enabled = NO;
+  detail.text = text(@"正在连接…", @"Connecting…");
+  void (^finish)(NSString *, NSError *) = ^(NSString *step, NSError *error) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      self->connectFolder.enabled = self->primary.enabled = YES;
+      if (error) {
+        NSString *reason = error.localizedFailureReason ?: error.userInfo[NSDebugDescriptionErrorKey] ?: error.localizedDescription;
+        self->detail.text = [NSString stringWithFormat:@"%@ · %@ %ld\n%@", step, error.domain, (long)error.code, reason];
+      } else self->detail.text = text(@"在安卓端选择目录后，请在“文件” → “浏览” → “编辑”中启用 iDroid。", @"Choose a folder on Android, then enable iDroid in Files → Browse → Edit.");
+    });
+  };
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSError *error = nil;
+    NSFileProviderManager *manager = NSFileProviderManager.defaultManager;
+    if (!manager.documentStorageURL) {
+      finish(text(@"共享容器", @"Shared container"),
+             [NSError errorWithDomain:NSFileProviderErrorDomain code:NSFileProviderErrorProviderNotFound userInfo:nil]);
+      return;
+    }
+    NSURL *root = manager.documentStorageURL;
+    NSString *step = text(@"刷新位置", @"Refresh location");
+    if (![NSFileManager.defaultManager createDirectoryAtURL:root withIntermediateDirectories:YES attributes:nil error:&error] ||
+        ![NSUUID.UUID.UUIDString writeToURL:[root URLByAppendingPathComponent:@".refresh"]
+                               atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
+      finish(step, error);
+      return;
+    }
+    NSMutableSet *keys = [NSMutableSet setWithObject:NSFileProviderRootContainerItemIdentifier];
+    NSURL *dir = [root URLByAppendingPathComponent:@".enumerators" isDirectory:YES];
+    for (NSURL *file in [NSFileManager.defaultManager contentsOfDirectoryAtURL:dir
+                          includingPropertiesForKeys:nil options:0 error:nil]) {
+      NSString *key = activeFolder(file);
+      if (key) [keys addObject:key];
+    }
+    __block NSUInteger pending = keys.count;
+    __block NSError *firstError = nil;
+    for (NSString *key in keys) {
+      [manager signalEnumeratorForContainerItemIdentifier:key completionHandler:^(NSError *failure) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          if (!firstError) firstError = failure;
+          if (--pending == 0) finish(step, firstError);
+        });
+      }];
+    }
+  });
+}
+
 - (void)pick {
   UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
       initForOpeningContentTypes:@[UTTypeData] asCopy:NO];
@@ -208,6 +267,9 @@ static NSString *text(NSString *zh, NSString *en) {
   });
 }
 - (void)preparing {
+#ifndef SHARE_EXTENSION
+  connectFolder.hidden = YES;
+#endif
   icon.superview.hidden = YES;
   title.text = text(@"正在读取安装包", @"Preparing file");
   detail.text = nil;

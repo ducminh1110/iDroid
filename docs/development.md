@@ -18,6 +18,22 @@ scripts/boot.sh [options]   # boot iOS as adb's shell user, outside the app (boo
 scripts/sym.sh 0x18053efd8  # resolve a guest address in the firmware's shared cache
 ```
 
+## Installing an unsigned IPA that needs an app group
+
+An unsigned IPA has no signed entitlements to tell the installer which shared container
+the app expects. If the app uses `group.<bundle-id>`, supply that exact ID when installing
+from a computer with a C compiler. For example, for an unsigned Firefox for iOS build:
+
+```sh
+scripts/install-ipa.sh --app-group group.org.mozilla.ios.Firefox firefox-ios-aarch64.ipa
+```
+
+The script signs the app and its bundled PlugIns extensions in a temporary copy. They
+share the app group and keep separate keychain groups. The guest creates the container
+on demand. Use the option again on updates and quit the old process before relaunching.
+Apps that switch from private to shared storage may show first-run setup again. The
+installer does not migrate data between containers.
+
 ## Device targets (`IDROID_TARGET`)
 
 Two locations on a device can hold the firmware, selected via `IDROID_TARGET`
@@ -97,7 +113,11 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--probe ADDR[:HITS[:REG:OFF[:OFF2]]]` | Log registers (and optional memory dereference) when execution hits a guest address |
 | `--probe-after N` | Delay `--probe` activation until `N` traps have elapsed |
 | `--poke ADDR=INSN` | Patch a 32-bit instruction at a guest address |
-| `--panel-port N` | TCP port for the panel link (`0` disables it) |
+| `--panel-port N` | TCP port on `127.0.0.1` for the panel link, and `N + 1` for the audio link (default `27042`; `0` disables both; the app passes `0`) |
+| `--panel-socket PATH`, `--audio-socket PATH` | Unix sockets for the panel and audio links, beside TCP if both are given; clients must be ikernel's user. The app passes `files/panel.sock` and `files/audio.sock` (the watch's under `files/watch/`); overriding them in `ikernel.args` moves only ikernel's end, not the app's |
+| `--avc-decoder` | Experimental [Android AVC decoder](../spikes/avplayer/README.md) for VideoToolbox on the app's iPhone guest. Off by default. |
+| `--hevc-decoder` | Experimental [Android HEVC decoder](../spikes/avplayer/README.md#exercise-hevc) for the same guest. Can be combined with `--avc-decoder`. Off by default. |
+| `--pacga-trap` | On a core without PAuth, keep emulating every `pacga` in the SIGILL handler instead of rewriting the cache's trapping sites to stubs ([pacga.md](pacga.md)); for A/B measurements |
 | `--scratch DIR` | Separate directory for this run's shared arena, allowing a guest run beside a booted system on the same root |
 | `--gpu SOCKET`, `--gpu-not PROG`, `--gpu-record FILE` | Hardware rendering ([gpu/README.md](../gpu/README.md)): GPU host socket; programs excluded from GPU; replay device answers from a record with no host |
 | `--refresh HZ` | Panel refresh rate (default `60`): sets Core Animation's display beat for the boot, read from the argument once at startup. The Android app also requests that rate for its window and panel layer, and it moves those requests with battery saver while the guest runs (60 Hz with saver on, back to the guest's own rate with saver off). The guest's own beat stays at the boot value until reboot, which is the capped peak whether saver was on at boot or not. While saver is on the guest may pace above the 60 Hz panel until saver turns off |
@@ -106,18 +126,13 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 
 **Panel link (port `27042`):** served by `backboardd` once it starts (roughly 20 seconds
 into a boot; connecting earlier hangs waiting for the listener). Serves multiple clients at
-once, including the Android app and `tools/panel.py`. In the app, when another program has
-ports `27042`/`27043` at boot (or `ikernel.args` sets `--panel-port`), the app records the
-active port in `files/panel.port` for the phone or `files/watch/panel.port` for the watch
-(absent for the usual port `27042`).
+once. A system booted from the shell (`scripts/boot.sh`) serves it on TCP. The app's system
+serves it only on its private socket (`files/panel.sock`), which `adb forward` cannot
+reach; for `tools/panel.py` add `--panel-port 27042` to `files/ikernel.args` (one option
+per line) and restart iOS, which opens TCP as well.
 
 ```sh
 adb forward tcp:27042 tcp:27042
-tools/panel.py swipe 0.5 0.995 0.5 0.3 shot home.png
-
-# When relocated in the app (keep local port 27042, forward to the recorded device port):
-PORT=$(adb shell run-as dev.idroid.panel cat files/panel.port)  # or files/watch/panel.port
-adb forward tcp:27042 tcp:$PORT
 tools/panel.py swipe 0.5 0.995 0.5 0.3 shot home.png
 ```
 
@@ -125,15 +140,11 @@ Use `scripts/panel.sh` when targeting a second device via `ANDROID_SERIAL` on a 
 local port (`PANEL_PORT`, default `27142`).
 
 **Audio link (port `27043`):** streams 16-bit stereo 48 kHz PCM from `/dev/idroid-audio`
-whenever iOS plays sound (when the app relocates the panel link to `PORT`, the audio link
-uses `PORT + 1`):
+whenever iOS plays sound, on the port after the panel link's (the app's system: on
+`files/audio.sock`, and on TCP with `--panel-port` as above):
 
 ```sh
 adb forward tcp:27043 tcp:27043
-tools/panel.py listen out.wav 10
-
-# When relocated in the app (keep local port 27043, forward to PORT + 1):
-adb forward tcp:27043 tcp:$((PORT + 1))
 tools/panel.py listen out.wav 10
 ```
 
@@ -148,6 +159,8 @@ and the sparse APFS image at `/dev/disk0s1` formatted by the firmware's `newfs_a
 
 By default `fwprep data` disables the lock screen via SpringBoard's `SBDontLockEver` managed
 preference. Set `IDROID_LOCKSCREEN=1` in the environment to keep the lock screen enabled.
+In both modes `SBDisallowGlassTime` keeps the clock readable in Notification Centre and on
+the lock screen by using SpringBoard's plain digits.
 
 ### Shared cache patches (`tools/fwprep/cache.go`)
 

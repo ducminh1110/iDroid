@@ -123,10 +123,12 @@ idroid_fast_svc_entry:
     adrp x16, g_fast_time_boot_cnt
     ldr  x16, [x16, :lo12:g_fast_time_boot_cnt]
     sub  x0, x0, x16
-    sub  w15, w15, #1
-    cbz  w15, .Lfast_time_add_base
-    add  x0, x0, x0, lsr #2
-.Lfast_time_add_base:
+    adrp x15, g_fast_time_mul_frac
+    ldr  x15, [x15, :lo12:g_fast_time_mul_frac]
+    umulh x16, x0, x15
+    adrp x15, g_fast_time_mul_int
+    ldr  x15, [x15, :lo12:g_fast_time_mul_int]
+    madd x0, x0, x15, x16
     movz x15, #0x3600
     movk x15, #0x016e, lsl #16
     add  x0, x0, x15

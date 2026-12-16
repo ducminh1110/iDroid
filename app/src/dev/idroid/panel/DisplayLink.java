@@ -62,6 +62,25 @@ final class DisplayLink {
         if (view == owner) setAlpha(alpha);
     }
 
+    /** Hardware cursor overlay pixels (RGBA8888). */
+    static synchronized void cursorImage(PanelView view, int width, int height, byte[] rgba) {
+        if (LOADED && view == owner) setCursorImage(width, height, rgba);
+    }
+
+    /** Hardware cursor overlay rectangle in panel pixels and whether it shows. */
+    static synchronized void cursorPos(
+            PanelView view, int x, int y, int w, int h, int panelW, int panelH, boolean visible) {
+        if (LOADED && view == owner) setCursorPos(x, y, w, h, panelW, panelH, visible);
+    }
+
+    /**
+     * Whether a system listens at the panel link's Unix socket at path (Kernel.panelAnswers),
+     * found without waiting. Only where the library is loaded.
+     */
+    static boolean listening(String path) {
+        return LOADED && listeningNative(path);
+    }
+
     /** How many frames the layer has been given, all told (0 where there is no layer). */
     static long frames() {
         return LOADED ? frameCount() : 0;
@@ -132,7 +151,14 @@ final class DisplayLink {
 
     private static native boolean onScreenNative();
 
+    private static native boolean listeningNative(String path);
+
     private static native void setPanel(int left, int top, int width, int height, int quarterTurns, boolean on);
+
+    private static native void setCursorImage(int width, int height, byte[] rgba);
+
+    private static native void setCursorPos(
+            int x, int y, int w, int h, int panelW, int panelH, boolean visible);
 
     private DisplayLink() {}
 }

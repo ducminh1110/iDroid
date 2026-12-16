@@ -314,6 +314,7 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
   (void)a;
   *out = NULL;
   struct StreamState *state = CMBaseObjectGetDerivedStorage(o);
+  enum { minFrameRate = 15, maxFrameRate = 30 };
   NSDictionary *empty = [NSDictionary dictionary];
   NSDictionary *configuration =
       @{@"Width" : @(state->width),
@@ -327,8 +328,8 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
         @{@"PrimaryScaler" : configuration, @"StillImage" : configuration},
     @"VideoOutputHandlers" : [NSDictionary dictionary],
     @"VideoOutputsEnabled" : [NSDictionary dictionary],
-    @"MinimumFrameRate" : @15,
-    @"MaximumFrameRate" : @30,
+    @"MinimumFrameRate" : @(minFrameRate),
+    @"MaximumFrameRate" : @(maxFrameRate),
 
     @"SupportedColorSpaces" : @[ @0 ],
     @"FormatIndex" : @0,
@@ -386,8 +387,11 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
         @"SensorWidth" : @(state->width),
         @"SensorHeight" : @(state->height),
         @"FormatDescription" : (id)fmt,
-        @"VideoMaxFrameRate" : @30,
-        @"VideoMinFrameRate" : @15
+        @"VideoMaxFrameRate" : @(maxFrameRate),
+        @"VideoMinFrameRate" : @(minFrameRate),
+        // Without this, AVCaptureDeviceFormat.maxExposureDuration is zero.
+        // Round up to whole microseconds; Fig caps it at exactly 1/minFrameRate.
+        @"VideoMaxIntegrationTime" : @((1000000 + minFrameRate - 1) / minFrameRate)
       } ]);
       CFRelease(fmt);
     }

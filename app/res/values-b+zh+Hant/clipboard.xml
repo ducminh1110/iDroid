@@ -1,0 +1,10 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="clip_send">傳送文字到 iOS</string>
+    <string name="clip_get">從 iOS 複製文字</string>
+    <string name="clip_ok">文字已複製</string>
+    <string name="clip_failed">沒有文字或剪貼簿不可用</string>
+    <string name="clip_long">文字超過 4087 個 UTF-8 位元組</string>
+    <string name="clip_title">剪貼簿</string>
+    <string name="clip_detail">透過 iDroid 助手傳遞純文字</string>
+</resources>

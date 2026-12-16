@@ -1,0 +1,10 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="clip_send">Kirim teks ke iOS</string>
+    <string name="clip_get">Salin teks dari iOS</string>
+    <string name="clip_ok">Teks disalin</string>
+    <string name="clip_failed">Tidak ada teks atau papan klip tidak tersedia</string>
+    <string name="clip_long">Teks melebihi 4087 byte UTF-8</string>
+    <string name="clip_title">Papan klip</string>
+    <string name="clip_detail">Transfer teks biasa melalui iDroid Assistant</string>
+</resources>
