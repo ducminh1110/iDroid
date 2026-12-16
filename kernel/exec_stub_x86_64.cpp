@@ -32,10 +32,12 @@ namespace {
 namespace idroid {
 namespace guest {
 
+#if !defined(IDROID_X86_TRANSLATOR)
 uint64_t gpr(const ucontext_t&, int) { not_implemented("idroid::guest::gpr"); }
 void set_gpr(ucontext_t&, int, uint64_t) { not_implemented("idroid::guest::set_gpr"); }
 void set_pc(ucontext_t&, uint64_t) { not_implemented("idroid::guest::set_pc"); }
 void set_sp(ucontext_t&, uint64_t) { not_implemented("idroid::guest::set_sp"); }
+#endif
 
 }  // namespace guest
 
@@ -43,7 +45,19 @@ void set_sp(ucontext_t&, uint64_t) { not_implemented("idroid::guest::set_sp"); }
 // reaching any guest execution.
 uint32_t g_probe_after = 2000;
 
+#if defined(IDROID_X86_TRANSLATOR)
+// The translated x86_64 backend has no ThreadHost yet: trap.cpp treats a null
+// ThreadHost as "no per-thread kernel bookkeeping" (it skips the quiescent tick
+// and syscall restart fields). Probes are not implemented on the translated
+// backend (probe_add/probes_enable still abort), so probe_tick has nothing to do.
+ThreadHost* current_thread() { return nullptr; }
+void probe_tick() {}
+bool guest_sigreturn(ThreadHost*, ucontext_t*, uint64_t, int, int*) {
+  not_implemented("idroid::guest_sigreturn");
+}
+#else
 ThreadHost* current_thread() { not_implemented("idroid::current_thread"); }
+#endif
 ThreadHost* thread_prepare() { not_implemented("idroid::thread_prepare"); }
 bool thread_registered(const ThreadHost*) { not_implemented("idroid::thread_registered"); }
 void thread_retire() { not_implemented("idroid::thread_retire"); }
@@ -106,9 +120,11 @@ bool pacga_stubs() { not_implemented("idroid::isa_compat::pacga_stubs"); }
 
 namespace trap {
 
+#if !defined(IDROID_X86_TRANSLATOR)
 const char* bsd_name(int) { not_implemented("idroid::trap::bsd_name"); }
 const char* mach_name(int) { not_implemented("idroid::trap::mach_name"); }
 [[noreturn]] void guest_crashed(int) { not_implemented("idroid::trap::guest_crashed"); }
+#endif
 
 }  // namespace trap
 

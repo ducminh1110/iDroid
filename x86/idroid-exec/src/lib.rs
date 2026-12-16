@@ -362,6 +362,24 @@ pub extern "C" fn idroid_exec_get_x(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn idroid_exec_gpr_ptr(
+    thread: *mut IdroidExecThread,
+    out_value: *mut *mut u64,
+) -> i32 {
+    ffi(|| {
+        if thread.is_null() || out_value.is_null() {
+            return invalid("thread or out_value is null");
+        }
+        // SAFETY: thread is live; the returned pointer aliases its x[31] array, which stays
+        // at a fixed address inside the boxed thread for its lifetime.
+        let th = unsafe { &mut *thread };
+        // SAFETY: out_value was checked non-null.
+        unsafe { *out_value = th.state.registers.x.as_mut_ptr() };
+        IDROID_EXEC_OK
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn idroid_exec_set_sp(thread: *mut IdroidExecThread, value: u64) -> i32 {
     ffi(|| {
         if thread.is_null() {

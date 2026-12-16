@@ -70,6 +70,10 @@ void idroid_exec_thread_destroy(IdroidExecThread* thread);
 // General purpose registers x0..x30.
 int idroid_exec_set_x(IdroidExecThread* thread, uint32_t reg, uint64_t value);
 int idroid_exec_get_x(const IdroidExecThread* thread, uint32_t reg, uint64_t* out_value);
+// Pointer to the thread's contiguous x0..x30 array (for guest::gpr_ptr on x86_64).
+int idroid_exec_gpr_ptr(IdroidExecThread* thread, uint64_t** out_value);
+// Bind the calling host thread's translated guest thread for guest_ctx.h accessors.
+void idroid_exec_bind_thread(IdroidExecThread* thread);
 int idroid_exec_set_sp(IdroidExecThread* thread, uint64_t value);
 int idroid_exec_get_sp(const IdroidExecThread* thread, uint64_t* out_value);
 int idroid_exec_set_pc(IdroidExecThread* thread, uint64_t value);

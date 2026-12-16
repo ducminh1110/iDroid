@@ -127,6 +127,13 @@ notice.
    real guest on x86_64 is dyld itself from a firmware root, which needs the translated
    backend to provide thread creation, `svc` dispatch into the trap layer, signals and
    `fork`.
+3c. **Done, opt-in:** with the translator option ON, `kernel/trap.cpp` is compiled on x86_64 and
+   the `guest_ctx.h` accessors work over the translated thread state
+   (`kernel/exec_translated_ctx_x86_64.cpp`). `--exec-selftest` CASE 6 runs a guest
+   `mov x16,#89; svc #0x80` through `idroid::trap::dispatch` (BSD `getdtablesize`, answered
+   with 1000), checks x0, x1 and the carry flag, then resumes the guest. That call needs no
+   process table or `ThreadHost` (`current_thread()` returns null on this backend). Anything
+   that does need them (threads, signals, `fork`, Mach ports) still aborts.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

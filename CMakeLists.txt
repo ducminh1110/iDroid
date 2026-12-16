@@ -79,7 +79,10 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
       CACHE PATH "Path to the idroid-exec Rust crate (C shim around a Stela-Mods checkout at ../stela-mods)")
   list(APPEND IDROID_SOURCES kernel/exec_stub_x86_64.cpp)
   if(IDROID_X86_TRANSLATOR)
-    list(APPEND IDROID_SOURCES kernel/exec_translated_x86_64.cpp)
+    list(APPEND IDROID_SOURCES
+      kernel/exec_translated_x86_64.cpp
+      kernel/exec_translated_ctx_x86_64.cpp
+      kernel/trap.cpp)
   endif()
 endif()
 add_executable(ikernel ${IDROID_SOURCES})
@@ -87,6 +90,7 @@ target_include_directories(ikernel PRIVATE kernel)
 target_link_options(ikernel PRIVATE -static)
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND IDROID_X86_TRANSLATOR)
+  target_compile_definitions(ikernel PRIVATE IDROID_X86_TRANSLATOR=1)
   find_program(IDROID_CARGO cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
   set(IDROID_EXEC_TARGET_DIR "${CMAKE_BINARY_DIR}/idroid-exec-target")
   set(IDROID_EXEC_LIB "${IDROID_EXEC_TARGET_DIR}/release/libidroid_exec.a")

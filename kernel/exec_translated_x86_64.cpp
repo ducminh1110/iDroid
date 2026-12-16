@@ -7,8 +7,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ucontext.h>
 
 #include "idroid_exec.h"
+#include "trap.h"
 
 namespace {
 
@@ -226,6 +228,73 @@ bool case5_mul_neon(IdroidExecRuntime* rt) {
   return ok;
 }
 
+struct TranslatedThreadBind {
+  explicit TranslatedThreadBind(IdroidExecThread* thread) { idroid_exec_bind_thread(thread); }
+  ~TranslatedThreadBind() { idroid_exec_bind_thread(nullptr); }
+};
+
+bool case6_trap_dispatch(IdroidExecRuntime* rt) {
+  bool ok = true;
+  // BSD syscall 89 = getdtablesize (kernel/gen/trap_names.inc:738).
+  // ikernel's bsd_fs.cpp:1394 answers it with the constant 1000 and no kernel state.
+  constexpr uint32_t kGetdtablesize = 89;
+  constexpr uint64_t kExpected = 1000;
+  // mov x16,#89 ; svc #0x80 ; add x2,x0,#1 ; ret x30
+  const uint32_t words[] = {0xd2800b30u, 0xd4001001u, 0x91000402u, 0xd65f03c0u};
+  int rc = register_words(rt, 0x1c00, words, 4);
+  ok = check_case(6, rc == IDROID_EXEC_OK, "register trap guest", __LINE__) && ok;
+  ThreadGuard th;
+  rc = idroid_exec_thread_create(&th.thread);
+  ok = check_case(6, rc == IDROID_EXEC_OK, "thread create", __LINE__) && ok;
+  if (rc != IDROID_EXEC_OK) return ok;
+  ok = check_case(6, idroid_exec_set_x(th.thread, 30, 0x1e00) == IDROID_EXEC_OK, "set x30", __LINE__) && ok;
+  ok = check_case(6, idroid_exec_set_pc(th.thread, 0x1c00) == IDROID_EXEC_OK, "set pc", __LINE__) && ok;
+  // Start with NZCV all set so the dispatcher's success path must clear only carry.
+  ok = check_case(6, idroid_exec_set_nzcv(th.thread, 0xf0000000u) == IDROID_EXEC_OK, "set nzcv", __LINE__) && ok;
+  IdroidExecStop stop{};
+  rc = idroid_exec_run(rt, th.thread, 1, 0x1e00, 8, &stop);
+  ok = check_case(6, rc == IDROID_EXEC_OK, "run to svc", __LINE__) && ok;
+  ok = check_case(6, stop.reason == IDROID_EXEC_STOP_SVC, "svc reason", __LINE__) && ok;
+  ok = check_case(6, stop.trap_kind == IDROID_EXEC_TRAP_SVC, "svc trap kind", __LINE__) && ok;
+  ok = check_case(6, stop.svc_immediate == 0x80, "svc immediate", __LINE__) && ok;
+  ok = check_case(6, stop.trapping_pc == 0x1c04, "svc trapping pc", __LINE__) && ok;
+  ok = check_case(6, stop.exception_return_pc == 0x1c08, "svc return pc", __LINE__) && ok;
+  uint64_t nr = 0, pc = 0;
+  uint32_t nzcv = 0;
+  ok = check_case(6, idroid_exec_get_x(th.thread, 16, &nr) == IDROID_EXEC_OK, "get x16", __LINE__) && ok;
+  ok = check_case(6, nr == kGetdtablesize, "x16 == B_getdtablesize", __LINE__) && ok;
+  // As in the native SIGSYS path, the dispatcher sees pc after the svc instruction.
+  ok = check_case(6, idroid_exec_set_pc(th.thread, stop.exception_return_pc) == IDROID_EXEC_OK,
+                  "pc after svc", __LINE__) && ok;
+
+  {
+    TranslatedThreadBind bind(th.thread);
+    ucontext_t uc{};
+    idroid::trap::dispatch(&uc);
+  }
+
+  uint64_t x0 = 0, x1 = 0, x2 = 0;
+  ok = check_case(6, idroid_exec_get_x(th.thread, 0, &x0) == IDROID_EXEC_OK, "get x0", __LINE__) && ok;
+  ok = check_case(6, idroid_exec_get_x(th.thread, 1, &x1) == IDROID_EXEC_OK, "get x1", __LINE__) && ok;
+  ok = check_case(6, idroid_exec_get_nzcv(th.thread, &nzcv) == IDROID_EXEC_OK, "get nzcv", __LINE__) && ok;
+  ok = check_case(6, x0 == kExpected, "dispatcher x0 == getdtablesize", __LINE__) && ok;
+  ok = check_case(6, x1 == 0, "dispatcher x1 == 0", __LINE__) && ok;
+  ok = check_case(6, (nzcv & (1u << 29)) == 0, "dispatcher cleared carry", __LINE__) && ok;
+  ok = check_case(6, nzcv == 0xd0000000u, "dispatcher preserved N/Z/V", __LINE__) && ok;
+
+  IdroidExecStop stop2{};
+  rc = idroid_exec_run(rt, th.thread, 1, 0x1e00, 8, &stop2);
+  ok = check_case(6, rc == IDROID_EXEC_OK, "run resumed", __LINE__) && ok;
+  ok = check_case(6, stop2.reason == IDROID_EXEC_STOP_ADDRESS, "resumed reason", __LINE__) && ok;
+  ok = check_case(6, idroid_exec_get_x(th.thread, 0, &x0) == IDROID_EXEC_OK, "get x0 resumed", __LINE__) && ok;
+  ok = check_case(6, idroid_exec_get_x(th.thread, 2, &x2) == IDROID_EXEC_OK, "get x2", __LINE__) && ok;
+  ok = check_case(6, idroid_exec_get_pc(th.thread, &pc) == IDROID_EXEC_OK, "get pc resumed", __LINE__) && ok;
+  ok = check_case(6, idroid_exec_get_nzcv(th.thread, &nzcv) == IDROID_EXEC_OK, "get nzcv resumed", __LINE__) && ok;
+  ok = check_case(6, x0 == kExpected && x2 == kExpected + 1 && pc == 0x1e00 && nzcv == 0xd0000000u,
+                  "resumed results", __LINE__) && ok;
+  return ok;
+}
+
 }  // namespace
 
 int idroid_exec_selftest_main(int argc, char** argv) {
@@ -245,18 +314,19 @@ int idroid_exec_selftest_main(int argc, char** argv) {
                  rc, idroid_exec_last_error());
   }
 
-  bool result[5] = {false, false, false, false, false};
+  bool result[6] = {false, false, false, false, false, false};
   if (rt != nullptr) {
     result[0] = case1_mov_ret(rt);
     result[1] = case2_sum_loop(rt);
     result[2] = case3_store_load(rt);
     result[3] = case4_svc(rt);
     result[4] = case5_mul_neon(rt);
+    result[5] = case6_trap_dispatch(rt);
     idroid_exec_runtime_destroy(rt);
   }
 
   bool all = true;
-  for (int i = 0; i < 5; ++i) {
+  for (int i = 0; i < 6; ++i) {
     std::printf("CASE %d: %s\n", i + 1, result[i] ? "PASS" : "FAIL");
     all = all && result[i];
   }
