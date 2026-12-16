@@ -234,7 +234,11 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
     const uint8_t* s = p.pixels + y * p.bytes_per_row;
     if (p.rgba16f) {
       for (uint32_t x = 0; x < p.width; ++x, s += 8, d += 4) {
+#if defined(__aarch64__)
         __fp16 ch[4];
+#else
+        _Float16 ch[4];
+#endif
         memcpy(ch, s, sizeof ch);
         for (int c = 0; c < 3; ++c) {
           float v = ch[c];

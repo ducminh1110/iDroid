@@ -82,8 +82,12 @@ notice.
 
 ## Next steps, in order
 
-1. Fix the cheap compile errors (`ssize_t`, `HWCAP_*` guards) and guard `entry.S` and the
-   `asm` sites with `#ifdef __aarch64__`, so the 32 failing files can be built on x86_64.
+1. **Done (syntax only):** the 41 portable `kernel/*.cpp` pass `g++ -fsyntax-only` on x86_64 and
+   CMake configures there, with the five native-backend files (`entry.S`, `signals.cpp`,
+   `trap.cpp`, `isa_compat.cpp`, `avc.cpp`) left out of the x86_64 source list. On arm64 the
+   preprocessed output of all 45 `.cpp` files is identical and `ikernel` links. Object
+   compilation on x86_64 still fails on AArch64 inline asm in `commpage.cpp`, `counter.cpp`
+   and `shm.cpp`, and the x86_64 tree does not link yet.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

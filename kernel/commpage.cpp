@@ -73,6 +73,7 @@ uint64_t capabilities(int ncpu) {
                0x20 /*Cache64*/ | 0x80 /*FastThreadLocalStorage*/ | 0x800 /*UCNormalMemory*/;
   c |= static_cast<uint64_t>(ncpu & 0xFF) << 16;
   if (ncpu == 1) c |= 0x8000;
+#if defined(__aarch64__)
   if (hw & HWCAP_FPHP) c |= 0x8;                    // FP16
   if (hw & HWCAP_ASIMDHP) c |= 0x200;               // AdvSIMD HPFPCvt
   if (hw & HWCAP_ASIMDFHM) c |= 0x4000;             // FHM
@@ -96,6 +97,7 @@ uint64_t capabilities(int ncpu) {
   if (hw2 & HWCAP2_DCPODP) c |= 0x20000000000000ull;
   if (hw & HWCAP_USCAT) c |= 0x40000000000000ull;  // LSE2
   if (hw & HWCAP_DIT) c |= 0x200000000000000ull;
+#endif
   // Never: SME/SME2 (Apple's ABI for them is not the host's), AMX, TPRO.
   return c;
 }

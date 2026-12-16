@@ -68,12 +68,14 @@ static_assert(__builtin_offsetof(ThreadHost, guest_sigmask) == 84);
 static_assert(__builtin_offsetof(ThreadHost, suspend_count) == 88);
 static_assert(__builtin_offsetof(ThreadHost, fast_q) == 96);
 static_assert(__builtin_offsetof(ThreadHost, fast_uc) == 608);
+#if defined(__aarch64__)
 static_assert(__builtin_offsetof(ThreadHost, fast_fpsr) == 5264);
 static_assert(__builtin_offsetof(ucontext_t, uc_mcontext) == 176);
 static_assert(__builtin_offsetof(mcontext_t, regs) == 8);
 static_assert(__builtin_offsetof(mcontext_t, sp) == 256);
 static_assert(__builtin_offsetof(mcontext_t, pc) == 264);
 static_assert(__builtin_offsetof(mcontext_t, pstate) == 272);
+#endif
 static_assert(sizeof(ThreadHost) <= ThreadHost::kAltStackOffset);
 
 // Sets up the calling host thread to run guest code: alternate stack with its

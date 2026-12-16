@@ -382,11 +382,13 @@ bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
 
 void restart(trap::Ctx& c, const GuestRegs& r) {
   auto& m = c.uc->uc_mcontext;
+#if defined(__aarch64__)
   for (int i = 0; i < 31; ++i) m.regs[i] = 0;
   for (int i = 0; i < 8; ++i) m.regs[i] = r.x[i];
   m.regs[18] = r.x18;
   m.sp = r.sp;
   m.pc = r.pc;
+#endif
   c.th->tsd = r.x18;
   *reinterpret_cast<uint32_t*>(r.x18 + g_reg.mach_thread_self_offset) = c.th->thread_port;
 }

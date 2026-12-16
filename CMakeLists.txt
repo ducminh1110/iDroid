@@ -12,9 +12,11 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtt
 
 # Guest callbacks execute host text with the guest's TLS and reserved x18.
 # Atomic operations must not call host runtime dispatch helpers either.
-set_source_files_properties(kernel/avc.cpp PROPERTIES COMPILE_OPTIONS "-ffixed-x18;-mno-outline-atomics")
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86)$")
+  set_source_files_properties(kernel/avc.cpp PROPERTIES COMPILE_OPTIONS "-ffixed-x18;-mno-outline-atomics")
+endif()
 
-add_executable(ikernel
+set(IDROID_SOURCES
   kernel/main.cpp
   kernel/avc.cpp
   kernel/log.cpp
@@ -62,5 +64,14 @@ add_executable(ikernel
   kernel/threads.cpp
   kernel/kevent.cpp
 )
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86)$")
+  list(REMOVE_ITEM IDROID_SOURCES
+    kernel/avc.cpp
+    kernel/signals.cpp
+    kernel/isa_compat.cpp
+    kernel/entry.S
+    kernel/trap.cpp)
+endif()
+add_executable(ikernel ${IDROID_SOURCES})
 target_include_directories(ikernel PRIVATE kernel)
 target_link_options(ikernel PRIVATE -static)

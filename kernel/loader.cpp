@@ -443,9 +443,13 @@ bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<u
   auto* w = reinterpret_cast<uint32_t*>(tramp);
   constexpr uint32_t kOffTmp15 = static_cast<uint32_t>(__builtin_offsetof(ThreadHost, tmp_x15));
   constexpr uint32_t kOffTmp16 = static_cast<uint32_t>(__builtin_offsetof(ThreadHost, tmp_x16));
+#if defined(__aarch64__)
   constexpr uint32_t kOffFastPc = static_cast<uint32_t>(__builtin_offsetof(ThreadHost, fast_uc) +
                                                         __builtin_offsetof(ucontext_t, uc_mcontext) +
                                                         __builtin_offsetof(mcontext_t, pc));
+#else
+  constexpr uint32_t kOffFastPc = 0;
+#endif
   uint32_t imm_adr = static_cast<uint32_t>(pc_table_off - 4);
   w[0] = 0xF9000000u | ((kOffTmp15 / 8) << 10) | (17u << 5) | 15u;  // str x15, [x17, #TH_TMP15]
   w[1] = 0x10000000u | ((imm_adr & 3u) << 29) | (((imm_adr >> 2) & 0x7FFFFu) << 5) | 15u;  // adr x15, pc_table
