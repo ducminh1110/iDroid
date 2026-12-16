@@ -198,7 +198,12 @@ kept. `LP_NUM_THREADS` (0, 4, 8), pinning `gpu-host` to 2 or 4 cores and keeping
 busy made no clear difference. While it ran, the GPU was nearly idle and the CPU was not
 saturated; most of `gpu-host`'s time was in futex wake-ups (a profile of the symbolized build:
 kernel 31 %, libc 27 %, the Vulkan driver 14 %, `libreims_vgpu` 10 %), so the limit may be
-per-render-pass latency in this VM. That is a guess, not shown. A boot to the login window
+per-render-pass latency in this VM. That is a guess, not shown. What `--log frames` showed
+while dragging the Safari window: a swap every 50 to 150 ms with the GPU host never behind,
+`gpu-host` at 0.2 of a core, WindowServer's calls into the GPU host taking 30 to 300 ms of
+each second (a command-buffer submit, selector 0x105, 10 to 15 ms on average, over 100 ms at
+times), and a swap rate that did not move with `IDROID_REFRESH` 60 or 120. A 960x540 panel
+gave 6.8 against 4.5 to 5.8 (one run each). A boot to the login window
 takes about 22 s on a clean start.
 
 Guest code that needs an Armv8.5 instruction the host lacks is emulated by `ikernel`

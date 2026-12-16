@@ -18,7 +18,8 @@
 # python3-pil are (the image's runtime packages).
 #
 # Environment for start: IDROID_DEVICE (default MacBookAir10,1), IDROID_MAC_PANEL (default
-# 1280x720@166), IDROID_ARGS, LP_NUM_THREADS; the rest of docker/entrypoint.sh's. The web viewer
+# 1280x720@166), and every other IDROID_* and LP_* variable (IDROID_ARGS, IDROID_REFRESH,
+# LP_NUM_THREADS, ...), which go on to docker/entrypoint.sh. The web viewer
 # listens on 0.0.0.0:8080 (IDROID_WEB_PORT) and has no authentication.
 set -eu
 
@@ -60,13 +61,15 @@ start() {
     sudo ln -sf "$DIR/bin/ikernel" /usr/local/bin/ikernel
     sudo ln -sf "$DIR/bin/fwprep" /usr/local/bin/fwprep
     # Without a pty on stderr the macOS guest has stalled early in boot (cause not found).
+    # Every IDROID_* and LP_* variable of this shell goes to the entrypoint (sudo drops them).
+    local pass=() v
+    for v in $(compgen -e | grep -E '^(IDROID_|LP_)'); do pass+=("$v=${!v}"); done
     sudo setsid nohup env \
         IDROID_DATA="$DIR/data" \
         IDROID_DEVICE="${IDROID_DEVICE:-MacBookAir10,1}" \
         IDROID_MAC_PANEL="${IDROID_MAC_PANEL:-1280x720@166}" \
-        IDROID_ARGS="${IDROID_ARGS:-}" \
-        ${LP_NUM_THREADS:+LP_NUM_THREADS=$LP_NUM_THREADS} \
         VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
+        "${pass[@]}" \
         script -qfc /opt/idroid/docker/entrypoint.sh "$LOG" > /dev/null 2>&1 < /dev/null &
     echo "started; log $LOG; viewer http://0.0.0.0:${IDROID_WEB_PORT:-8080}"
 }
