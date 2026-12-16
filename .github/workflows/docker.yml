@@ -60,6 +60,10 @@ on:
         description: 'Xcode folder suffix on that runner (default 27.2; e.g. 26.6)'
         required: false
         default: '27.2'
+      dns_apk:
+        description: 'APK to take the macOS network daemon (assets/daemons-mac/idroid-dns) from; empty for the pinned v0.9 release of tiann/iDroid'
+        required: false
+        default: ''
       bundle_run:
         description: 'Run id to take reims-graphics-mac from, instead of building it on a Mac runner; empty to build'
         required: false
@@ -136,6 +140,27 @@ jobs:
           mkdir -p docker/gpu-bundle-mac
           tar -C docker/gpu-bundle-mac -xzf "$RUNNER_TEMP/mac-bundle/reims-graphics-mac.tar.gz"
           ls -R docker/gpu-bundle-mac | head -20
+
+      # macOS stays offline without idroid-dns (guest/dns/idroid-dns.c, a macOS build of it):
+      # the image takes the one tiann/iDroid's release APK carries, built from that source. It
+      # is not committed (docker/guest-mac/ is ignored) and the image is made without it where
+      # this step fails.
+      - name: macOS network daemon
+        continue-on-error: true
+        env:
+          DNS_APK: ${{ inputs.dns_apk }}
+        run: |
+          pinned=https://github.com/tiann/iDroid/releases/download/v0.9/iDroid-v0.9.apk
+          sha256=b424904ba5ea6f57299676a81d3735caed39fbfc4c694d117f353bf8998b0a40
+          url="${DNS_APK:-$pinned}"
+          curl -fsSL "$url" -o "$RUNNER_TEMP/idroid.apk"
+          mkdir -p docker/guest-mac
+          unzip -p "$RUNNER_TEMP/idroid.apk" assets/daemons-mac/idroid-dns > docker/guest-mac/idroid-dns-mac
+          if [ "$url" = "$pinned" ]; then
+            echo "$sha256  docker/guest-mac/idroid-dns-mac" | sha256sum -c -
+          fi
+          chmod 755 docker/guest-mac/idroid-dns-mac
+          ls -l docker/guest-mac
 
       - uses: docker/setup-buildx-action@v4
 

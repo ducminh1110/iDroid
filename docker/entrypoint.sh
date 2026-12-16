@@ -42,11 +42,18 @@ REFRESH_JOBS=0
 if [ "$DEVICE" = "$MAC_DEVICE" ]; then
   # The macOS builds of the guest components (scripts/build-dns.sh and scripts/build-audio.sh
   # make them next to the iOS ones, with a macOS SDK). The iOS ones are not installed here.
-  if [ -f /opt/idroid/guest/idroid-dns-mac ]; then
-    mkdir -p "$ROOT_DIR/usr/libexec"
-    cp -f /opt/idroid/guest/idroid-dns-mac "$ROOT_DIR/usr/libexec/idroid-dns"
-    chmod 755 "$ROOT_DIR/usr/libexec/idroid-dns"
-  fi
+  # Without idroid-dns macOS has no network service and says it is offline (Safari: "You Are
+  # Not Connected to the Internet"): the daemon publishes en0 and its DNS server to configd,
+  # and the sockets themselves go through the host's. The image carries it in
+  # docker/guest-mac/ (the Docker workflow puts it there).
+  for d in /opt/idroid/guest/idroid-dns-mac /opt/idroid/docker/guest-mac/idroid-dns-mac; do
+    if [ -f "$d" ]; then
+      mkdir -p "$ROOT_DIR/usr/libexec"
+      cp -f "$d" "$ROOT_DIR/usr/libexec/idroid-dns"
+      chmod 755 "$ROOT_DIR/usr/libexec/idroid-dns"
+      break
+    fi
+  done
   if [ -f /opt/idroid/guest/iDroidAudio-mac.driver/Contents/MacOS/iDroidAudio ] \
      && [ -f /opt/idroid/guest/iDroidAudio-mac.driver/Contents/Info.plist ]; then
     HAL_DIR="$ROOT_DIR/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"
