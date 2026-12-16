@@ -13,6 +13,7 @@
 #include <bit>
 #include <cerrno>
 #include <cstdint>
+#include <cmath>
 #include <cstring>
 #include <new>
 
@@ -26,7 +27,7 @@
 namespace idroid::isa_compat {
 namespace {
 
-bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3;
+bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3, g_frint;
 std::atomic<bool> g_cntpct{false};
 bool g_pacga_stubs = true;
 std::array<uint64_t, 2> g_generic_key;
@@ -274,6 +275,84 @@ bool sha3(mcontext_t& m, uint32_t insn) {
   return true;
 }
 
+
+// FEAT_FRINTTS (FRINT32Z, FRINT32X, FRINT64Z, FRINT64X, scalar single and double): rounds to an
+// integral value that an int32 or int64 can hold, and gives the most negative one (with the
+// Invalid Operation flag) where the input is out of range or not a number. JavaScriptCore's
+// Math functions in macOS 27's WebContent use them; ARMv8.2-A cores such as Neoverse-N1 and
+// Cortex-A76 take SIGILL.
+template <typename Float>
+Float frint_round(Float x, bool zero, unsigned mode, uint32_t& flags) {
+  Float r;
+  if (zero) {
+    r = std::trunc(x);
+  } else if (mode == 1) {
+    r = std::ceil(x);
+  } else if (mode == 2) {
+    r = std::floor(x);
+  } else if (mode == 3) {
+    r = std::trunc(x);
+  } else {
+    r = std::round(x);  // nearest, ties to even
+    if (std::fabs(x - std::trunc(x)) == Float(0.5)) r = Float(2) * std::round(x / Float(2));
+  }
+  if (r != x) flags |= 1u << 4;  // Inexact
+  return r;
+}
+
+template <typename Float>
+Float frint_fit(Float x, bool zero, unsigned mode, int bits, uint32_t& flags) {
+  const Float limit = std::ldexp(Float(1), bits - 1);  // 2^31 or 2^63
+  const Float lowest = -limit;
+  if (std::isnan(x) || std::isinf(x)) {
+    flags |= 1u;  // Invalid Operation
+    return lowest;
+  }
+  uint32_t inexact = 0;
+  const Float r = frint_round(x, zero, mode, inexact);
+  if (r >= limit || r < lowest) {
+    flags |= 1u;
+    return lowest;
+  }
+  flags |= inexact;
+  return r;
+}
+
+bool frint(mcontext_t& m, uint32_t insn) {
+  if ((insn & 0xff207c00u) != 0x1e204000u) return false;
+  const unsigned type = (insn >> 22) & 3;
+  const unsigned opcode = (insn >> 15) & 0x3f;
+  if (type > 1 || opcode < 0x10 || opcode > 0x13) return false;
+  auto* fp = fp_context(m);
+  if (!fp) return false;
+  const unsigned rn = (insn >> 5) & 31;
+  const unsigned rd = insn & 31;
+  const bool zero = !(opcode & 1);  // 0x10 FRINT32Z, 0x11 FRINT32X, 0x12 FRINT64Z, 0x13 FRINT64X
+  const int bits = opcode >= 0x12 ? 64 : 32;
+  const unsigned mode = (fp->fpcr >> 22) & 3;
+  uint32_t flags = 0;
+  if (type == 1) {
+    double x, r;
+    const uint64_t in = static_cast<uint64_t>(fp->vregs[rn]);
+    memcpy(&x, &in, sizeof x);
+    r = frint_fit<double>(x, zero, mode, bits, flags);
+    uint64_t out;
+    memcpy(&out, &r, sizeof out);
+    fp->vregs[rd] = out;
+  } else {
+    float x, r;
+    const uint32_t in = static_cast<uint32_t>(fp->vregs[rn]);
+    memcpy(&x, &in, sizeof x);
+    r = frint_fit<float>(x, zero, mode, bits, flags);
+    uint32_t out;
+    memcpy(&out, &r, sizeof out);
+    fp->vregs[rd] = out;
+  }
+  fp->fpsr |= flags;
+  m.pc += 4;
+  return true;
+}
+
 }  // namespace
 
 bool emulates_address_pac() { return g_address_pac; }
@@ -289,13 +368,14 @@ void init() {
   g_generic_pac = !(hwcap & HWCAP_PACG);
   g_rcpc = !(hwcap & HWCAP_LRCPC);
   g_sha3 = !(hwcap & HWCAP_SHA3);
+  g_frint = !(getauxval(AT_HWCAP2) & (1ul << 8));  // HWCAP2_FRINT
   // (also where the processor has PACGA: the shared cache may ask for it all the same, see emulate())
   if (getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
     fatal("cannot initialize software PACGA key");
-  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3)
-    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
+  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3 || g_frint)
+    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
          g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "",
-         g_rcpc ? " RCpc" : "", g_sha3 ? " SHA3" : "");
+         g_rcpc ? " RCpc" : "", g_sha3 ? " SHA3" : "", g_frint ? " FRINTTS" : "");
 }
 
 // The host lets a guest read these counters only where its kernel enables them at EL0 (CNTKCTL_EL1),
@@ -359,12 +439,13 @@ bool emulate(ucontext_t* uc) {
   // the shared cache alone (tools/fwprep/cache.go: Options.SoftPacga).
   if ((insn & 0xffff8000u) == 0x8000u && m.pc >= vm::kSharedRegionBase && m.pc < vm::kAllocHint)
     return generic_pac(m, (insn >> 10) & 31, (insn >> 5) & 31, insn & 31);
-  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;
+  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3 && !g_frint) return false;
   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
   if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)
     return sha3(m, insn);
+  if (g_frint && frint(m, insn)) return true;
   if (g_generic_pac && pacga::is_pacga(insn)) {
     const unsigned rd = insn & 31;
     const unsigned rn = (insn >> 5) & 31;
