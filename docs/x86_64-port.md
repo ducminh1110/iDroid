@@ -102,6 +102,14 @@ notice.
    dummy `/sbin/launchd` it stops at the first stub, `idroid::create_host_thread`: that is
    where guest execution would start, and where the translated backend plugs in. On arm64
    all 45 preprocessed sources are identical and the stub file is not compiled.
+2c. **Measured, not integrated:** a standalone program (not in this repo) ran five hand-encoded
+   arm64 snippets through `stela-compiler` + `stela-engine` on x86_64 Linux and all five
+   gave the expected results: `mov`, a sum loop, a store/load at a 16 KiB-aligned mapped
+   address, `svc #0x80` returned to a host callback that set `x0` and resumed, and a
+   64-bit multiply plus a NEON add. Translating one 256-instruction block took about
+   0.1 ms. A register-only loop of 100 million iterations ran 1.3 to 1.4 times slower than
+   the same loop in `gcc -O2` C on the same machine. That is the best case (no memory, no
+   calls); real guest code such as dyld or WebKit has not been measured.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
