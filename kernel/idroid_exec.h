@@ -90,6 +90,10 @@ void idroid_exec_runtime_destroy(IdroidExecRuntime* runtime);
 // Copy an immutable ARM64 code snapshot into the runtime at guest address base.
 int idroid_exec_register_code(IdroidExecRuntime* runtime, uint64_t base,
                               const uint8_t* code, size_t len);
+// Register executable code for running only (no extra probe snapshot kept; Stela
+// still copies the bytes once into its owned immutable CodeRegion).
+int idroid_exec_register_code_runtime(IdroidExecRuntime* runtime, uint64_t base,
+                                      const uint8_t* code, size_t len);
 
 // Map a guest memory region at its exact native address. initial_bytes may be
 // NULL when initial_bytes_len is zero; rwx_flags uses IDROID_EXEC_MEM_*.

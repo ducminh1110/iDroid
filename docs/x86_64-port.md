@@ -205,6 +205,17 @@ notice.
    this (the local copy is a shallow checkout and the agent had no network), and the licence
    of a binary built with the option ON and these patches, which still needs a human review
    before anything is distributed.
+3j. **First real run, stops at a translator error (reproduced):** `ikernel --dyld-run ROOT
+   [--budget N] [--log trap]` (translator option ON, patched Stela) maps `/usr/bin/true`, the
+   real dyld, its trampoline page and a stack, registers 3 code ranges (819200 bytes) and runs
+   dyld from its entry with the exact `SYSTEM_MODE` profile, fixed test pointer-authentication
+   keys and SVC routing into `trap::dispatch` (that last part is written but has never been
+   reached). Result: 0 SVCs, `stop=ERROR rc=-2 pc=0x104030384 error=invalid block native
+   source map offset`: a Stela block-artifact validation failure (the first native source-map
+   offset is 4, Stela expects 0), not a guest fault and not a kernel stub. Also found: the
+   shared cache cannot be mapped yet because `loader::reset_and_map_shared_cache` reaches the
+   aborting x86 stub `isa_compat::forget_all`, so the run goes without it; its 82 executable
+   mappings total about 4.7 GB, which the shim's code registration would copy at least once.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

@@ -101,7 +101,13 @@ void log_crash_messages() { not_implemented("idroid::log_crash_messages"); }
 void probe_add(uint64_t, int, int, int64_t, int64_t) { not_implemented("idroid::probe_add"); }
 void poke_add(uint64_t, uint32_t) { not_implemented("idroid::poke_add"); }
 void probes_enable(bool) { not_implemented("idroid::probes_enable"); }
+// Probes cannot be configured on the translated backend (probe_add/poke_add
+// abort), so none is configured: map_macho takes the deterministic no-ASLR path.
+#if defined(IDROID_X86_TRANSLATOR)
+bool probes_configured() { return false; }
+#else
 bool probes_configured() { not_implemented("idroid::probes_configured"); }
+#endif
 void probes_before_fork() { not_implemented("idroid::probes_before_fork"); }
 void probes_after_fork() { not_implemented("idroid::probes_after_fork"); }
 

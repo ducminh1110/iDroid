@@ -224,6 +224,8 @@ static HOST_COUNTER_START: OnceLock<Instant> = OnceLock::new();
 struct HostSystemDispatcher {
     last_counter: u64,
     tco: bool,
+    /// Set when a guest SVC stops the run so the caller sees a trap stop.
+    pending_svc: Option<(u32, u64, u64)>,
 }
 
 impl HostSystemDispatcher {
@@ -232,6 +234,7 @@ impl HostSystemDispatcher {
         Self {
             last_counter: 0,
             tco: false,
+            pending_svc: None,
         }
     }
 
@@ -396,9 +399,20 @@ impl Dispatcher for HostSystemDispatcher {
             SystemOperation::Wait { .. } => Err(Failure::Backend(format!(
                 "blocking WAIT instruction is not serviced by the host dispatcher at pc={pc:#x} word={word:#010x}"
             ))),
-            SystemOperation::Exception(operation) => Err(Failure::Backend(format!(
-                "guest exception {operation:?} at pc={pc:#x} word={word:#010x}"
-            ))),
+            SystemOperation::Exception(operation) => {
+                if let stela_compiler::aarch64::system::exception::Operation::SupervisorCall {
+                    immediate,
+                } = operation
+                {
+                    self.pending_svc = Some((u32::from(immediate), pc, next.0));
+                    return Err(Failure::Backend(format!(
+                        "guest supervisor call at pc={pc:#x} word={word:#010x}"
+                    )));
+                }
+                Err(Failure::Backend(format!(
+                    "guest exception {operation:?} at pc={pc:#x} word={word:#010x}"
+                )))
+            }
             other => Err(Failure::Backend(format!(
                 "unhandled System operation {other:?} at pc={pc:#x} word={word:#010x}"
             ))),
@@ -545,6 +559,39 @@ pub extern "C" fn idroid_exec_register_code(
                 }
                 IDROID_EXEC_OK
             }
+            Err(error) => engine_error(error),
+        }
+    })
+}
+
+/// Register an executable code range for execution only, without keeping the
+/// extra probe snapshot used by `idroid_exec_translate_block`. The bytes are
+/// still copied once into Stela's owned immutable `CodeRegion` snapshot
+/// (BlockRuntime::register_code takes Vec<u8>).
+#[unsafe(no_mangle)]
+pub extern "C" fn idroid_exec_register_code_runtime(
+    runtime: *mut IdroidExecRuntime,
+    base: u64,
+    code: *const u8,
+    len: usize,
+) -> i32 {
+    ffi(|| {
+        if runtime.is_null() {
+            return invalid("runtime is null");
+        }
+        if code.is_null() {
+            return invalid("code is null");
+        }
+        if len == 0 {
+            return invalid("code length is zero");
+        }
+        // SAFETY: runtime is live and exclusively borrowed for this call; the caller
+        // supplies len readable bytes at code.
+        let rt = unsafe { &mut *runtime };
+        // SAFETY: code is non-null and len bytes are readable for the call.
+        let bytes = unsafe { slice::from_raw_parts(code, len) }.to_vec();
+        match rt.runtime.register_code(GuestAddress(base), bytes) {
+            Ok(_) => IDROID_EXEC_OK,
             Err(error) => engine_error(error),
         }
     })
@@ -975,19 +1022,32 @@ pub extern "C" fn idroid_exec_run_with_system(
                 set_last_error(detail);
             }
             StopReason::SystemFailure { instruction, failure } => {
-                *out = IdroidExecStop {
-                    reason: IDROID_EXEC_STOP_SYSTEM,
-                    trapping_pc: instruction.instruction_pc.0,
-                    exception_return_pc: instruction.next_pc.0,
-                    blocks_executed: blocks as u64,
-                    ..IdroidExecStop::default()
-                };
-                set_last_error(&format!(
-                    "System instruction at pc={:#x} word={:#010x} failed: {}",
-                    instruction.instruction_pc.0,
-                    instruction.word,
-                    failure_text(failure)
-                ));
+                if let Some((immediate, trapping, ret)) = dispatcher.pending_svc.take() {
+                    *out = IdroidExecStop {
+                        reason: IDROID_EXEC_STOP_SVC,
+                        trap_kind: IDROID_EXEC_TRAP_SVC,
+                        svc_immediate: immediate,
+                        trapping_pc: trapping,
+                        exception_return_pc: ret,
+                        blocks_executed: blocks as u64,
+                        ..IdroidExecStop::default()
+                    };
+                    set_last_error("");
+                } else {
+                    *out = IdroidExecStop {
+                        reason: IDROID_EXEC_STOP_SYSTEM,
+                        trapping_pc: instruction.instruction_pc.0,
+                        exception_return_pc: instruction.next_pc.0,
+                        blocks_executed: blocks as u64,
+                        ..IdroidExecStop::default()
+                    };
+                    set_last_error(&format!(
+                        "System instruction at pc={:#x} word={:#010x} failed: {}",
+                        instruction.instruction_pc.0,
+                        instruction.word,
+                        failure_text(failure)
+                    ));
+                }
             }
             StopReason::SystemEntryFailure { instruction_pc, word, failure } => {
                 *out = IdroidExecStop {
@@ -1117,19 +1177,32 @@ pub extern "C" fn idroid_exec_run_with_system_and_pauth(
                 set_last_error(detail);
             }
             StopReason::SystemFailure { instruction, failure } => {
-                *out = IdroidExecStop {
-                    reason: IDROID_EXEC_STOP_SYSTEM,
-                    trapping_pc: instruction.instruction_pc.0,
-                    exception_return_pc: instruction.next_pc.0,
-                    blocks_executed: blocks as u64,
-                    ..IdroidExecStop::default()
-                };
-                set_last_error(&format!(
-                    "System instruction at pc={:#x} word={:#010x} failed: {}",
-                    instruction.instruction_pc.0,
-                    instruction.word,
-                    failure_text(failure)
-                ));
+                if let Some((immediate, trapping, ret)) = dispatcher.pending_svc.take() {
+                    *out = IdroidExecStop {
+                        reason: IDROID_EXEC_STOP_SVC,
+                        trap_kind: IDROID_EXEC_TRAP_SVC,
+                        svc_immediate: immediate,
+                        trapping_pc: trapping,
+                        exception_return_pc: ret,
+                        blocks_executed: blocks as u64,
+                        ..IdroidExecStop::default()
+                    };
+                    set_last_error("");
+                } else {
+                    *out = IdroidExecStop {
+                        reason: IDROID_EXEC_STOP_SYSTEM,
+                        trapping_pc: instruction.instruction_pc.0,
+                        exception_return_pc: instruction.next_pc.0,
+                        blocks_executed: blocks as u64,
+                        ..IdroidExecStop::default()
+                    };
+                    set_last_error(&format!(
+                        "System instruction at pc={:#x} word={:#010x} failed: {}",
+                        instruction.instruction_pc.0,
+                        instruction.word,
+                        failure_text(failure)
+                    ));
+                }
             }
             StopReason::SystemEntryFailure { instruction_pc, word, failure } => {
                 *out = IdroidExecStop {
