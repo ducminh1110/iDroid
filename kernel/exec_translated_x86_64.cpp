@@ -7,10 +7,20 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
 #include <ucontext.h>
 
 #include "idroid_exec.h"
+#include "loader.h"
+#include "log.h"
+#include "macho.h"
+#include "path.h"
 #include "trap.h"
+#include "vm.h"
 
 namespace {
 
@@ -297,14 +307,233 @@ bool case6_trap_dispatch(IdroidExecRuntime* rt) {
 
 }  // namespace
 
+namespace {
+
+uint32_t probe_read32(const uint8_t* p) {
+  uint32_t v;
+  std::memcpy(&v, p, sizeof v);
+  return v;
+}
+
+uint64_t probe_read64(const uint8_t* p) {
+  uint64_t v;
+  std::memcpy(&v, p, sizeof v);
+  return v;
+}
+
+struct DyldSegment {
+  uint64_t vmaddr;
+  uint64_t vmsize;
+  uint64_t fileoff;
+  uint64_t filesize;
+  uint32_t initprot;
+};
+
+bool parse_dyld_segments(const idroid::loader::Image& img, std::vector<DyldSegment>* segments,
+                         uint64_t* slide_out) {
+  const uint8_t* hdr = reinterpret_cast<const uint8_t*>(img.mh);
+  const idroid::macho::Header header = idroid::macho::parse_header(hdr);
+  if (header.magic != idroid::macho::kMagic64 ||
+      header.cputype != idroid::macho::kCpuTypeArm64) {
+    std::fprintf(stderr, "dyld probe: mapped header is not arm64 Mach-O (magic=%#x cputype=%#x)\n",
+                 header.magic, header.cputype);
+    return false;
+  }
+  if (!idroid::macho::commands_in_file(header.sizeofcmds, 32 + header.sizeofcmds)) {
+    std::fprintf(stderr, "dyld probe: load command table is not bounded\n");
+    return false;
+  }
+  const uint8_t* cmds = hdr + idroid::macho::kHeaderSize;
+  std::vector<DyldSegment> raw;
+  uint32_t off = 0;
+  for (uint32_t i = 0; i < header.ncmds; ++i) {
+    uint32_t cmd = 0;
+    uint32_t size = idroid::macho::command_at(cmds, header.sizeofcmds, off, &cmd);
+    if (!size) {
+      std::fprintf(stderr, "dyld probe: bad load command %u at offset %u\n", i, off);
+      return false;
+    }
+    if (cmd == 0x19 && size >= 72) {
+      DyldSegment s{};
+      s.vmaddr = probe_read64(cmds + off + 24);
+      s.vmsize = probe_read64(cmds + off + 32);
+      s.fileoff = probe_read64(cmds + off + 40);
+      s.filesize = probe_read64(cmds + off + 48);
+      s.initprot = probe_read32(cmds + off + 60);
+      raw.push_back(s);
+    }
+    off += size;
+  }
+  // loader::map_macho (kernel/loader.cpp:1082) records mh as the last fileoff==0
+  // segment's slid vmaddr; recover the slide from that segment.
+  bool have_slide = false;
+  for (const DyldSegment& s : raw) {
+    if (s.fileoff == 0 && s.filesize != 0 && img.mh >= s.vmaddr) {
+      const uint64_t candidate = img.mh - s.vmaddr;
+      if (s.vmaddr + candidate == img.mh) {
+        *slide_out = candidate;
+        have_slide = true;
+      }
+    }
+  }
+  if (!have_slide) {
+    std::fprintf(stderr, "dyld probe: no fileoff==0 segment matches mapped header %#llx\n",
+                 static_cast<unsigned long long>(img.mh));
+    return false;
+  }
+  for (const DyldSegment& s : raw) {
+    if (!s.vmsize) continue;
+    const uint64_t vmaddr = s.vmaddr + *slide_out;
+    if (vmaddr < idroid::vm::kGuestLo) continue;
+    DyldSegment m = s;
+    m.vmaddr = vmaddr;
+    segments->push_back(m);
+  }
+  return true;
+}
+
+int run_dyld_probe(const char* root) {
+  idroid::log_init();
+  idroid::path::set_root(root);
+  idroid::vm::reserve_all();
+  idroid::loader::Image dyld;
+  const int err = idroid::loader::map_dylinker("/usr/lib/dyld", &dyld);
+  if (err != 0) {
+    std::fprintf(stderr, "dyld probe: map_dylinker failed: errno=%d\n", err);
+    return 1;
+  }
+  std::vector<DyldSegment> segments;
+  uint64_t slide = 0;
+  if (!parse_dyld_segments(dyld, &segments, &slide)) return 1;
+  if (segments.empty()) {
+    std::fprintf(stderr, "dyld probe: mapped dyld has no segments\n");
+    return 1;
+  }
+  uint64_t base = ~uint64_t(0), end = 0;
+  for (const DyldSegment& s : segments) {
+    if (s.vmaddr < base) base = s.vmaddr;
+    if (s.vmaddr + s.vmsize > end) end = s.vmaddr + s.vmsize;
+  }
+  std::printf("dyld mapping: guest_base=0x%llx size=0x%llx entry=0x%llx segments=%zu\n",
+              static_cast<unsigned long long>(base),
+              static_cast<unsigned long long>(end - base),
+              static_cast<unsigned long long>(dyld.entry), segments.size());
+
+  IdroidExecRuntime* rt = nullptr;
+  int rc = idroid_exec_runtime_create(nullptr, &rt);
+  if (rc != IDROID_EXEC_OK || rt == nullptr) {
+    std::fprintf(stderr, "dyld probe: runtime create failed: rc=%d (%s)\n", rc,
+                 idroid_exec_last_error());
+    return 1;
+  }
+  int registered = 0;
+  for (const DyldSegment& s : segments) {
+    if (!(s.initprot & 4) || !s.filesize) continue;
+    rc = idroid_exec_register_code(rt, s.vmaddr,
+                                   reinterpret_cast<const uint8_t*>(s.vmaddr),
+                                   static_cast<size_t>(s.filesize));
+    if (rc != IDROID_EXEC_OK) {
+      std::fprintf(stderr, "dyld probe: register_code at %#llx+%#llx failed: rc=%d (%s)\n",
+                   static_cast<unsigned long long>(s.vmaddr),
+                   static_cast<unsigned long long>(s.filesize), rc, idroid_exec_last_error());
+      idroid_exec_runtime_destroy(rt);
+      return 1;
+    }
+    ++registered;
+  }
+  if (registered == 0) {
+    std::fprintf(stderr, "dyld probe: no executable segments to register\n");
+    idroid_exec_runtime_destroy(rt);
+    return 1;
+  }
+
+  constexpr size_t kBlockBudget = 200;
+  std::deque<uint64_t> queue;
+  std::set<uint64_t> seen;
+  std::map<std::string, int> groups;
+  struct Failure {
+    uint64_t block_pc;
+    uint64_t insn_pc;
+    uint32_t word;
+    bool has_word;
+    std::string error;
+    std::string group;
+  };
+  std::vector<Failure> failures;
+  queue.push_back(dyld.entry);
+  seen.insert(dyld.entry);
+  size_t attempted = 0, translated = 0, failed = 0;
+  uint64_t total_instructions = 0;
+  while (!queue.empty() && attempted < kBlockBudget) {
+    const uint64_t pc = queue.front();
+    queue.pop_front();
+    ++attempted;
+    IdroidExecBlockInfo info{};
+    rc = idroid_exec_translate_block(rt, pc, &info);
+    if (rc == IDROID_EXEC_OK) {
+      ++translated;
+      total_instructions += info.source_bytes / 4;
+      for (uint32_t i = 0; i < info.successor_count; ++i) {
+        const uint64_t target = info.successors[i];
+        if (seen.insert(target).second) queue.push_back(target);
+      }
+    } else {
+      ++failed;
+      Failure f{};
+      f.block_pc = pc;
+      f.insn_pc = info.error_pc;
+      f.word = info.error_word;
+      f.has_word = info.has_error_word != 0;
+      f.error = idroid_exec_last_error();
+      f.group = idroid_exec_last_error_group();
+      groups[f.group]++;
+      failures.push_back(f);
+    }
+  }
+  std::printf("blocks_attempted: %zu\n", attempted);
+  std::printf("blocks_translated: %zu\n", translated);
+  std::printf("blocks_failed: %zu\n", failed);
+  std::printf("arm64_instructions: %llu\n", static_cast<unsigned long long>(total_instructions));
+  for (size_t i = 0; i < failures.size(); ++i) {
+    const Failure& f = failures[i];
+    std::printf("FAIL %zu: block_pc=0x%llx insn_pc=0x%llx word=", i + 1,
+                static_cast<unsigned long long>(f.block_pc),
+                static_cast<unsigned long long>(f.insn_pc));
+    if (f.has_word) {
+      std::printf("0x%08x", f.word);
+    } else {
+      std::printf("n/a");
+    }
+    std::printf(" error=%s\n", f.error.c_str());
+  }
+  std::printf("failure_groups:\n");
+  for (const auto& entry : groups) {
+    std::printf("  %d  %s\n", entry.second, entry.first.c_str());
+  }
+  idroid_exec_runtime_destroy(rt);
+  return 0;
+}
+
+}  // namespace
+
 int idroid_exec_selftest_main(int argc, char** argv) {
   bool requested = false;
+  int probe_root = -1;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--exec-selftest") == 0) {
       requested = true;
       break;
     }
+    if (std::strcmp(argv[i], "--dyld-probe") == 0) {
+      if (i + 1 >= argc) {
+        std::fprintf(stderr, "ikernel: --dyld-probe needs a firmware root directory\n");
+        return 2;
+      }
+      probe_root = i + 1;
+      break;
+    }
   }
+  if (probe_root >= 0) return run_dyld_probe(argv[probe_root]);
   if (!requested) return -1;
 
   IdroidExecRuntime* rt = nullptr;

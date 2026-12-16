@@ -134,6 +134,15 @@ notice.
    with 1000), checks x0, x1 and the carry flag, then resumes the guest. That call needs no
    process table or `ThreadHost` (`current_thread()` returns null on this backend). Anything
    that does need them (threads, signals, `fork`, Mach ports) still aborts.
+3d. **Done, opt-in, first real-code result:** `ikernel --dyld-probe ROOT` (translator option ON)
+   maps the firmware root's real `/usr/lib/dyld` with the existing loader (no loader change
+   needed on x86_64; only `isa_compat::note_image` became a no-op) at guest base
+   `0x104000000`, entry `0x104004bf0`, 7 segments, then translates blocks from the entry point
+   without running them. Result: the entry block (5 instructions) translates; the next block at
+   `0x104030380` fails on `pacibsp` (`0xd503237f`), because Stela's default `ORDINARY` runtime
+   profile has pointer authentication off. Next: switch the shim to a profile with
+   `Features::POINTER_AUTHENTICATION` (software QARMA5) and re-run the probe to see the next
+   unsupported instruction. Nothing from the firmware root is in the repository.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

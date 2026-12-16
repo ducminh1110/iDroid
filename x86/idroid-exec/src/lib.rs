@@ -13,9 +13,12 @@ use std::path::PathBuf;
 use std::ptr;
 use std::slice;
 
-use stela_compiler::GuestAddress;
-use stela_compiler::GuestState;
-use stela_compiler::block::{SynchronousTrap, TrapKind};
+use stela_compiler::block::{
+    MAX_BLOCK_INSTRUCTIONS, SynchronousTrap, TrapKind, analyze_and_plan,
+};
+use stela_compiler::{
+    CompileErrorKind, GuestAddress, GuestState, Options, UnsupportedReason,
+};
 use stela_engine::blocks::{BlockRuntime, StopReason, ThreadState};
 use stela_engine::memory::{MemoryRegionSpec, OwnedMemory};
 
@@ -41,12 +44,31 @@ pub const IDROID_EXEC_MEM_EXEC: u32 = 4;
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("").expect("empty CString"));
+    static LAST_GROUP: RefCell<CString> = RefCell::new(CString::new("").expect("empty CString"));
+}
+
+fn clean_cstring(message: &str) -> CString {
+    let clean: String = message.chars().map(|c| if c == '\0' { ' ' } else { c }).collect();
+    CString::new(clean).unwrap_or_else(|_| CString::new("error").expect("literal CString"))
 }
 
 fn set_last_error(message: &str) {
-    let clean: String = message.chars().map(|c| if c == '\0' { ' ' } else { c }).collect();
-    let value = CString::new(clean).unwrap_or_else(|_| CString::new("error").expect("literal CString"));
+    let value = clean_cstring(message);
     let _ = LAST_ERROR.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            *slot = value.clone();
+        }
+    });
+    let _ = LAST_GROUP.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            *slot = value;
+        }
+    });
+}
+
+fn set_last_group(message: &str) {
+    let value = clean_cstring(message);
+    let _ = LAST_GROUP.try_with(|cell| {
         if let Ok(mut slot) = cell.try_borrow_mut() {
             *slot = value;
         }
@@ -89,6 +111,9 @@ pub struct IdroidExecRuntime {
     memory: Vec<OwnedMemory>,
     cache_dir: PathBuf,
     cache_owned: bool,
+    /// Source snapshots registered through `idroid_exec_register_code`, kept so the
+    /// translation probe can ask the compiler about a block without executing it.
+    codes: Vec<(u64, Vec<u8>)>,
 }
 
 /// Opaque guest thread state.
@@ -188,6 +213,7 @@ pub extern "C" fn idroid_exec_runtime_create(
             memory: Vec::new(),
             cache_dir: path,
             cache_owned: owned,
+            codes: Vec::new(),
         });
         // SAFETY: handle is a fresh heap allocation whose ownership moves to the caller.
         unsafe { *out_runtime = Box::into_raw(handle) };
@@ -232,8 +258,16 @@ pub extern "C" fn idroid_exec_register_code(
         let rt = unsafe { &mut *runtime };
         // SAFETY: code is non-null and len bytes are readable for the call.
         let bytes = unsafe { slice::from_raw_parts(code, len) }.to_vec();
+        let snapshot = bytes.clone();
         match rt.runtime.register_code(GuestAddress(base), bytes) {
-            Ok(_) => IDROID_EXEC_OK,
+            Ok(_) => {
+                if let Some(slot) = rt.codes.iter_mut().find(|(b, _)| *b == base) {
+                    slot.1 = snapshot;
+                } else {
+                    rt.codes.push((base, snapshot));
+                }
+                IDROID_EXEC_OK
+            }
             Err(error) => engine_error(error),
         }
     })
@@ -565,11 +599,248 @@ pub extern "C" fn idroid_exec_run(
     })
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct IdroidExecBlockInfo {
+    pub source_bytes: u64,
+    pub error_pc: u64,
+    pub error_word: u32,
+    pub has_error_word: u32,
+    pub successor_count: u32,
+    pub reserved: u32,
+    pub successors: [u64; 16],
+}
+
+const MAX_SUCCESSORS: usize = 16;
+
+fn empty_block_info() -> IdroidExecBlockInfo {
+    IdroidExecBlockInfo {
+        source_bytes: 0,
+        error_pc: 0,
+        error_word: 0,
+        has_error_word: 0,
+        successor_count: 0,
+        reserved: 0,
+        successors: [0; 16],
+    }
+}
+
+fn read_code_word(bytes: &[u8], base: u64, addr: u64) -> Option<u32> {
+    let off = addr.checked_sub(base)?;
+    if off % 4 != 0 || off.checked_add(4)? > bytes.len() as u64 {
+        return None;
+    }
+    let off = usize::try_from(off).ok()?;
+    Some(u32::from_le_bytes([
+        bytes[off],
+        bytes[off + 1],
+        bytes[off + 2],
+        bytes[off + 3],
+    ]))
+}
+
+fn error_group(kind: &CompileErrorKind) -> String {
+    if let CompileErrorKind::Unsupported(reason) = kind {
+        let name = match reason {
+            UnsupportedReason::HostCapabilityRequired { .. } => "HostCapabilityRequired",
+            UnsupportedReason::NumericalRuntimeRequired { .. } => "NumericalRuntimeRequired",
+            UnsupportedReason::Instruction { .. } => "Instruction",
+            UnsupportedReason::PrivilegedOperation { .. } => "PrivilegedOperation",
+            UnsupportedReason::PointerAuthentication { .. } => "PointerAuthentication",
+            UnsupportedReason::UnresolvedIndirectTarget { .. } => "UnresolvedIndirectTarget",
+            UnsupportedReason::UnresolvedDirectTarget { .. } => "UnresolvedDirectTarget",
+            UnsupportedReason::RuntimeGeneratedCode => "RuntimeGeneratedCode",
+        };
+        return format!("unsupported ARM64 semantics: {name}");
+    }
+    kind.to_string()
+}
+
+fn fill_block_error(
+    info: &mut IdroidExecBlockInfo,
+    codes: &[(u64, Vec<u8>)],
+    base: u64,
+    bytes: &[u8],
+    block_pc: u64,
+    err_pc: u64,
+    encoding: Option<u32>,
+    kind: &CompileErrorKind,
+    detail: &str,
+) {
+    let mut out = empty_block_info();
+    out.error_pc = err_pc;
+    let word = encoding
+        .or_else(|| read_code_word(bytes, base, err_pc))
+        .or_else(|| {
+            codes.iter().find_map(|(b, code)| read_code_word(code, *b, err_pc))
+        })
+        .or_else(|| read_code_word(bytes, base, block_pc));
+    if let Some(w) = word {
+        out.error_word = w;
+        out.has_error_word = 1;
+    }
+    *info = out;
+    set_last_error(detail);
+    set_last_group(&error_group(kind));
+}
+
+/// Translate (compile) the basic block at `pc` from a registered code snapshot without
+/// running it. On success fills source extent and static successors; on failure fills the
+/// failing instruction's address and word and leaves the error text for
+/// `idroid_exec_last_error` / `idroid_exec_last_error_group`.
+#[unsafe(no_mangle)]
+pub extern "C" fn idroid_exec_translate_block(
+    runtime: *mut IdroidExecRuntime,
+    pc: u64,
+    out_info: *mut IdroidExecBlockInfo,
+) -> i32 {
+    ffi(|| {
+        if runtime.is_null() || out_info.is_null() {
+            return invalid("runtime or out_info is null");
+        }
+        // SAFETY: runtime and out_info were checked non-null; out_info is caller storage.
+        unsafe { *out_info = empty_block_info() };
+        // SAFETY: runtime is live and not mutated during translation.
+        let rt = unsafe { &*runtime };
+        if pc % 4 != 0 {
+            unsafe { (*out_info).error_pc = pc };
+            return invalid("pc is not 4-byte aligned");
+        }
+        let Some((base, bytes)) = rt
+            .codes
+            .iter()
+            .find(|(base, bytes)| pc >= *base && pc - *base < bytes.len() as u64)
+        else {
+            unsafe { (*out_info).error_pc = pc };
+            return invalid("pc is not inside registered code");
+        };
+        let offset = (pc - *base) as usize;
+        if bytes.len() - offset < 4 {
+            unsafe { (*out_info).error_pc = pc };
+            return invalid("truncated instruction at pc");
+        }
+        let available = ((bytes.len() - offset) / 4).min(MAX_BLOCK_INSTRUCTIONS) * 4;
+        let window = &bytes[offset..offset + available];
+        let options = Options::new(rt.runtime.profile(), rt.runtime.target_cpu());
+        let (analysis, plan_result) = match analyze_and_plan(window, GuestAddress(pc), &options) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                let detail = error.to_string();
+                let mut info = empty_block_info();
+                fill_block_error(
+                    &mut info,
+                    &rt.codes,
+                    *base,
+                    bytes,
+                    pc,
+                    error.pc.0,
+                    error.encoding,
+                    &error.kind,
+                    &detail,
+                );
+                // SAFETY: out_info was checked non-null.
+                unsafe { *out_info = info };
+                return IDROID_EXEC_ERR_ENGINE;
+            }
+        };
+        let plan = match plan_result {
+            Ok(plan) => plan.with_resident_loops(),
+            Err(error) => {
+                let detail = error.to_string();
+                let kind = error.kind.clone();
+                let (err_pc, encoding) = match error.instruction {
+                    Some(ctx) => (ctx.address.0, ctx.encoding),
+                    None => (pc, None),
+                };
+                let mut info = empty_block_info();
+                fill_block_error(
+                    &mut info,
+                    &rt.codes,
+                    *base,
+                    bytes,
+                    pc,
+                    err_pc,
+                    encoding,
+                    &kind,
+                    &detail,
+                );
+                // SAFETY: out_info was checked non-null.
+                unsafe { *out_info = info };
+                return IDROID_EXEC_ERR_ENGINE;
+            }
+        };
+        let block = match plan.compile() {
+            Ok(block) => block,
+            Err(error) => {
+                let detail = error.to_string();
+                let kind = error.kind.clone();
+                let (err_pc, encoding) = match error.instruction {
+                    Some(ctx) => (ctx.address.0, ctx.encoding),
+                    None => (pc, None),
+                };
+                let mut info = empty_block_info();
+                fill_block_error(
+                    &mut info,
+                    &rt.codes,
+                    *base,
+                    bytes,
+                    pc,
+                    err_pc,
+                    encoding,
+                    &kind,
+                    &detail,
+                );
+                // SAFETY: out_info was checked non-null.
+                unsafe { *out_info = info };
+                return IDROID_EXEC_ERR_ENGINE;
+            }
+        };
+        if block.source_bytes == 0 || block.source_bytes != analysis.source_bytes {
+            return engine_error(format_args!(
+                "compiled extent {} differs from analysis extent {} at {pc:#x}",
+                block.source_bytes, analysis.source_bytes
+            ));
+        }
+        let successors = &analysis.static_successors;
+        if successors.len() > MAX_SUCCESSORS {
+            return engine_error(format_args!(
+                "block at {pc:#x} has {} static successors (maximum {MAX_SUCCESSORS})",
+                successors.len()
+            ));
+        }
+        let mut info = empty_block_info();
+        info.source_bytes = block.source_bytes as u64;
+        info.successor_count = successors.len() as u32;
+        for (index, successor) in successors.iter().enumerate() {
+            info.successors[index] = successor.target.0;
+        }
+        // SAFETY: out_info was checked non-null.
+        unsafe { *out_info = info };
+        IDROID_EXEC_OK
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn idroid_exec_last_error() -> *const c_char {
     static EMPTY: &[u8] = b"\0";
     match catch_unwind(|| {
         LAST_ERROR
+            .try_with(|cell| match cell.try_borrow() {
+                Ok(slot) => slot.as_ptr(),
+                Err(_) => EMPTY.as_ptr().cast::<c_char>(),
+            })
+            .unwrap_or(EMPTY.as_ptr().cast::<c_char>())
+    }) {
+        Ok(pointer) => pointer,
+        Err(_) => EMPTY.as_ptr().cast::<c_char>(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn idroid_exec_last_error_group() -> *const c_char {
+    static EMPTY: &[u8] = b"\0";
+    match catch_unwind(|| {
+        LAST_GROUP
             .try_with(|cell| match cell.try_borrow() {
                 Ok(slot) => slot.as_ptr(),
                 Err(_) => EMPTY.as_ptr().cast::<c_char>(),

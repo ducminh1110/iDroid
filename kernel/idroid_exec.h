@@ -93,8 +93,27 @@ int idroid_exec_run(IdroidExecRuntime* runtime, IdroidExecThread* thread,
                     int has_stop_pc, uint64_t stop_pc, uint64_t block_budget,
                     IdroidExecStop* out_stop);
 
+// Result of translating one basic block from registered code without executing it.
+// On success source_bytes is the consumed extent and successors are the block's
+// static successor PCs. On failure source_bytes is zero and error_pc/error_word
+// identify the failing instruction when available.
+typedef struct IdroidExecBlockInfo {
+  uint64_t source_bytes;
+  uint64_t error_pc;
+  uint32_t error_word;
+  uint32_t has_error_word;
+  uint32_t successor_count;
+  uint32_t reserved;
+  uint64_t successors[16];
+} IdroidExecBlockInfo;
+
+int idroid_exec_translate_block(IdroidExecRuntime* runtime, uint64_t pc,
+                                IdroidExecBlockInfo* out_info);
+
 // Last error message on this thread; valid until the next shim call.
 const char* idroid_exec_last_error(void);
+// Error text with per-instruction addresses/encodings normalized, for grouping.
+const char* idroid_exec_last_error_group(void);
 
 #ifdef __cplusplus
 }

@@ -107,7 +107,14 @@ void probes_after_fork() { not_implemented("idroid::probes_after_fork"); }
 
 namespace isa_compat {
 
+#if defined(IDROID_X86_TRANSLATOR)
+// The translated x86_64 backend never executes arm64 code natively, so there is no
+// host SIGILL emulation range table to populate. loader::map_dylinker still reports
+// every mapped executable image here, like any other backend.
+void note_image(uint64_t, uint64_t) {}
+#else
 void note_image(uint64_t, uint64_t) { not_implemented("idroid::isa_compat::note_image"); }
+#endif
 void note_copy(uint64_t, uint64_t, uint64_t) { not_implemented("idroid::isa_compat::note_copy"); }
 void forget(uint64_t, uint64_t) { not_implemented("idroid::isa_compat::forget"); }
 void forget_all() { not_implemented("idroid::isa_compat::forget_all"); }
