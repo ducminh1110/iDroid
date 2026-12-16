@@ -28,11 +28,17 @@ cp "$RVG/target/release/libreims_vgpu_c.so" "$OUT/lib/libreims_vgpu.so"
 cp "$RVG/target/release/reims-vgpu-compile" "$OUT/bin/"
 cp "$RVG/crates/reims-vgpu-c/include/reims_vgpu.h" "$OUT/include/"
 # The library carries its debug information (hundreds of MiB): the Docker image has no use for it.
-strip --strip-unneeded "$OUT/lib/libreims_vgpu.so" "$OUT/bin/reims-vgpu-compile"
+# GPU_KEEP_SYMBOLS=1 keeps the function names (not the debug information) for perf: the Docker
+# build takes it as --build-arg GPU_KEEP_SYMBOLS=1.
+if [ -n "${GPU_KEEP_SYMBOLS:-}" ]; then
+    strip --strip-debug "$OUT/lib/libreims_vgpu.so" "$OUT/bin/reims-vgpu-compile"
+else
+    strip --strip-unneeded "$OUT/lib/libreims_vgpu.so" "$OUT/bin/reims-vgpu-compile"
+fi
 ${CXX:-g++} -std=c++17 -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation \
     -I "$OUT/include" -I "$RVG/crates/reims-vgpu-graphics/include" -I "$RVG/guest/kext/src" \
     -I "$REPO/kernel" "$REPO/gpu/host/gpu-host.cpp" -o "$OUT/bin/gpu-host" \
     -L "$OUT/lib" -lreims_vgpu -pthread -static-libstdc++ \
     -Wl,-rpath,'$ORIGIN/../lib:$ORIGIN'
-strip --strip-unneeded "$OUT/bin/gpu-host"
+[ -n "${GPU_KEEP_SYMBOLS:-}" ] || strip --strip-unneeded "$OUT/bin/gpu-host"
 echo "built $OUT"

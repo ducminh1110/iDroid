@@ -80,9 +80,11 @@ COPY gpu/patches ./gpu/patches
 COPY gpu/host ./gpu/host
 COPY scripts/gpu-sources.sh scripts/build-gpu-linux.sh ./scripts/
 COPY kernel ./kernel
+# --build-arg GPU_KEEP_SYMBOLS=1 keeps the library's function names, for profiling with perf.
+ARG GPU_KEEP_SYMBOLS=
 RUN scripts/gpu-sources.sh reims-vgpu metal2vulkan \
  && (cd work/src/reims-vgpu && rustup toolchain install) \
- && scripts/build-gpu-linux.sh /out
+ && GPU_KEEP_SYMBOLS=$GPU_KEEP_SYMBOLS scripts/build-gpu-linux.sh /out
 
 FROM debian:trixie-slim
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
