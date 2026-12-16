@@ -180,6 +180,17 @@ notice.
    `msr`s, probably data decoded as code or never executed; not investigated). Nothing was
    executed: a translated system instruction only means the block exits to a host callback
    that does not exist yet.
+3h. **Done, opt-in, measured; with a blocker:** the shim has a host-side `Dispatcher` and
+   `idroid_exec_run_with_system`. `--exec-selftest` CASE 7 (`mrs`/`msr` of an Apple register,
+   `isb`, two `CNTVCTSS_EL0` reads) and CASE 8 (unknown register must stop with a clear reason)
+   pass on Stela's restricted `SYSTEM|SYSTEM_REGISTERS` profile (`0x30`). Two things do not work
+   through Stela's public API as it stands, both found by running them: (1) with the full
+   `SYSTEM_MODE` profile (`0x79`) `BlockRuntime::run_with_system` corrupts the engine's pinned
+   host register (guest writes to X1 land in host RBP; the block is entered without the pinned
+   wrapper), so CASE 7 fails there; (2) `run_with_system` has no pointer-authentication
+   context, so a guest `pacibsp` stops with `PAUTH_REQUIRED` (CASE 9 prints that stop, not a
+   PASS). arm64e dyld needs both pointer authentication and system registers, so the next
+   step needs either a small change to Stela (a fork or a patch to review) or another route.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

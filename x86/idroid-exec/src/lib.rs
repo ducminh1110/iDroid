@@ -12,7 +12,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::ptr;
 use std::slice;
+use std::sync::OnceLock;
+use std::time::Instant;
 
+use stela_compiler::aarch64::system::registers::{Direction, RegisterAccess};
+use stela_compiler::block::system::SystemOperation;
 use stela_compiler::block::{
     BlockProfile, Features, MAX_BLOCK_INSTRUCTIONS, SynchronousTrap, TrapKind, analyze_and_plan,
 };
@@ -21,6 +25,7 @@ use stela_compiler::{
 };
 use stela_engine::blocks::{BlockRuntime, StopReason, ThreadState};
 use stela_engine::memory::{MemoryRegionSpec, OwnedMemory};
+use stela_engine::system::execution::{Boundary, Dispatcher, EntryBoundary, Failure};
 
 pub const IDROID_EXEC_OK: i32 = 0;
 pub const IDROID_EXEC_ERR_INVALID: i32 = -1;
@@ -33,6 +38,8 @@ pub const IDROID_EXEC_STOP_BRK: u32 = 2;
 pub const IDROID_EXEC_STOP_BUDGET: u32 = 3;
 pub const IDROID_EXEC_STOP_UNSUPPORTED: u32 = 4;
 pub const IDROID_EXEC_STOP_OTHER: u32 = 5;
+pub const IDROID_EXEC_STOP_SYSTEM: u32 = 6;
+pub const IDROID_EXEC_STOP_PAUTH_REQUIRED: u32 = 7;
 
 pub const IDROID_EXEC_TRAP_NONE: u32 = 0;
 pub const IDROID_EXEC_TRAP_SVC: u32 = 1;
@@ -190,6 +197,214 @@ fn fill_trap_stop(stop: &mut IdroidExecStop, trap: &SynchronousTrap, blocks: usi
         blocks_executed: blocks as u64,
     };
     reason
+}
+
+// The only address space the C shim creates (BlockRuntime::new_with_profile(1, ...)).
+const HOST_ADDRESS_SPACE: u64 = 1;
+const DC_ZVA_BLOCK_BYTES: usize = 64;
+
+static HOST_COUNTER_START: OnceLock<Instant> = OnceLock::new();
+
+/// Host-side System dispatcher for `idroid_exec_run_with_system`.
+///
+/// It answers a small, explicit register table: S3_6_C15_C1_5 reads as zero
+/// and ignores writes (matching kernel/signals.cpp emulate_sysreg), and the
+/// architectural/Apple counter selectors return a strictly increasing host
+/// monotonic value. Every other register is an error, never a fabricated
+/// value. Barriers and hints complete as no-ops; DC ZVA clears its 64-byte
+/// block. Guest exceptions and unhandled System operations stop the run with a
+/// backend failure carrying the instruction and PC.
+struct HostSystemDispatcher {
+    last_counter: u64,
+    tco: bool,
+}
+
+impl HostSystemDispatcher {
+    fn new() -> Self {
+        let _ = HOST_COUNTER_START.get_or_init(Instant::now);
+        Self {
+            last_counter: 0,
+            tco: false,
+        }
+    }
+
+    fn counter(&mut self) -> u64 {
+        let now = HOST_COUNTER_START
+            .get()
+            .map(|start| start.elapsed().as_nanos() as u64)
+            .unwrap_or(0);
+        let value = if now > self.last_counter {
+            now
+        } else {
+            self.last_counter.wrapping_add(1)
+        };
+        self.last_counter = value;
+        value
+    }
+
+    fn complete_register(
+        &mut self,
+        access: RegisterAccess,
+        registers: &mut GuestState,
+        pc: u64,
+        word: u32,
+    ) -> Result<(), Failure> {
+        let encoding = access.encoding();
+        let selector = (encoding.op0(), encoding.op1(), encoding.crn(), encoding.crm(), encoding.op2());
+        let rt = access.rt();
+        let source = if rt == 31 { 0 } else { registers.x[rt as usize] };
+        let is_read = access.direction() == Direction::Read;
+        let value = match selector {
+            // S3_6_C15_C1_5: Apple SPRR/TPRO permission register. No-op write,
+            // read returns zero, as kernel/signals.cpp emulate_sysreg does.
+            (3, 6, 15, 1, 5) => {
+                if !is_read {
+                    return Ok(());
+                }
+                0
+            }
+            // CNTVCTSS_EL0 and the other counter selectors handled natively by
+            // Stela's timer/clock paths. Reads take a host monotonic sample.
+            (3, 3, 14, 0, 6) | (3, 3, 14, 0, 2) | (3, 3, 14, 0, 1) | (3, 4, 15, 10, 6) => {
+                if !is_read {
+                    return Err(Failure::Backend(format!(
+                        "write to read-only system register S3_{}_C{}_C{}_{} at pc={:#x} word={:#010x}",
+                        encoding.op0(), encoding.crn(), encoding.crm(), encoding.op2(), pc, word
+                    )));
+                }
+                self.counter()
+            }
+            (op0, op1, crn, crm, op2) => {
+                return Err(Failure::Backend(format!(
+                    "unknown system register S3_{op0}_C{crn}_C{crm}_{op2} (op0={op0}, op1={op1}, rt={rt}) at pc={pc:#x} word={word:#010x}"
+                )));
+            }
+        };
+        if is_read {
+            if rt != 31 {
+                registers.x[rt as usize] = value;
+            }
+        } else {
+            let _ = source;
+        }
+        Ok(())
+    }
+}
+
+impl Dispatcher for HostSystemDispatcher {
+    fn address_space(&self) -> u64 {
+        HOST_ADDRESS_SPACE
+    }
+
+    fn validate_entry(
+        &mut self,
+        boundary: &EntryBoundary,
+        source: &[u8],
+        _registers: &GuestState,
+    ) -> Result<(), Failure> {
+        if boundary.address_space() != HOST_ADDRESS_SPACE {
+            return Err(Failure::WrongAddressSpace);
+        }
+        if source.len() < 4 || !source.len().is_multiple_of(4) {
+            return Err(Failure::Backend(format!(
+                "invalid System entry source length {} at pc={:#x}",
+                source.len(),
+                boundary.entry().0
+            )));
+        }
+        Ok(())
+    }
+
+    fn complete(
+        &mut self,
+        boundary: Boundary,
+        registers: &mut GuestState,
+    ) -> Result<GuestAddress, Failure> {
+        let instruction = boundary.instruction();
+        let pc = instruction.instruction_pc.0;
+        let word = instruction.word;
+        let next = instruction.next_pc;
+        match instruction.operation {
+            SystemOperation::Register(access) => {
+                self.complete_register(access, registers, pc, word)?;
+                Ok(next)
+            }
+            SystemOperation::PstateImmediate(encoding) => {
+                if encoding.op0() == 0
+                    && encoding.op1() == 3
+                    && encoding.crn() == 4
+                    && encoding.op2() == 4
+                {
+                    // PSTATE.TCO (tag-checking override): retain the bit.
+                    self.tco = encoding.crm() & 1 != 0;
+                    Ok(next)
+                } else {
+                    Err(Failure::Backend(format!(
+                        "unhandled PSTATE immediate op0={} op1={} crn={} crm={} op2={} at pc={:#x} word={:#010x}",
+                        encoding.op0(), encoding.op1(), encoding.crn(), encoding.crm(), encoding.op2(), pc, word
+                    )))
+                }
+            }
+            SystemOperation::InstructionSynchronization { .. } => {
+                // ISB is a hint barrier at EL0; every block exit/entry here is
+                // already serialized, so it completes without further action.
+                Ok(next)
+            }
+            SystemOperation::Synchronization(_) | SystemOperation::SendEvent { .. } => {
+                // DSB/DMB/SSBB/CSDB/SEV-style barriers and hints: the host's
+                // coherent memory and the dispatcher loop satisfy them.
+                Ok(next)
+            }
+            SystemOperation::Maintenance(access) => {
+                let encoding = access.encoding();
+                if access.direction() == Direction::Write
+                    && encoding.op0() == 1
+                    && encoding.op1() == 3
+                    && encoding.crn() == 7
+                    && encoding.crm() == 4
+                    && encoding.op2() == 1
+                {
+                    // DC ZVA: clear the 64-byte block at Xt. The direct-RAM
+                    // profile makes guest addresses host addresses.
+                    let rt = access.rt();
+                    if rt < 31 {
+                        let address = registers.x[rt as usize];
+                        if !address.is_multiple_of(DC_ZVA_BLOCK_BYTES as u64) {
+                            return Err(Failure::Backend(format!(
+                                "DC ZVA unaligned address {address:#x} at pc={pc:#x} word={word:#010x}"
+                            )));
+                        }
+                        // SAFETY: the runtime's direct-RAM contract requires the
+                        // guest address to be a mapped, writable host address.
+                        unsafe { ptr::write_bytes(address as *mut u8, 0, DC_ZVA_BLOCK_BYTES) };
+                    }
+                    Ok(next)
+                } else {
+                    Err(Failure::Backend(format!(
+                        "unsupported maintenance system instruction op0={} op1={} crn={} crm={} op2={} at pc={pc:#x} word={word:#010x}",
+                        encoding.op0(), encoding.op1(), encoding.crn(), encoding.crm(), encoding.op2()
+                    )))
+                }
+            }
+            SystemOperation::Wait { .. } => Err(Failure::Backend(format!(
+                "blocking WAIT instruction is not serviced by the host dispatcher at pc={pc:#x} word={word:#010x}"
+            ))),
+            SystemOperation::Exception(operation) => Err(Failure::Backend(format!(
+                "guest exception {operation:?} at pc={pc:#x} word={word:#010x}"
+            ))),
+            other => Err(Failure::Backend(format!(
+                "unhandled System operation {other:?} at pc={pc:#x} word={word:#010x}"
+            ))),
+        }
+    }
+}
+
+fn failure_text(failure: &Failure) -> String {
+    match failure {
+        Failure::Backend(message) => format!("backend: {message}"),
+        Failure::Unsupported(message) => format!("unsupported: {message}"),
+        other => format!("{other:?}"),
+    }
 }
 
 fn runtime_create_impl(
@@ -648,6 +863,138 @@ pub extern "C" fn idroid_exec_run(
             }
             _ => {
                 fill_stop(out, IDROID_EXEC_STOP_OTHER, th.state.pc.0, blocks);
+            }
+        }
+        IDROID_EXEC_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn idroid_exec_run_with_system(
+    runtime: *mut IdroidExecRuntime,
+    thread: *mut IdroidExecThread,
+    has_stop_pc: i32,
+    stop_pc: u64,
+    block_budget: u64,
+    out_stop: *mut IdroidExecStop,
+) -> i32 {
+    ffi(|| {
+        if runtime.is_null() || thread.is_null() || out_stop.is_null() {
+            return invalid("runtime, thread or out_stop is null");
+        }
+        let budget = match usize::try_from(block_budget) {
+            Ok(value) => value,
+            Err(_) => return invalid("block_budget does not fit usize"),
+        };
+        // SAFETY: runtime and thread are live, distinct objects; out_stop is non-null.
+        // The caller guarantees translated guest code is trusted and only touches
+        // memory mapped through idroid_exec_map_memory.
+        let rt = unsafe { &mut *runtime };
+        let th = unsafe { &mut *thread };
+        let stop = if has_stop_pc != 0 {
+            Some(GuestAddress(stop_pc))
+        } else {
+            None
+        };
+        let mut dispatcher = HostSystemDispatcher::new();
+        // SAFETY: the direct-RAM contract is the same as for idroid_exec_run, and the
+        // dispatcher owns the System-register/maintenance effects for this run.
+        let outcome = match unsafe {
+            rt.runtime
+                .run_with_system(&mut th.state, stop, budget, &mut dispatcher)
+        } {
+            Ok(outcome) => outcome,
+            Err(error) => return engine_error(error),
+        };
+        // SAFETY: out_stop was checked non-null.
+        let out = unsafe { &mut *out_stop };
+        let blocks = outcome.blocks_executed;
+        match &outcome.reason {
+            StopReason::StopAddress => {
+                fill_stop(out, IDROID_EXEC_STOP_ADDRESS, th.state.pc.0, blocks);
+            }
+            StopReason::SynchronousTrap { trap } => {
+                fill_trap_stop(out, trap, blocks);
+            }
+            StopReason::BudgetExhausted => {
+                fill_stop(out, IDROID_EXEC_STOP_BUDGET, th.state.pc.0, blocks);
+            }
+            StopReason::Unsupported { detail } => {
+                fill_stop(out, IDROID_EXEC_STOP_UNSUPPORTED, th.state.pc.0, blocks);
+                set_last_error(detail);
+            }
+            StopReason::SystemFailure { instruction, failure } => {
+                *out = IdroidExecStop {
+                    reason: IDROID_EXEC_STOP_SYSTEM,
+                    trapping_pc: instruction.instruction_pc.0,
+                    exception_return_pc: instruction.next_pc.0,
+                    blocks_executed: blocks as u64,
+                    ..IdroidExecStop::default()
+                };
+                set_last_error(&format!(
+                    "System instruction at pc={:#x} word={:#010x} failed: {}",
+                    instruction.instruction_pc.0,
+                    instruction.word,
+                    failure_text(failure)
+                ));
+            }
+            StopReason::SystemEntryFailure { instruction_pc, word, failure } => {
+                *out = IdroidExecStop {
+                    reason: IDROID_EXEC_STOP_SYSTEM,
+                    trapping_pc: instruction_pc.0,
+                    blocks_executed: blocks as u64,
+                    ..IdroidExecStop::default()
+                };
+                set_last_error(&format!(
+                    "System entry check at pc={:#x} word={:#010x} failed: {}",
+                    instruction_pc.0,
+                    word,
+                    failure_text(failure)
+                ));
+            }
+            StopReason::SystemContextRequired { instruction_pc } => {
+                *out = IdroidExecStop {
+                    reason: IDROID_EXEC_STOP_SYSTEM,
+                    trapping_pc: instruction_pc.0,
+                    blocks_executed: blocks as u64,
+                    ..IdroidExecStop::default()
+                };
+                set_last_error(&format!(
+                    "System execution context required at pc={:#x}",
+                    instruction_pc.0
+                ));
+            }
+            StopReason::PointerAuthenticationRequired { instruction } => {
+                *out = IdroidExecStop {
+                    reason: IDROID_EXEC_STOP_PAUTH_REQUIRED,
+                    trapping_pc: instruction.instruction_pc.0,
+                    exception_return_pc: instruction.next_pc.0,
+                    blocks_executed: blocks as u64,
+                    ..IdroidExecStop::default()
+                };
+                set_last_error(&format!(
+                    "pointer-authentication helper exit at pc={:#x} next_pc={:#x}: operation={:?} (run_with_system supplies no PA context)",
+                    instruction.instruction_pc.0,
+                    instruction.next_pc.0,
+                    instruction.operation
+                ));
+            }
+            StopReason::PointerAuthenticationUnsupported { instruction, detail } => {
+                *out = IdroidExecStop {
+                    reason: IDROID_EXEC_STOP_PAUTH_REQUIRED,
+                    trapping_pc: instruction.instruction_pc.0,
+                    exception_return_pc: instruction.next_pc.0,
+                    blocks_executed: blocks as u64,
+                    ..IdroidExecStop::default()
+                };
+                set_last_error(&format!(
+                    "pointer-authentication unsupported at pc={:#x}: {detail}",
+                    instruction.instruction_pc.0
+                ));
+            }
+            other => {
+                fill_stop(out, IDROID_EXEC_STOP_OTHER, th.state.pc.0, blocks);
+                set_last_error(&format!("unhandled stop reason: {other:?}"));
             }
         }
         IDROID_EXEC_OK

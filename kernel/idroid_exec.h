@@ -25,6 +25,14 @@ extern "C" {
 #define IDROID_EXEC_STOP_BUDGET      3u
 #define IDROID_EXEC_STOP_UNSUPPORTED 4u
 #define IDROID_EXEC_STOP_OTHER       5u
+// A System-class instruction failed in the host dispatcher, or a System entry
+// check failed; idroid_exec_last_error() carries the reason (for example an
+// unknown system register).
+#define IDROID_EXEC_STOP_SYSTEM         6u
+// A pointer-authentication helper exit was reached without a PA context (the
+// runtime was entered through idroid_exec_run_with_system, which supplies only
+// the System dispatcher); idroid_exec_last_error() names the instruction.
+#define IDROID_EXEC_STOP_PAUTH_REQUIRED 7u
 
 // idroid_exec_stop.trap_kind values.
 #define IDROID_EXEC_TRAP_NONE 0u
@@ -113,6 +121,15 @@ int idroid_exec_get_v(const IdroidExecThread* thread, uint32_t reg,
 int idroid_exec_run(IdroidExecRuntime* runtime, IdroidExecThread* thread,
                     int has_stop_pc, uint64_t stop_pc, uint64_t block_budget,
                     IdroidExecStop* out_stop);
+
+// Same run contract as idroid_exec_run, but enters Stela's
+// BlockRuntime::run_with_system with the shim's host-side Dispatcher for
+// System-class exits (system registers, barriers, maintenance). The runtime
+// must have Features::SYSTEM; unknown system registers stop with
+// IDROID_EXEC_STOP_SYSTEM and a message in idroid_exec_last_error().
+int idroid_exec_run_with_system(IdroidExecRuntime* runtime, IdroidExecThread* thread,
+                                int has_stop_pc, uint64_t stop_pc, uint64_t block_budget,
+                                IdroidExecStop* out_stop);
 
 // Result of translating one basic block from registered code without executing it.
 // On success source_bytes is the consumed extent and successors are the block's
