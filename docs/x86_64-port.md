@@ -120,6 +120,13 @@ notice.
    checked for licence compatibility: Stela is `GPL-2.0-or-later` (compiler also `MIT`,
    engine also `BSD-3-Clause`) and the shim is `GPL-3.0-or-later`; do not distribute a
    binary built with the option ON before that is reviewed. Guest processes still do not run.
+3b. **Finding:** a bare test guest cannot be run. `proc::exec_image` always maps the firmware's
+   dyld shared cache, maps the executable, then maps `/usr/lib/dyld` and enters dyld's entry
+   point (`kernel/proc.cpp:437`, `:501`, `:517-520`), never the executable's own
+   `LC_UNIXTHREAD`; and dyld refuses unsigned binaries (`docs/development.md`). So the first
+   real guest on x86_64 is dyld itself from a firmware root, which needs the translated
+   backend to provide thread creation, `svc` dispatch into the trap layer, signals and
+   `fork`.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
