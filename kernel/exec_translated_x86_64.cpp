@@ -72,6 +72,14 @@ const char* stop_reason_name(uint32_t reason) {
   }
 }
 
+// Fixed caller-supplied test keys, not host randomness: IA, IB, DA, DB words.
+constexpr uint64_t kTestPauthKeys[8] = {
+    0x1122334455667788ull, 0x99aabbccddeeff00ull,
+    0x1122334455667788ull, 0x99aabbccddeeff00ull,
+    0x1122334455667788ull, 0x99aabbccddeeff00ull,
+    0x1122334455667788ull, 0x99aabbccddeeff00ull,
+};
+
 bool case1_mov_ret(IdroidExecRuntime* rt) {
   bool ok = true;
   // 0xd2800540 = mov x0, #42 ; 0xd65f03c0 = ret x30
@@ -390,7 +398,8 @@ bool case8_unknown_system_register(IdroidExecRuntime* rt) {
   return ok;
 }
 
-bool case9_pauth_system(IdroidExecRuntime* rt, std::string* report_line) {
+bool case9_pauth_system(IdroidExecRuntime* rt, const IdroidExecPauthContext* pauth,
+                        std::string* report_line) {
   // pacibsp ; mov x0,#5 ; autibsp ; ret x30
   const uint32_t words[] = {0xd503237fu, 0xd28000a0u, 0xd50323ffu, 0xd65f03c0u};
   int rc = register_words(rt, 0x2800, words, 4);
@@ -410,9 +419,9 @@ bool case9_pauth_system(IdroidExecRuntime* rt, std::string* report_line) {
   idroid_exec_set_x(th.thread, 0, 0x99);
   idroid_exec_set_pc(th.thread, 0x2800);
   IdroidExecStop stop{};
-  rc = idroid_exec_run_with_system(rt, th.thread, 1, 0x2a00, 16, &stop);
+  rc = idroid_exec_run_with_system_and_pauth(rt, th.thread, pauth, 1, 0x2a00, 16, &stop);
   if (rc != IDROID_EXEC_OK) {
-    *report_line = std::string("CASE 9: ERROR idroid_exec_run_with_system rc=") +
+    *report_line = std::string("CASE 9: ERROR idroid_exec_run_with_system_and_pauth rc=") +
                    std::to_string(rc) + " (" + idroid_exec_last_error() + ")";
     return false;
   }
@@ -437,6 +446,92 @@ bool case9_pauth_system(IdroidExecRuntime* rt, std::string* report_line) {
   // Either completion or a clean PAuth-required stop is a valid result; an
   // unexpected stop reason or engine error is a failure.
   return stop.reason == IDROID_EXEC_STOP_PAUTH_REQUIRED;
+}
+
+bool case10_system_mode_pa(IdroidExecRuntime* rt, const IdroidExecPauthContext* pauth) {
+  bool ok = true;
+  // mrs x0, S3_6_C15_C1_5 ; mov x1,#7 ; pacibsp ; mov x2,#9 ; autibsp ; ret x30
+  const uint32_t words[] = {0xd53ef1a0u, 0xd28000e1u, 0xd503237fu,
+                            0xd2800122u, 0xd50323ffu, 0xd65f03c0u};
+  int rc = register_words(rt, 0x2c00, words, 6);
+  ok = check_case(10, rc == IDROID_EXEC_OK, "register PA+system guest", __LINE__) && ok;
+  ThreadGuard th;
+  rc = idroid_exec_thread_create(&th.thread);
+  ok = check_case(10, rc == IDROID_EXEC_OK, "thread create", __LINE__) && ok;
+  if (rc != IDROID_EXEC_OK) return ok;
+  ok = check_case(10, idroid_exec_set_x(th.thread, 30, 0x2e00) == IDROID_EXEC_OK, "set x30", __LINE__) && ok;
+  ok = check_case(10, idroid_exec_set_sp(th.thread, 0x3000) == IDROID_EXEC_OK, "set sp", __LINE__) && ok;
+  ok = check_case(10, idroid_exec_set_pc(th.thread, 0x2c00) == IDROID_EXEC_OK, "set pc", __LINE__) && ok;
+  IdroidExecStop stop{};
+  rc = idroid_exec_run_with_system_and_pauth(rt, th.thread, pauth, 1, 0x2e00, 32, &stop);
+  ok = check_case(10, rc == IDROID_EXEC_OK, "run PA+system guest", __LINE__) && ok;
+  ok = check_case(10, stop.reason == IDROID_EXEC_STOP_ADDRESS,
+                  "returned to caller x30 reason", __LINE__) && ok;
+  uint64_t x0 = 0, x1 = 0, x2 = 0, x30 = 0, pc = 0;
+  ok = check_case(10, idroid_exec_get_x(th.thread, 0, &x0) == IDROID_EXEC_OK, "get x0", __LINE__) && ok;
+  ok = check_case(10, idroid_exec_get_x(th.thread, 1, &x1) == IDROID_EXEC_OK, "get x1", __LINE__) && ok;
+  ok = check_case(10, idroid_exec_get_x(th.thread, 2, &x2) == IDROID_EXEC_OK, "get x2", __LINE__) && ok;
+  ok = check_case(10, idroid_exec_get_x(th.thread, 30, &x30) == IDROID_EXEC_OK, "get x30", __LINE__) && ok;
+  ok = check_case(10, idroid_exec_get_pc(th.thread, &pc) == IDROID_EXEC_OK, "get pc", __LINE__) && ok;
+  ok = check_case(10, x0 == 0, "x0 == 0 (S3_6_C15_C1_5)", __LINE__) && ok;
+  ok = check_case(10, x1 == 7, "x1 == 7", __LINE__) && ok;
+  ok = check_case(10, x2 == 9, "x2 == 9", __LINE__) && ok;
+  ok = check_case(10, x30 == 0x2e00, "x30 restored", __LINE__) && ok;
+  ok = check_case(10, pc == 0x2e00, "pc == caller x30", __LINE__) && ok;
+  return ok;
+}
+
+bool case11_pa_auth_failure(IdroidExecRuntime* rt, const IdroidExecPauthContext* pauth,
+                            std::string* report_line) {
+  // mov x3,#0x4000 ; mov x4,#0x1000 ; pacia x3,x4 ; mov x5,#1 ;
+  // lsl x5,x5,#47 ; eor x3,x3,x5 ; autia x3,x4 ; ret x30
+  const uint32_t words[] = {0xd2880003u, 0xd2820004u, 0xdac10083u, 0xd2800025u,
+                            0xd35140a5u, 0xca050063u, 0xdac11083u, 0xd65f03c0u};
+  const int rc_reg = register_words(rt, 0x3000, words, 8);
+  if (rc_reg != IDROID_EXEC_OK) {
+    *report_line = std::string("CASE 11: ERROR register_code rc=") +
+                   std::to_string(rc_reg) + " (" + idroid_exec_last_error() + ")";
+    return false;
+  }
+  ThreadGuard th;
+  int rc = idroid_exec_thread_create(&th.thread);
+  if (rc != IDROID_EXEC_OK) {
+    *report_line = std::string("CASE 11: ERROR thread_create rc=") + std::to_string(rc) +
+                   " (" + idroid_exec_last_error() + ")";
+    return false;
+  }
+  idroid_exec_set_x(th.thread, 30, 0x3200);
+  idroid_exec_set_sp(th.thread, 0x3400);
+  idroid_exec_set_pc(th.thread, 0x3000);
+  IdroidExecStop stop{};
+  rc = idroid_exec_run_with_system_and_pauth(rt, th.thread, pauth, 1, 0x3200, 32, &stop);
+  if (rc != IDROID_EXEC_OK) {
+    *report_line = std::string("CASE 11: ERROR idroid_exec_run_with_system_and_pauth rc=") +
+                   std::to_string(rc) + " (" + idroid_exec_last_error() + ")";
+    return false;
+  }
+  uint64_t x3 = 0, x5 = 0, pc = 0;
+  idroid_exec_get_x(th.thread, 3, &x3);
+  idroid_exec_get_x(th.thread, 5, &x5);
+  idroid_exec_get_pc(th.thread, &pc);
+  const bool poisoned = (x3 & 0x6000000000000000ull) == 0x2000000000000000ull &&
+                        (x3 & 0x00007fffffffffffull) == 0x4000ull;
+  const bool completed = stop.reason == IDROID_EXEC_STOP_ADDRESS && pc == 0x3200 && x3 != 0x4000;
+  char line[1024];
+  std::snprintf(line, sizeof line,
+                "CASE 11: %s reason=%u (%s) trapping_pc=0x%llx exception_return_pc=0x%llx "
+                "blocks=%llu x3=0x%016llx x5=0x%llx pc=0x%llx error=%s",
+                (completed && poisoned) ? "AUTH_FAILED (classic poisoned pointer)"
+                                       : (completed ? "UNEXPECTED (not poisoned)" : "UNEXPECTED STOP"),
+                stop.reason, stop_reason_name(stop.reason),
+                static_cast<unsigned long long>(stop.trapping_pc),
+                static_cast<unsigned long long>(stop.exception_return_pc),
+                static_cast<unsigned long long>(stop.blocks_executed),
+                static_cast<unsigned long long>(x3),
+                static_cast<unsigned long long>(x5),
+                static_cast<unsigned long long>(pc), idroid_exec_last_error());
+  *report_line = line;
+  return completed && poisoned;
 }
 
 }  // namespace
@@ -813,8 +908,10 @@ int idroid_exec_selftest_main(int argc, char** argv) {
                  rc, idroid_exec_last_error());
   }
 
-  bool result[9] = {false, false, false, false, false, false, false, false, false};
+  bool result[11] = {false, false, false, false, false, false,
+                     false, false, false, false, false};
   std::string case9_line;
+  std::string case11_line;
   if (rt != nullptr) {
     result[0] = case1_mov_ret(rt);
     result[1] = case2_sum_loop(rt);
@@ -823,24 +920,6 @@ int idroid_exec_selftest_main(int argc, char** argv) {
     result[4] = case5_mul_neon(rt);
     result[5] = case6_trap_dispatch(rt);
     idroid_exec_runtime_destroy(rt);
-  }
-
-  // Stela's pure system-register/system-service profile (SYSTEM |
-  // SYSTEM_REGISTERS). Stela's full SYSTEM_MODE (FULL_SYSTEM) uses pinned
-  // host registers, and BlockRuntime::run_with_system's direct native call does
-  // not run the pinned entry wrapper; CASE 7/8 therefore use this profile,
-  // while CASE 9 uses the exact SYSTEM_MODE requested for the PA question.
-  constexpr uint32_t kSystemRegistersFeatures =
-      IDROID_EXEC_FEATURE_SYSTEM | IDROID_EXEC_FEATURE_SYSTEM_REGISTERS;
-  IdroidExecRuntime* sys_rt = nullptr;
-  rc = idroid_exec_runtime_create_with_features(nullptr, kSystemRegistersFeatures, &sys_rt);
-  if (rc != IDROID_EXEC_OK || sys_rt == nullptr) {
-    std::fprintf(stderr, "exec selftest: SYSTEM_REGISTERS runtime create failed: rc=%d (%s)\n",
-                 rc, idroid_exec_last_error());
-  } else {
-    result[6] = case7_system_registers(sys_rt);
-    result[7] = case8_unknown_system_register(sys_rt);
-    idroid_exec_runtime_destroy(sys_rt);
   }
 
   IdroidExecRuntime* system_mode_rt = nullptr;
@@ -852,14 +931,34 @@ int idroid_exec_selftest_main(int argc, char** argv) {
     case9_line = std::string("CASE 9: ERROR SYSTEM_MODE runtime create failed: ") +
                  idroid_exec_last_error();
   } else {
-    result[8] = case9_pauth_system(system_mode_rt, &case9_line);
+    // CASE 7 and 8 run through idroid_exec_run_with_system under the exact
+    // SYSTEM_MODE (0x79) profile; CASE 9-11 also supply the PA context.
+    result[6] = case7_system_registers(system_mode_rt);
+    result[7] = case8_unknown_system_register(system_mode_rt);
+    IdroidExecPauthContext* pauth = nullptr;
+    rc = idroid_exec_pauth_context_create(IDROID_EXEC_ADDRESS_SPACE, kTestPauthKeys, &pauth);
+    if (rc != IDROID_EXEC_OK || pauth == nullptr) {
+      std::fprintf(stderr, "exec selftest: PA context create failed: rc=%d (%s)\n",
+                   rc, idroid_exec_last_error());
+      case9_line = std::string("CASE 9: ERROR PA context create failed: ") +
+                   idroid_exec_last_error();
+      case11_line = std::string("CASE 11: ERROR PA context create failed: ") +
+                    idroid_exec_last_error();
+    } else {
+      result[8] = case9_pauth_system(system_mode_rt, pauth, &case9_line);
+      result[9] = case10_system_mode_pa(system_mode_rt, pauth);
+      result[10] = case11_pa_auth_failure(system_mode_rt, pauth, &case11_line);
+      idroid_exec_pauth_context_destroy(pauth);
+    }
     idroid_exec_runtime_destroy(system_mode_rt);
   }
 
   bool all = true;
-  for (int i = 0; i < 9; ++i) {
+  for (int i = 0; i < 11; ++i) {
     if (i == 8 && !case9_line.empty()) {
       std::printf("%s\n", case9_line.c_str());
+    } else if (i == 10 && !case11_line.empty()) {
+      std::printf("%s\n", case11_line.c_str());
     } else {
       std::printf("CASE %d: %s\n", i + 1, result[i] ? "PASS" : "FAIL");
     }

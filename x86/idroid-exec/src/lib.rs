@@ -24,6 +24,7 @@ use stela_compiler::{
     CompileErrorKind, GuestAddress, GuestState, Options, UnsupportedReason,
 };
 use stela_engine::blocks::{BlockRuntime, StopReason, ThreadState};
+use stela_engine::pauth::{Context as PauthContext, Keys as PauthKeys};
 use stela_engine::memory::{MemoryRegionSpec, OwnedMemory};
 use stela_engine::system::execution::{Boundary, Dispatcher, EntryBoundary, Failure};
 
@@ -156,6 +157,12 @@ pub struct IdroidExecRuntime {
 /// Opaque guest thread state.
 pub struct IdroidExecThread {
     state: ThreadState,
+}
+
+/// Opaque software pointer-authentication context built from caller-supplied
+/// fixed key words (never from a host random source).
+pub struct IdroidExecPauthContext {
+    context: PauthContext,
 }
 
 /// Stop report filled by `idroid_exec_run`.
@@ -624,6 +631,50 @@ pub extern "C" fn idroid_exec_thread_destroy(thread: *mut IdroidExecThread) {
     }));
 }
 
+/// Create a PA context for `address_space` from eight u64 key words:
+/// IA_lo, IA_hi, IB_lo, IB_hi, DA_lo, DA_hi, DB_lo, DB_hi. The caller supplies
+/// the fixed keys explicitly; this shim never invents or reads host randomness.
+#[unsafe(no_mangle)]
+pub extern "C" fn idroid_exec_pauth_context_create(
+    address_space: u64,
+    key_words: *const u64,
+    out_context: *mut *mut IdroidExecPauthContext,
+) -> i32 {
+    ffi(|| {
+        if out_context.is_null() {
+            return invalid("out_context is null");
+        }
+        // SAFETY: out_context was checked non-null and points to caller storage.
+        unsafe { *out_context = ptr::null_mut() };
+        if key_words.is_null() {
+            return invalid("key_words is null");
+        }
+        // SAFETY: key_words is non-null and the API contract requires 8 readable u64s.
+        let words = unsafe { slice::from_raw_parts(key_words, 8) };
+        let ia = [words[0], words[1]];
+        let ib = [words[2], words[3]];
+        let da = [words[4], words[5]];
+        let db = [words[6], words[7]];
+        let context = PauthContext::new(address_space, PauthKeys::from_words(ia, ib, da, db));
+        let handle = Box::new(IdroidExecPauthContext { context });
+        // SAFETY: handle is a fresh heap allocation whose ownership moves to the caller.
+        unsafe { *out_context = Box::into_raw(handle) };
+        IDROID_EXEC_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn idroid_exec_pauth_context_destroy(context: *mut IdroidExecPauthContext) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if context.is_null() {
+            return;
+        }
+        // SAFETY: context came from Box::into_raw in idroid_exec_pauth_context_create
+        // and is destroyed exactly once by its owner.
+        let _ = unsafe { Box::from_raw(context) };
+    }));
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn idroid_exec_set_x(
     thread: *mut IdroidExecThread,
@@ -974,6 +1025,148 @@ pub extern "C" fn idroid_exec_run_with_system(
                 };
                 set_last_error(&format!(
                     "pointer-authentication helper exit at pc={:#x} next_pc={:#x}: operation={:?} (run_with_system supplies no PA context)",
+                    instruction.instruction_pc.0,
+                    instruction.next_pc.0,
+                    instruction.operation
+                ));
+            }
+            StopReason::PointerAuthenticationUnsupported { instruction, detail } => {
+                *out = IdroidExecStop {
+                    reason: IDROID_EXEC_STOP_PAUTH_REQUIRED,
+                    trapping_pc: instruction.instruction_pc.0,
+                    exception_return_pc: instruction.next_pc.0,
+                    blocks_executed: blocks as u64,
+                    ..IdroidExecStop::default()
+                };
+                set_last_error(&format!(
+                    "pointer-authentication unsupported at pc={:#x}: {detail}",
+                    instruction.instruction_pc.0
+                ));
+            }
+            other => {
+                fill_stop(out, IDROID_EXEC_STOP_OTHER, th.state.pc.0, blocks);
+                set_last_error(&format!("unhandled stop reason: {other:?}"));
+            }
+        }
+        IDROID_EXEC_OK
+    })
+}
+
+/// Run with both the software PA context and the System dispatcher.
+/// Same run contract as idroid_exec_run_with_system, with PA helper exits
+/// completed by `pauth_context` and System exits by the host dispatcher.
+#[unsafe(no_mangle)]
+pub extern "C" fn idroid_exec_run_with_system_and_pauth(
+    runtime: *mut IdroidExecRuntime,
+    thread: *mut IdroidExecThread,
+    pauth_context: *const IdroidExecPauthContext,
+    has_stop_pc: i32,
+    stop_pc: u64,
+    block_budget: u64,
+    out_stop: *mut IdroidExecStop,
+) -> i32 {
+    ffi(|| {
+        if runtime.is_null() || thread.is_null() || pauth_context.is_null() || out_stop.is_null() {
+            return invalid("runtime, thread, pauth_context or out_stop is null");
+        }
+        let budget = match usize::try_from(block_budget) {
+            Ok(value) => value,
+            Err(_) => return invalid("block_budget does not fit usize"),
+        };
+        // SAFETY: runtime, thread and pauth_context are live, distinct objects;
+        // out_stop is non-null. The caller guarantees translated guest code is
+        // trusted and only touches memory mapped through idroid_exec_map_memory.
+        let rt = unsafe { &mut *runtime };
+        let th = unsafe { &mut *thread };
+        let pauth = unsafe { &*pauth_context };
+        let stop = if has_stop_pc != 0 {
+            Some(GuestAddress(stop_pc))
+        } else {
+            None
+        };
+        let mut dispatcher = HostSystemDispatcher::new();
+        // SAFETY: the direct-RAM contract is the same as for idroid_exec_run; the
+        // PA context owns PAC effects and the dispatcher owns System effects.
+        let outcome = match unsafe {
+            rt.runtime.run_with_system_and_pauth(
+                &mut th.state,
+                stop,
+                budget,
+                &pauth.context,
+                &mut dispatcher,
+            )
+        } {
+            Ok(outcome) => outcome,
+            Err(error) => return engine_error(error),
+        };
+        // SAFETY: out_stop was checked non-null.
+        let out = unsafe { &mut *out_stop };
+        let blocks = outcome.blocks_executed;
+        match &outcome.reason {
+            StopReason::StopAddress => {
+                fill_stop(out, IDROID_EXEC_STOP_ADDRESS, th.state.pc.0, blocks);
+            }
+            StopReason::SynchronousTrap { trap } => {
+                fill_trap_stop(out, trap, blocks);
+            }
+            StopReason::BudgetExhausted => {
+                fill_stop(out, IDROID_EXEC_STOP_BUDGET, th.state.pc.0, blocks);
+            }
+            StopReason::Unsupported { detail } => {
+                fill_stop(out, IDROID_EXEC_STOP_UNSUPPORTED, th.state.pc.0, blocks);
+                set_last_error(detail);
+            }
+            StopReason::SystemFailure { instruction, failure } => {
+                *out = IdroidExecStop {
+                    reason: IDROID_EXEC_STOP_SYSTEM,
+                    trapping_pc: instruction.instruction_pc.0,
+                    exception_return_pc: instruction.next_pc.0,
+                    blocks_executed: blocks as u64,
+                    ..IdroidExecStop::default()
+                };
+                set_last_error(&format!(
+                    "System instruction at pc={:#x} word={:#010x} failed: {}",
+                    instruction.instruction_pc.0,
+                    instruction.word,
+                    failure_text(failure)
+                ));
+            }
+            StopReason::SystemEntryFailure { instruction_pc, word, failure } => {
+                *out = IdroidExecStop {
+                    reason: IDROID_EXEC_STOP_SYSTEM,
+                    trapping_pc: instruction_pc.0,
+                    blocks_executed: blocks as u64,
+                    ..IdroidExecStop::default()
+                };
+                set_last_error(&format!(
+                    "System entry check at pc={:#x} word={:#010x} failed: {}",
+                    instruction_pc.0,
+                    word,
+                    failure_text(failure)
+                ));
+            }
+            StopReason::SystemContextRequired { instruction_pc } => {
+                *out = IdroidExecStop {
+                    reason: IDROID_EXEC_STOP_SYSTEM,
+                    trapping_pc: instruction_pc.0,
+                    blocks_executed: blocks as u64,
+                    ..IdroidExecStop::default()
+                };
+                set_last_error(&format!(
+                    "System execution context required at pc={:#x}",
+                    instruction_pc.0
+                ));
+            }
+            StopReason::PointerAuthenticationRequired { instruction } => {
+                *out = IdroidExecStop {
+                    reason: IDROID_EXEC_STOP_PAUTH_REQUIRED,
+                    trapping_pc: instruction.instruction_pc.0,
+                    exception_return_pc: instruction.next_pc.0,
+                    blocks_executed: blocks as u64,
+                    ..IdroidExecStop::default()
+                };
+                set_last_error(&format!(
+                    "pointer-authentication helper exit at pc={:#x} next_pc={:#x}: operation={:?} (no PA context)",
                     instruction.instruction_pc.0,
                     instruction.next_pc.0,
                     instruction.operation

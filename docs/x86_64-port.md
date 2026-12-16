@@ -191,6 +191,20 @@ notice.
    context, so a guest `pacibsp` stops with `PAUTH_REQUIRED` (CASE 9 prints that stop, not a
    PASS). arm64e dyld needs both pointer authentication and system registers, so the next
    step needs either a small change to Stela (a fork or a patch to review) or another route.
+3i. **Done, opt-in, needs a patched Stela:** `x86/stela-patches/0001-pa-plus-system.patch`
+   (against the GPL-2.0-or-later Stela-Mods checkout expected at `../stela-mods`; apply it
+   there before configuring CMake, see `x86/stela-patches/README`) fixes both blockers from
+   3h in 89 lines: FULL_SYSTEM blocks are now mapped through Stela's existing pinned-register
+   wrapper, and a new `BlockRuntime::run_with_system_and_pauth` services pointer
+   authentication and system registers in one run. With it, `--exec-selftest` prints CASE 1-10
+   PASS under the exact `SYSTEM_MODE` profile (including a guest `mrs` of an Apple register
+   followed by `pacibsp`/`autibsp`), and CASE 11 shows a corrupted signature failing
+   authentication with the architecture's poisoned pointer. Stela's own engine tests pass on
+   the patched copy (1967 unit tests and the integration tests, 0 failed; run with network
+   access for dev-dependencies). Not checked: whether a newer upstream Stela already fixes
+   this (the local copy is a shallow checkout and the agent had no network), and the licence
+   of a binary built with the option ON and these patches, which still needs a human review
+   before anything is distributed.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

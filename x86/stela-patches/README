@@ -1,0 +1,3 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+These patches are against GPL-2.0-or-later Stela-Mods code; apply them to ../stela-mods before configuring CMake: (cd ../stela-mods && patch -p1 < ../src/x86/stela-patches/0001-pa-plus-system.patch).
+CMake -DIDROID_X86_TRANSLATOR=ON applies no Stela patches automatically and fails in cargo if the patched API is missing.

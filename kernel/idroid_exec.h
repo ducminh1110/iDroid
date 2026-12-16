@@ -44,8 +44,12 @@ extern "C" {
 #define IDROID_EXEC_MEM_WRITE 2u
 #define IDROID_EXEC_MEM_EXEC  4u
 
+// The single guest address space created by the shim's BlockRuntime.
+#define IDROID_EXEC_ADDRESS_SPACE 1ull
+
 typedef struct IdroidExecRuntime IdroidExecRuntime;
 typedef struct IdroidExecThread IdroidExecThread;
+typedef struct IdroidExecPauthContext IdroidExecPauthContext;
 
 typedef struct IdroidExecStop {
   uint32_t reason;
@@ -130,6 +134,23 @@ int idroid_exec_run(IdroidExecRuntime* runtime, IdroidExecThread* thread,
 int idroid_exec_run_with_system(IdroidExecRuntime* runtime, IdroidExecThread* thread,
                                 int has_stop_pc, uint64_t stop_pc, uint64_t block_budget,
                                 IdroidExecStop* out_stop);
+
+// Create a software PAuth context for address_space from eight caller-supplied
+// u64 fixed key words: IA_lo, IA_hi, IB_lo, IB_hi, DA_lo, DA_hi, DB_lo, DB_hi.
+// The shim never substitutes host randomness for missing keys.
+int idroid_exec_pauth_context_create(uint64_t address_space, const uint64_t* key_words,
+                                     IdroidExecPauthContext** out_context);
+void idroid_exec_pauth_context_destroy(IdroidExecPauthContext* context);
+
+// Same run contract as idroid_exec_run_with_system, but also supplies the
+// software PAuth context; requires Features::SYSTEM and
+// Features::POINTER_AUTHENTICATION (for example IDROID_EXEC_FEATURE_SYSTEM_MODE).
+// PA helper exits are completed by pauth_context, System exits by the dispatcher.
+int idroid_exec_run_with_system_and_pauth(IdroidExecRuntime* runtime,
+                                          IdroidExecThread* thread,
+                                          const IdroidExecPauthContext* pauth_context,
+                                          int has_stop_pc, uint64_t stop_pc,
+                                          uint64_t block_budget, IdroidExecStop* out_stop);
 
 // Result of translating one basic block from registered code without executing it.
 // On success source_bytes is the consumed extent and successors are the block's

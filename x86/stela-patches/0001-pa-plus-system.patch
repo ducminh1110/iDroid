@@ -1,0 +1,89 @@
+--- a/crates/stela-engine/src/blocks.rs
++++ b/crates/stela-engine/src/blocks.rs
+@@ -364,6 +364,49 @@
+         }
+     }
+ 
++    /// Run with both the software PAuth context and the System-instruction
++    /// dispatcher. Pointer-authentication helper exits are completed by
++    /// `context`; System exits are completed by `dispatcher`.
++    ///
++    /// # Safety
++    /// As for [`Self::run`]. The caller keeps the process keys consistent and
++    /// the service backend owns its architectural effects and memory
++    /// synchronization.
++    pub unsafe fn run_with_system_and_pauth(
++        &mut self,
++        state: &mut ThreadState,
++        stop_pc: Option<GuestAddress>,
++        block_budget: usize,
++        context: &pauth::Context,
++        dispatcher: &mut dyn system::execution::Dispatcher,
++    ) -> Result<RunOutcome> {
++        require!(
++            self.profile.has(Features::SYSTEM),
++            "System execution requires the explicit System block profile"
++        );
++        require!(
++            self.profile.has(Features::POINTER_AUTHENTICATION),
++            "PAuth execution requires the explicit software PAuth block profile"
++        );
++        require!(
++            context.address_space() == self.address_space,
++            "PAuth context belongs to another guest address space"
++        );
++        require!(
++            dispatcher.address_space() == self.address_space,
++            "System dispatcher belongs to another guest address space"
++        );
++        // SAFETY: the caller upholds this method's direct-RAM contract, which is `run_inner`'s.
++        unsafe {
++            self.run_inner(
++                state,
++                stop_pc,
++                block_budget,
++                RuntimeServices::system_with_pauth(context, dispatcher),
++            )
++        }
++    }
++
+     unsafe fn run_inner(
+         &mut self,
+         state: &mut ThreadState,
+--- a/crates/stela-engine/src/blocks/aot.rs
++++ b/crates/stela-engine/src/blocks/aot.rs
+@@ -47,6 +47,15 @@
+         if !crate::platform::cpu::admitted(target) {
+             return Err(crate::Error::HostLacks(target));
+         }
++        // Full-system blocks keep guest registers in host callee-saved
++        // registers; enter them through the compiler's pinned wrapper.
++        let wrapped;
++        let native = if profile.has(Features::FULL_SYSTEM) {
++            wrapped = stela_compiler::x86_64::pinned::entered(native);
++            wrapped.as_slice()
++        } else {
++            native
++        };
+         let mapping = platform::Mapping::new(native)?;
+         serialize_instruction_execution()?;
+         Ok(Self {
+--- a/crates/stela-engine/src/blocks/services.rs
++++ b/crates/stela-engine/src/blocks/services.rs
+@@ -64,6 +64,16 @@
+             system: Some(dispatcher),
+         }
+     }
++
++    pub(super) fn system_with_pauth(
++        context: &'a pauth::Context,
++        dispatcher: &'a mut dyn system::execution::Dispatcher,
++    ) -> Self {
++        Self {
++            pointer_authentication: Some(PauthExecution::keys_only(context)),
++            system: Some(dispatcher),
++        }
++    }
+ }
+ 
+ pub(super) fn serialize_instruction_execution() -> Result<()> {
