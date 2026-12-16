@@ -732,6 +732,9 @@ func jobCmd(args []string) error {
 		if err := refreshMacSetuidModes(*root); err != nil {
 			return err
 		}
+		if err := refreshMacReduceTransparency(*root); err != nil {
+			return err
+		}
 		return refreshMacDefaultWallpaper(*root)
 	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware

@@ -2452,3 +2452,76 @@ func TestPruneMacSystemLibraryTreeState(t *testing.T) {
 		t.Errorf("on-disk Info.plist ServiceType = %v, want User", st)
 	}
 }
+
+func TestApplyMacReduceTransparency(t *testing.T) {
+	mkRoot := func(t *testing.T) string {
+		t.Helper()
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "Users/darwin/Library/Preferences"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return root
+	}
+	read := func(t *testing.T, root, file string) map[string]any {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(root, "Users/darwin/Library/Preferences", file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc := map[string]any{}
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+
+	t.Run("a root whose preference files exist gets the setting and keeps its other keys", func(t *testing.T) {
+		root := mkRoot(t)
+		if err := writePlist(filepath.Join(root, "Users/darwin/Library/Preferences/com.apple.universalaccess.plist"),
+			map[string]any{"closeViewZoomFactor": 1.0, "reduceTransparency": false}); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(filepath.Join(root, "Users/darwin/Library/Preferences/com.apple.Accessibility.plist"),
+			map[string]any{"EnhancedBackgroundContrastEnabled": 0, "KeyRepeatEnabled": 1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := applyMacReduceTransparency(root); err != nil {
+			t.Fatal(err)
+		}
+		ua := read(t, root, "com.apple.universalaccess.plist")
+		if ua["reduceTransparency"] != true || ua["closeViewZoomFactor"] != 1.0 {
+			t.Fatalf("universalaccess: %v", ua)
+		}
+		ax := read(t, root, "com.apple.Accessibility.plist")
+		if ax["EnhancedBackgroundContrastEnabled"] != uint64(1) || ax["KeyRepeatEnabled"] != uint64(1) {
+			t.Fatalf("Accessibility: %v", ax)
+		}
+	})
+
+	t.Run("a later choice is never put back", func(t *testing.T) {
+		root := mkRoot(t)
+		if err := applyMacReduceTransparency(root); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(filepath.Join(root, "Users/darwin/Library/Preferences/com.apple.universalaccess.plist"),
+			map[string]any{"reduceTransparency": false}); err != nil {
+			t.Fatal(err)
+		}
+		if err := applyMacReduceTransparency(root); err != nil {
+			t.Fatal(err)
+		}
+		if ua := read(t, root, "com.apple.universalaccess.plist"); ua["reduceTransparency"] != false {
+			t.Fatalf("the user's choice was overwritten: %v", ua)
+		}
+	})
+
+	t.Run("no darwin yet: nothing written, no stamp", func(t *testing.T) {
+		root := t.TempDir()
+		if err := applyMacReduceTransparency(root); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(root, macReduceTransparencyStamp)); !os.IsNotExist(err) {
+			t.Fatalf("stamp exists: %v", err)
+		}
+	})
+}

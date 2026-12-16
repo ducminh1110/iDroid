@@ -1782,6 +1782,76 @@ func applyMacDefaultWallpaper(root string) error {
 	return writeFileAtomicMode(stampPath, []byte(macWallpaperDefaultVersion), 0o644)
 }
 
+const (
+	macReduceTransparencyStamp   = "System/Library/Caches/idroid/reduce-transparency.version"
+	macReduceTransparencyVersion = "1\n"
+)
+
+// applyMacReduceTransparency turns Reduce Transparency on for darwin once per root, in a
+// root whose preference files already exist as well (writePlistIfMissing keeps those as
+// they are, so a root that macOS had started once never got the setting). WindowServer's
+// blurs behind the menu bar, the Dock, sidebars and menus cost it many render passes through
+// metal2vulkan: on a Linux host with Mesa llvmpipe (1280x720) dragging Safari's window went
+// from 2.1 to 4.8-5.8 frames a second with it on, soon after boot (about 11 once the desktop
+// had settled), and the GPU's time per second for WindowServer's frames fell from about 1.2 s
+// at 300 render passes to a fraction of that. The version stamp keeps a later choice in
+// System Settings: it is never put back.
+func applyMacReduceTransparency(root string) error {
+	stampPath := filepath.Join(root, macReduceTransparencyStamp)
+	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macReduceTransparencyVersion {
+		return nil
+	}
+	home := filepath.Join(root, "Users", macDefaultUser)
+	if info, err := os.Stat(home); err != nil || !info.IsDir() {
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	prefsDir := filepath.Join(home, "Library/Preferences")
+	if err := os.MkdirAll(prefsDir, 0o755); err != nil {
+		return err
+	}
+	for _, w := range []struct {
+		file, key string
+		value     any
+	}{
+		{"com.apple.universalaccess.plist", "reduceTransparency", true},
+		{"com.apple.Accessibility.plist", "EnhancedBackgroundContrastEnabled", 1},
+	} {
+		path := filepath.Join(prefsDir, w.file)
+		doc := map[string]any{}
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			if _, err := plist.Unmarshal(raw, &doc); err != nil {
+				return fmt.Errorf("%s: %w", path, err)
+			}
+			if doc == nil {
+				doc = map[string]any{}
+			}
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		doc[w.key] = w.value
+		if err := writePlist(path, doc); err != nil {
+			return err
+		}
+		_ = os.Chmod(path, 0o600)
+	}
+	if err := os.MkdirAll(filepath.Dir(stampPath), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomicMode(stampPath, []byte(macReduceTransparencyVersion), 0o644)
+}
+
+// refreshMacReduceTransparency is the job's step: a macOS root only.
+func refreshMacReduceTransparency(root string) error {
+	if !isMac(root) {
+		return nil
+	}
+	return applyMacReduceTransparency(root)
+}
+
 // refreshMacDefaultWallpaper upgrades an existing macOS root's default Aerial wallpaper
 // to the static Sonoma Horizon picture once while preserving any user-chosen wallpaper.
 func refreshMacDefaultWallpaper(root string) error {
@@ -2247,6 +2317,9 @@ func prepareMacOSData(root string) error {
 	if err := applyMacDefaultWallpaper(root); err != nil {
 		return err
 	}
+	if err := applyMacReduceTransparency(root); err != nil {
+		return err
+	}
 
 	if err := preferMacLoginJPEG(root); err != nil {
 		return err
@@ -2344,6 +2417,9 @@ func repairMacOSData(root string) error {
 		return err
 	}
 	if err := applyMacDefaultWallpaper(root); err != nil {
+		return err
+	}
+	if err := applyMacReduceTransparency(root); err != nil {
 		return err
 	}
 	for _, p := range []string{
