@@ -1,0 +1,89 @@
+# x86_64 host: findings and plan
+
+Status: **design note only. Nothing here runs on x86_64 yet.** No guest code has been
+executed on an x86_64 host. The facts below come from reading the sources and from
+compiler runs on an x86_64 Linux machine (g++ 13.3, 8 cores, Intel Cascade Lake);
+anything not run or read is marked as such.
+
+## Why it is not a recompile
+
+`ikernel` runs the guest's arm64 instructions directly on the host CPU. An x86_64 host
+cannot do that, so the guest CPU needs a translator, and every place that assumes native
+execution has to move behind a backend.
+
+## What stops the build today
+
+A syntax-only `g++ -std=c++20 -fsyntax-only` of every `kernel/*.cpp` on x86_64 gives 435
+error lines in 32 of 45 files; 13 files already compile (`bsd_fd`, `counter`, `cred`,
+`darwin`, `gpu`, `identity`, `log`, `pacga`, `path`, `sem`, `sensors`, `shm`, `vm`).
+
+| Root cause | Where |
+|---|---|
+| arm64 `mcontext_t` members (`regs`, `sp`, `pc`, `pstate`) and the `static_assert`s on their offsets | `kernel/signals.h:72-76`, used in 7 files |
+| arm64 `HWCAP_*` names, `fpsimd_context` | `kernel/bsd_sysctl.cpp`, `kernel/isa_compat.cpp` |
+| missing `ssize_t` | `kernel/trap.h:62` (cheap to fix) |
+| arm64 assembly | `kernel/entry.S` (315 lines), 18 `asm volatile` sites in 7 files |
+
+## Where the host CPU is assumed to run guest code
+
+27 sites in 18 files. The ones that matter most:
+
+- Entering guest code: `idroid_enter_guest_regs` (`kernel/entry.S:38`).
+- Trapping guest system calls: `install_seccomp` (`kernel/signals.cpp:1857`) filters on the
+  instruction pointer being inside the guest address range. This cannot work when the
+  guest instructions are translated, because the host sees the translator's addresses.
+- Fast `svc` path and signal entry: `kernel/entry.S:84`, `kernel/entry.S:252`.
+- Guest register state is the host's arm64 `ucontext_t` (`kernel/trap.h:21-36`,
+  `kernel/signals.h:72-76`).
+- Thread pointer in `x18` and `TPIDR_EL0` (`kernel/signals.cpp:878-938`, `kernel/loader.cpp:863`).
+- Rewriting guest code at load time: `kernel/loader.cpp:433` (`emit_svc_trampoline`),
+  `kernel/loader.cpp:504` (`patch_shared_cache_fast_svc`).
+- Instruction emulation after `SIGILL`: `kernel/isa_compat.cpp`.
+- Self-modifying and JIT code (WebKit) needs translated-code invalidation:
+  `kernel/vm.cpp` `write_code`, `kernel/memobj.cpp`, `kernel/bsd.cpp`.
+
+## Proposed seam
+
+An `ExecBackend` interface with two implementations: `Native` (today's path) and
+`Translated`. The translated backend owns the guest register state, reports `svc`, traps
+and faults through callbacks, and is told when guest code pages change. This is a
+sketch; no code has been written.
+
+## Translator candidates
+
+Both were read and built on x86_64 Linux; neither was run on a guest.
+
+| | stela-engine + stela-compiler | hao-runtime |
+|---|---|---|
+| Language | Rust | C |
+| Builds on Linux x86_64 | yes (`stela-compiler` and `stela-engine`, release) | no, macOS only (`Makefile` uses `-arch x86_64`, `xcrun`, `codesign`) |
+| Translation | compiler is AOT with no interpreter fallback: an unsupported instruction is a compile error (`crates/stela-compiler/src/lib.rs:1-2`); the engine also compiles blocks on demand | JIT, interpreter and AOT cache |
+| arm64e PAC | software QARMA5 in the engine | sign/auth treated as identity, `XPAC` stripped |
+| Guest page size | 4/16 KiB granules in the MMU model, but fetch and translation use 4 KiB (`FETCH_PAGE`, `PAGE_BYTES` = 4096) | reports 4 KiB on the x86_64 host |
+| `svc`/`brk` | always exit to a dispatcher | via its own bridge |
+| Licence (from the manifests) | workspace `GPL-2.0-or-later`; compiler `... AND MIT`; engine `... AND BSD-3-Clause` | MIT |
+| Tests run | `stela-compiler`: 1411 passed, 0 failed, 16 ignored before a 600 s cap (no final summary line) | not run (needs macOS) |
+
+Licence compatibility with `GPL-3.0-or-later` (see `AGENTS.md`) has **not** been audited
+dependency by dependency. Do that before any code is imported, and keep each file's
+notice.
+
+## Open problems
+
+1. Throughput. Translated execution will be slower than native by an unmeasured factor;
+   the macOS desktop is already CPU-bound on llvmpipe at 4-6 fps while dragging a window
+   on 8 arm64 cores.
+2. Reaching every instruction the guest executes. With an AOT translator that has no
+   fallback, one missing instruction is a hard failure; the shared cache is large.
+3. Memory model: 16 KiB guest pages on a 4 KiB host, fixed guest addresses, `fork`.
+4. Self-modifying code and `MAP_JIT` in WebKit.
+5. Atomics and memory ordering (x86 is stronger than arm64; the reverse mapping of
+   exclusive monitors needs care).
+
+## Next steps, in order
+
+1. Fix the cheap compile errors (`ssize_t`, `HWCAP_*` guards) and guard `entry.S` and the
+   `asm` sites with `#ifdef __aarch64__`, so the 32 failing files can be built on x86_64.
+2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
+   on arm64. This step is testable on the existing arm64 machine.
+3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
