@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fcntl.h>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -47,6 +48,11 @@ namespace idroid {
 extern char g_exe_path[1024];
 ThreadHost* thread_prepare_translated_main();
 }  // namespace idroid
+
+namespace {
+FILE* g_diag_file = nullptr;
+FILE* diag() { return g_diag_file ? g_diag_file : stderr; }
+}  // namespace
 
 namespace idroid::proc {
 namespace {
@@ -103,7 +109,7 @@ struct ThreadGuard {
 
 bool check_case(int case_no, bool ok, const char* expression, int line) {
   if (!ok) {
-    std::fprintf(stderr, "CASE %d: check failed at line %d: %s (last_error=%s)\n",
+    std::fprintf(diag(), "CASE %d: check failed at line %d: %s (last_error=%s)\n",
                  case_no, line, expression, idroid_exec_last_error());
   }
   return ok;
@@ -616,12 +622,12 @@ bool parse_dyld_segments(const idroid::loader::Image& img, std::vector<DyldSegme
   const idroid::macho::Header header = idroid::macho::parse_header(hdr);
   if (header.magic != idroid::macho::kMagic64 ||
       header.cputype != idroid::macho::kCpuTypeArm64) {
-    std::fprintf(stderr, "dyld probe: mapped header is not arm64 Mach-O (magic=%#x cputype=%#x)\n",
+    std::fprintf(diag(), "dyld probe: mapped header is not arm64 Mach-O (magic=%#x cputype=%#x)\n",
                  header.magic, header.cputype);
     return false;
   }
   if (!idroid::macho::commands_in_file(header.sizeofcmds, 32 + header.sizeofcmds)) {
-    std::fprintf(stderr, "dyld probe: load command table is not bounded\n");
+    std::fprintf(diag(), "dyld probe: load command table is not bounded\n");
     return false;
   }
   const uint8_t* cmds = hdr + idroid::macho::kHeaderSize;
@@ -631,7 +637,7 @@ bool parse_dyld_segments(const idroid::loader::Image& img, std::vector<DyldSegme
     uint32_t cmd = 0;
     uint32_t size = idroid::macho::command_at(cmds, header.sizeofcmds, off, &cmd);
     if (!size) {
-      std::fprintf(stderr, "dyld probe: bad load command %u at offset %u\n", i, off);
+      std::fprintf(diag(), "dyld probe: bad load command %u at offset %u\n", i, off);
       return false;
     }
     if (cmd == 0x19 && size >= 72) {
@@ -658,7 +664,7 @@ bool parse_dyld_segments(const idroid::loader::Image& img, std::vector<DyldSegme
     }
   }
   if (!have_slide) {
-    std::fprintf(stderr, "dyld probe: no fileoff==0 segment matches mapped header %#llx\n",
+    std::fprintf(diag(), "dyld probe: no fileoff==0 segment matches mapped header %#llx\n",
                  static_cast<unsigned long long>(img.mh));
     return false;
   }
@@ -703,7 +709,7 @@ size_t restore_dyld_svc_sites(const std::vector<DyldSegment>& dyld_seg, uint64_t
       if (target < dyld_tramp + 0x20 || target >= dyld_tramp + idroid::vm::kPage) continue;
       if ((target - (dyld_tramp + 0x20)) % 16 != 0) continue;
       if (!idroid::vm::write_code(insn, &kSvcInsn, sizeof kSvcInsn)) {
-        std::fprintf(stderr, "dyld run: restore svc at 0x%llx failed\n",
+        std::fprintf(diag(), "dyld run: restore svc at 0x%llx failed\n",
                      static_cast<unsigned long long>(insn));
         continue;
       }
@@ -800,14 +806,14 @@ int run_dyld_probe(const char* root, size_t budget, const char* block_cache_dir,
   idroid::loader::Image dyld;
   const int err = idroid::loader::map_dylinker("/usr/lib/dyld", &dyld);
   if (err != 0) {
-    std::fprintf(stderr, "dyld probe: map_dylinker failed: errno=%d\n", err);
+    std::fprintf(diag(), "dyld probe: map_dylinker failed: errno=%d\n", err);
     return 1;
   }
   std::vector<DyldSegment> segments;
   uint64_t slide = 0, tramp = 0;
   if (!parse_dyld_segments(dyld, &segments, &slide, &tramp)) return 1;
   if (segments.empty()) {
-    std::fprintf(stderr, "dyld probe: mapped dyld has no segments\n");
+    std::fprintf(diag(), "dyld probe: mapped dyld has no segments\n");
     return 1;
   }
   uint64_t base = ~uint64_t(0), end = 0;
@@ -843,7 +849,7 @@ int run_dyld_probe(const char* root, size_t budget, const char* block_cache_dir,
   IdroidExecRuntime* rt = nullptr;
   int rc = idroid_exec_runtime_create_with_features(block_cache_dir, features, &rt);
   if (rc != IDROID_EXEC_OK || rt == nullptr) {
-    std::fprintf(stderr, "dyld probe: runtime create failed: rc=%d (%s)\n", rc,
+    std::fprintf(diag(), "dyld probe: runtime create failed: rc=%d (%s)\n", rc,
                  idroid_exec_last_error());
     return 1;
   }
@@ -857,7 +863,7 @@ int run_dyld_probe(const char* root, size_t budget, const char* block_cache_dir,
                                    reinterpret_cast<const uint8_t*>(s.vmaddr),
                                    static_cast<size_t>(s.filesize));
     if (rc != IDROID_EXEC_OK) {
-      std::fprintf(stderr, "dyld probe: register_code at %#llx+%#llx failed: rc=%d (%s)\n",
+      std::fprintf(diag(), "dyld probe: register_code at %#llx+%#llx failed: rc=%d (%s)\n",
                    static_cast<unsigned long long>(s.vmaddr),
                    static_cast<unsigned long long>(s.filesize), rc, idroid_exec_last_error());
       idroid_exec_runtime_destroy(rt);
@@ -869,7 +875,7 @@ int run_dyld_probe(const char* root, size_t budget, const char* block_cache_dir,
     rc = idroid_exec_register_code(rt, tramp, reinterpret_cast<const uint8_t*>(tramp),
                                    static_cast<size_t>(idroid::vm::kPage));
     if (rc != IDROID_EXEC_OK) {
-      std::fprintf(stderr, "dyld probe: register_code at trampoline %#llx+%#llx failed: rc=%d (%s)\n",
+      std::fprintf(diag(), "dyld probe: register_code at trampoline %#llx+%#llx failed: rc=%d (%s)\n",
                    static_cast<unsigned long long>(tramp),
                    static_cast<unsigned long long>(idroid::vm::kPage), rc,
                    idroid_exec_last_error());
@@ -879,7 +885,7 @@ int run_dyld_probe(const char* root, size_t budget, const char* block_cache_dir,
     ++registered;
   }
   if (registered == 0) {
-    std::fprintf(stderr, "dyld probe: no executable ranges to register\n");
+    std::fprintf(diag(), "dyld probe: no executable ranges to register\n");
     idroid_exec_runtime_destroy(rt);
     return 1;
   }
@@ -1095,7 +1101,7 @@ const char* darwin_errname(uint64_t e) {
 }
 
 void print_frame_chain(const std::vector<HostMap>& maps, uint64_t fp) {
-  std::fprintf(stderr, "stop_frames:");
+  std::fprintf(diag(), "stop_frames:");
   for (int i = 0; i < 24 && fp != 0 && (fp & 7) == 0; ++i) {
     uint32_t lo = 0, hi = 0, llo = 0, lhi = 0;
     if (!safe_read_guest_word(maps, fp, &lo) || !safe_read_guest_word(maps, fp + 4, &hi) ||
@@ -1103,12 +1109,12 @@ void print_frame_chain(const std::vector<HostMap>& maps, uint64_t fp) {
       break;
     const uint64_t next = (static_cast<uint64_t>(hi) << 32) | lo;
     const uint64_t lr = (static_cast<uint64_t>(lhi) << 32) | llo;
-    std::fprintf(stderr, " [fp=0x%llx lr=0x%llx]", static_cast<unsigned long long>(fp),
+    std::fprintf(diag(), " [fp=0x%llx lr=0x%llx]", static_cast<unsigned long long>(fp),
                 static_cast<unsigned long long>(lr));
     if (next == 0 || next <= fp) break;
     fp = next;
   }
-  std::fprintf(stderr, "\n");
+  std::fprintf(diag(), "\n");
 }
 
 thread_local volatile sig_atomic_t g_fault_signal = 0;
@@ -1138,24 +1144,24 @@ void print_nearest_mapping(uint64_t addr) {
   }
   if (containing >= 0) {
     const HostMap& m = maps[containing];
-    std::fprintf(stderr, "fault_mapping: [0x%llx,0x%llx) perms=%s (contains fault address)\n",
+    std::fprintf(diag(), "fault_mapping: [0x%llx,0x%llx) perms=%s (contains fault address)\n",
                 static_cast<unsigned long long>(m.lo), static_cast<unsigned long long>(m.hi),
                 m.perms);
   } else {
     if (below >= 0) {
       const HostMap& m = maps[below];
-      std::fprintf(stderr, "fault_nearest_below: [0x%llx,0x%llx) perms=%s gap=0x%llx\n",
+      std::fprintf(diag(), "fault_nearest_below: [0x%llx,0x%llx) perms=%s gap=0x%llx\n",
                   static_cast<unsigned long long>(m.lo), static_cast<unsigned long long>(m.hi),
                   m.perms, static_cast<unsigned long long>(addr - m.hi));
     }
     if (above >= 0) {
       const HostMap& m = maps[above];
-      std::fprintf(stderr, "fault_nearest_above: [0x%llx,0x%llx) perms=%s gap=0x%llx\n",
+      std::fprintf(diag(), "fault_nearest_above: [0x%llx,0x%llx) perms=%s gap=0x%llx\n",
                   static_cast<unsigned long long>(m.lo), static_cast<unsigned long long>(m.hi),
                   m.perms, static_cast<unsigned long long>(m.lo - addr));
     }
   }
-  std::fflush(stderr);
+  std::fflush(diag());
 }
 
 namespace {
@@ -1177,8 +1183,8 @@ void dyld_run_exit_hook(int wait_status) {
     if (r < 0 && errno == EINTR) continue;
     break;
   }
-  std::fprintf(stderr, "guest_exit: status=%d\n", wait_status >> 8);
-  std::fflush(stderr);
+  std::fprintf(diag(), "guest_exit: status=%d\n", wait_status >> 8);
+  std::fflush(diag());
 }
 }  // namespace
 
@@ -1243,6 +1249,15 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
                  const char* exe_arg, int guest_argc, char** guest_argv) {
   const auto run_start = std::chrono::steady_clock::now();
   idroid::log_init();
+  // The guest (launchd as pid 1) points its fd 0-2 at /dev/null; keep the
+  // harness's own diagnostics on a separate descriptor so the log survives.
+  {
+    const int saved = fcntl(2, F_DUPFD_CLOEXEC, 1001);
+    if (saved >= 0) {
+      g_diag_file = fdopen(saved, "w");
+      if (g_diag_file) setvbuf(g_diag_file, nullptr, _IONBF, 0);
+    }
+  }
   g_dyld_run_hook_active = true;
   g_dyld_run_root_host_pid = getpid();
   idroid::proc::set_exit_log_hook(dyld_run_exit_hook);
@@ -1258,8 +1273,11 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   idroid::shm::init();
   idroid::trap::init_status_lock();
   idroid::trap::init_ino_cache();
-  idroid::ipc::init(100);
-  idroid::proc::init_first(100);
+  // main.cpp:296-300 starts launchd as pid 1 and every other first program
+  // as pid 100; launchd refuses to run with any other pid.
+  const int first_pid = (exe_arg != nullptr && std::strcmp(exe_arg, "/sbin/launchd") == 0) ? 1 : 100;
+  idroid::ipc::init(first_pid);
+  idroid::proc::init_first(first_pid);
   idroid::memobj::init();
   idroid::iosurface::init();
   idroid::vm::reserve_all();
@@ -1272,7 +1290,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   uint64_t generic_pacga_key[2] = {0, 0};
   if (getrandom(generic_pacga_key, sizeof generic_pacga_key, 0) !=
       static_cast<ssize_t>(sizeof generic_pacga_key)) {
-    std::fprintf(stderr, "dyld run: cannot initialize software PACGA key\n");
+    std::fprintf(diag(), "dyld run: cannot initialize software PACGA key\n");
     return 1;
   }
   g_thread_cache_dir = block_cache_dir ? block_cache_dir : "";
@@ -1285,7 +1303,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
 
   const char* exe_path = exe_arg;
   if (exe_path == nullptr || exe_path[0] != '/') {
-    std::fprintf(stderr, "dyld run: --exe needs an absolute path inside the root\n");
+    std::fprintf(diag(), "dyld run: --exe needs an absolute path inside the root\n");
     return 2;
   }
   // State that proc::exec_image establishes before mapping the image
@@ -1314,7 +1332,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
     ++cache_exec_maps;
     cache_exec_bytes += m.hi - m.lo;
   }
-  std::fprintf(stderr, "shared_cache: dir=%s base=0x%llx size=0x%llx dyn_off=0x%llx dyn_size=0x%llx mapped=1 elapsed_ms=%.3f "
+  std::fprintf(diag(), "shared_cache: dir=%s base=0x%llx size=0x%llx dyn_off=0x%llx dyn_size=0x%llx mapped=1 elapsed_ms=%.3f "
               "rss_before_kb=%llu rss_after_kb=%llu exec_maps=%zu exec_bytes=%llu\n",
               cache_dir, static_cast<unsigned long long>(idroid::loader::g_cache.base),
               static_cast<unsigned long long>(idroid::loader::g_cache.size),
@@ -1323,7 +1341,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
               static_cast<unsigned long long>(cache_rss_before),
               static_cast<unsigned long long>(cache_rss_after), cache_exec_maps,
               static_cast<unsigned long long>(cache_exec_bytes));
-  std::fflush(stderr);
+  std::fflush(diag());
 
   // Same order as proc::exec_image (kernel/proc.cpp:437-440): after the shared
   // cache step and before map_executable.
@@ -1332,20 +1350,20 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   idroid::loader::Image exe;
   int err = idroid::loader::map_executable(resolved_exe, &exe);
   if (err != 0) {
-    std::fprintf(stderr, "dyld run: map_executable %s failed: errno=%d\n", exe_path, err);
+    std::fprintf(diag(), "dyld run: map_executable %s failed: errno=%d\n", exe_path, err);
     return 1;
   }
-  std::fprintf(stderr, "executable: path=%s mh=0x%llx entry=0x%llx platform=%u\n", exe_path,
+  std::fprintf(diag(), "executable: path=%s mh=0x%llx entry=0x%llx platform=%u\n", exe_path,
               static_cast<unsigned long long>(exe.mh),
               static_cast<unsigned long long>(exe.entry), exe.platform);
 
   idroid::loader::Image dyld;
   err = idroid::loader::map_dylinker("/usr/lib/dyld", &dyld);
   if (err != 0) {
-    std::fprintf(stderr, "dyld run: map_dylinker /usr/lib/dyld failed: errno=%d\n", err);
+    std::fprintf(diag(), "dyld run: map_dylinker /usr/lib/dyld failed: errno=%d\n", err);
     return 1;
   }
-  std::fprintf(stderr, "dyld: mh=0x%llx entry=0x%llx\n", static_cast<unsigned long long>(dyld.mh),
+  std::fprintf(diag(), "dyld: mh=0x%llx entry=0x%llx\n", static_cast<unsigned long long>(dyld.mh),
               static_cast<unsigned long long>(dyld.entry));
   // proc::exec_image records dyld_all_image_infos here (kernel/proc.cpp:503-506).
   idroid::proc::update_dyld_info(dyld.all_image_info_addr, dyld.all_image_info_size);
@@ -1374,7 +1392,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
                                                   static_cast<int>(argv.size() - 1), argv.data(),
                                                   envp, &stack_lo, &stack_hi,
                                                   host_thread->thread_port);
-  std::fprintf(stderr, "stack: sp=0x%llx lo=0x%llx hi=0x%llx main_thread_port=0x%x\n",
+  std::fprintf(diag(), "stack: sp=0x%llx lo=0x%llx hi=0x%llx main_thread_port=0x%x\n",
               static_cast<unsigned long long>(sp), static_cast<unsigned long long>(stack_lo),
               static_cast<unsigned long long>(stack_hi), host_thread->thread_port);
 
@@ -1389,11 +1407,11 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   // the original svc #0x80 word back so SVC reaches trap::dispatch.
   size_t restored_svc = restore_dyld_svc_sites(dyld_seg, dyld_tramp);
   if (dyld_tramp != 0) {
-    std::fprintf(stderr, "dyld_fast_svc_restored: sites=%zu\n", restored_svc);
-    std::fflush(stderr);
+    std::fprintf(diag(), "dyld_fast_svc_restored: sites=%zu\n", restored_svc);
+    std::fflush(diag());
   }
   size_t tramp_refs = count_tramp_refs_in(dyld_seg, dyld_tramp);
-  std::fprintf(stderr, "dyld_trampoline: base=0x%llx size=0x%llx branch_targets=%zu\n",
+  std::fprintf(diag(), "dyld_trampoline: base=0x%llx size=0x%llx branch_targets=%zu\n",
               static_cast<unsigned long long>(dyld_tramp),
               static_cast<unsigned long long>(idroid::vm::kPage), tramp_refs);
 
@@ -1431,7 +1449,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
     }
   }
 
-  std::fprintf(stderr, "code_range_counts: dyld=%zu executable=%zu trampoline=%zu shared-cache=%zu\n", n_dyld,
+  std::fprintf(diag(), "code_range_counts: dyld=%zu executable=%zu trampoline=%zu shared-cache=%zu\n", n_dyld,
               n_exe, n_tramp, n_cache);
 
   // Every range registered with Stela is recorded here so a code page is
@@ -1447,12 +1465,12 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   IdroidExecRuntime* rt = nullptr;
   int rc = idroid_exec_runtime_create_with_features(block_cache_dir, IDROID_EXEC_FEATURE_SYSTEM_MODE, &rt);
   if (rc != IDROID_EXEC_OK || rt == nullptr) {
-    std::fprintf(stderr, "dyld run: runtime create failed: rc=%d (%s)\n", rc,
+    std::fprintf(diag(), "dyld run: runtime create failed: rc=%d (%s)\n", rc,
                  idroid_exec_last_error());
     return 1;
   }
   char names[256];
-  std::fprintf(stderr, "translator_features: 0x%x (%s)\n", IDROID_EXEC_FEATURE_SYSTEM_MODE,
+  std::fprintf(diag(), "translator_features: 0x%x (%s)\n", IDROID_EXEC_FEATURE_SYSTEM_MODE,
               feature_names(IDROID_EXEC_FEATURE_SYSTEM_MODE, names, sizeof names));
 
   uint64_t registered_bytes = 0;
@@ -1462,7 +1480,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
     rc = idroid_exec_register_code_runtime(rt, r.lo, reinterpret_cast<const uint8_t*>(r.lo),
                                            static_cast<size_t>(r.len));
     if (rc != IDROID_EXEC_OK) {
-      std::fprintf(stderr, "dyld run: register_code %s at 0x%llx+0x%llx failed: rc=%d (%s)\n",
+      std::fprintf(diag(), "dyld run: register_code %s at 0x%llx+0x%llx failed: rc=%d (%s)\n",
                    r.kind, static_cast<unsigned long long>(r.lo),
                    static_cast<unsigned long long>(r.len), rc, idroid_exec_last_error());
       idroid_exec_runtime_destroy(rt);
@@ -1475,12 +1493,12 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   const double reg_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - reg0).count();
   const uint64_t rss_after = rss_kb();
-  std::fprintf(stderr, "code_registration: ranges=%zu bytes=%llu elapsed_ms=%.3f rss_before_kb=%llu "
+  std::fprintf(diag(), "code_registration: ranges=%zu bytes=%llu elapsed_ms=%.3f rss_before_kb=%llu "
               "rss_after_kb=%llu\n",
               ranges.size(), static_cast<unsigned long long>(registered_bytes), reg_ms,
               static_cast<unsigned long long>(rss_before),
               static_cast<unsigned long long>(rss_after));
-  std::fflush(stderr);
+  std::fflush(diag());
 
   // The cache and the arm64e system are prepared for a host without pointer
   // authentication: fwprep applies slide info with no signatures and rewrites
@@ -1493,16 +1511,16 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   rc = idroid_exec_pauth_context_create_disabled_with_generic_key(
       IDROID_EXEC_ADDRESS_SPACE, generic_pacga_key, &pauth);
   if (rc != IDROID_EXEC_OK || pauth == nullptr) {
-    std::fprintf(stderr, "dyld run: disabled PA context create failed: rc=%d (%s)\n", rc,
+    std::fprintf(diag(), "dyld run: disabled PA context create failed: rc=%d (%s)\n", rc,
                  idroid_exec_last_error());
     idroid_exec_runtime_destroy(rt);
     return 1;
   }
-  std::fprintf(stderr, "pauth_model: address-keys-disabled (native keys-off/isa_compat semantics)\n");
+  std::fprintf(diag(), "pauth_model: address-keys-disabled (native keys-off/isa_compat semantics)\n");
   IdroidExecThread* th = nullptr;
   rc = idroid_exec_thread_create(&th);
   if (rc != IDROID_EXEC_OK || th == nullptr) {
-    std::fprintf(stderr, "dyld run: thread create failed: rc=%d (%s)\n", rc,
+    std::fprintf(diag(), "dyld run: thread create failed: rc=%d (%s)\n", rc,
                  idroid_exec_last_error());
     idroid_exec_pauth_context_destroy(pauth);
     idroid_exec_runtime_destroy(rt);
@@ -1511,10 +1529,10 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   idroid_exec_set_x(th, 30, 0);
   idroid_exec_set_sp(th, sp);
   idroid_exec_set_pc(th, dyld.entry);
-  std::fprintf(stderr, "initial_thread: pc=0x%llx sp=0x%llx x30=0\n",
+  std::fprintf(diag(), "initial_thread: pc=0x%llx sp=0x%llx x30=0\n",
               static_cast<unsigned long long>(dyld.entry),
               static_cast<unsigned long long>(sp));
-  std::fflush(stderr);
+  std::fflush(diag());
 
   struct sigaction sa {};
   sa.sa_sigaction = dyld_fault_handler;
@@ -1537,11 +1555,11 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   // dyld entry, as native exec_image re-enters with a fresh register frame.
   auto restart_after_exec = [&](uint64_t entry, uint64_t new_sp, uint64_t exe_mh,
                                 uint64_t dyld_mh) -> bool {
-    std::fprintf(stderr,
+    std::fprintf(diag(),
                  "translated_exec: new image entry=0x%llx sp=0x%llx exe_mh=0x%llx dyld_mh=0x%llx\n",
                  static_cast<unsigned long long>(entry), static_cast<unsigned long long>(new_sp),
                  static_cast<unsigned long long>(exe_mh), static_cast<unsigned long long>(dyld_mh));
-    std::fflush(stderr);
+    std::fflush(diag());
     idroid::loader::Image new_exe, new_dyld;
     new_exe.mh = exe_mh;
     new_dyld.mh = dyld_mh;
@@ -1549,8 +1567,8 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
     uint64_t new_dyld_slide = 0, new_dyld_tramp = 0, new_exe_slide = 0, new_exe_tramp = 0;
     if (!parse_dyld_segments(new_dyld, &new_dyld_seg, &new_dyld_slide, &new_dyld_tramp) ||
         !parse_dyld_segments(new_exe, &new_exe_seg, &new_exe_slide, &new_exe_tramp)) {
-      std::fprintf(stderr, "stop=ERROR error=cannot parse new image segments after exec\n");
-      std::fflush(stderr);
+      std::fprintf(diag(), "stop=ERROR error=cannot parse new image segments after exec\n");
+      std::fflush(diag());
       return false;
     }
     size_t new_restored = restore_dyld_svc_sites(new_dyld_seg, new_dyld_tramp);
@@ -1562,11 +1580,11 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
       if ((seg.initprot & 4) && seg.filesize) new_ranges.push_back({seg.vmaddr, seg.filesize, "executable"});
     if (new_tramp_refs != 0)
       new_ranges.push_back({new_dyld_tramp, idroid::vm::kPage, "trampoline"});
-    std::fprintf(stderr,
+    std::fprintf(diag(),
                  "translated_exec: ranges=%zu restored_svc=%zu tramp_refs=%zu trampoline=0x%llx\n",
                  new_ranges.size(), new_restored, new_tramp_refs,
                  static_cast<unsigned long long>(new_dyld_tramp));
-    std::fflush(stderr);
+    std::fflush(diag());
 
     if (th != nullptr) { idroid_exec_thread_destroy(th); th = nullptr; }
     if (pauth != nullptr) { idroid_exec_pauth_context_destroy(pauth); pauth = nullptr; }
@@ -1576,9 +1594,9 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
 
     rc = idroid_exec_runtime_create_with_features(block_cache_dir, IDROID_EXEC_FEATURE_SYSTEM_MODE, &rt);
     if (rc != IDROID_EXEC_OK || rt == nullptr) {
-      std::fprintf(stderr, "stop=ERROR rc=%d error=exec runtime create failed: %s\n", rc,
+      std::fprintf(diag(), "stop=ERROR rc=%d error=exec runtime create failed: %s\n", rc,
                    idroid_exec_last_error());
-      std::fflush(stderr);
+      std::fflush(diag());
       rt = nullptr;
       return false;
     }
@@ -1586,11 +1604,11 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
       rc = idroid_exec_register_code_runtime(rt, r.lo, reinterpret_cast<const uint8_t*>(r.lo),
                                              static_cast<size_t>(r.len));
       if (rc != IDROID_EXEC_OK) {
-        std::fprintf(stderr,
+        std::fprintf(diag(),
                      "stop=ERROR rc=%d error=exec register_code %s at 0x%llx+0x%llx failed: %s\n",
                      rc, r.kind, static_cast<unsigned long long>(r.lo),
                      static_cast<unsigned long long>(r.len), idroid_exec_last_error());
-        std::fflush(stderr);
+        std::fflush(diag());
         return false;
       }
       registered_ranges[r.lo] = r.lo + r.len;
@@ -1599,26 +1617,26 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
     rc = idroid_exec_pauth_context_create_disabled_with_generic_key(
         IDROID_EXEC_ADDRESS_SPACE, generic_pacga_key, &pauth);
     if (rc != IDROID_EXEC_OK || pauth == nullptr) {
-      std::fprintf(stderr, "stop=ERROR rc=%d error=exec pauth context create failed: %s\n", rc,
+      std::fprintf(diag(), "stop=ERROR rc=%d error=exec pauth context create failed: %s\n", rc,
                    idroid_exec_last_error());
-      std::fflush(stderr);
+      std::fflush(diag());
       pauth = nullptr;
       return false;
     }
     rc = idroid_exec_thread_create(&th);
     if (rc != IDROID_EXEC_OK || th == nullptr) {
-      std::fprintf(stderr, "stop=ERROR rc=%d error=exec thread create failed: %s\n", rc,
+      std::fprintf(diag(), "stop=ERROR rc=%d error=exec thread create failed: %s\n", rc,
                    idroid_exec_last_error());
-      std::fflush(stderr);
+      std::fflush(diag());
       th = nullptr;
       return false;
     }
     idroid_exec_set_x(th, 30, 0);
     idroid_exec_set_sp(th, new_sp);
     idroid_exec_set_pc(th, entry);
-    std::fprintf(stderr, "translated_exec: resumed with fresh thread pc=0x%llx sp=0x%llx x30=0\n",
+    std::fprintf(diag(), "translated_exec: resumed with fresh thread pc=0x%llx sp=0x%llx x30=0\n",
                  static_cast<unsigned long long>(entry), static_cast<unsigned long long>(new_sp));
-    std::fflush(stderr);
+    std::fflush(diag());
     return true;
   };
 
@@ -1629,13 +1647,13 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
       const std::vector<HostMap> maps = read_host_maps();
       uint32_t word = 0;
       const bool have_word = safe_read_guest_word(maps, pc, &word);
-      std::fprintf(stderr, "stop=BUDGET reason=%u pc=0x%llx word=", IDROID_EXEC_STOP_BUDGET,
+      std::fprintf(diag(), "stop=BUDGET reason=%u pc=0x%llx word=", IDROID_EXEC_STOP_BUDGET,
                   static_cast<unsigned long long>(pc));
-      if (have_word) std::fprintf(stderr, "0x%08x", word);
-      else std::fprintf(stderr, "n/a");
-      std::fprintf(stderr, " blocks=%zu svcs=%zu error=%s\n", total_blocks, svc_total,
+      if (have_word) std::fprintf(diag(), "0x%08x", word);
+      else std::fprintf(diag(), "n/a");
+      std::fprintf(diag(), " blocks=%zu svcs=%zu error=%s\n", total_blocks, svc_total,
                   idroid_exec_last_error());
-      std::fflush(stderr);
+      std::fflush(diag());
       break;
     }
     {
@@ -1654,7 +1672,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
     } else {
       uint64_t pc = 0;
       idroid_exec_get_pc(th, &pc);
-      std::fprintf(stderr, "stop=FAULT signal=%d address=0x%llx host_rip=0x%llx guest_pc=0x%llx blocks=%zu "
+      std::fprintf(diag(), "stop=FAULT signal=%d address=0x%llx host_rip=0x%llx guest_pc=0x%llx blocks=%zu "
                   "svcs=%zu error=%s\n",
                   static_cast<int>(g_fault_signal),
                   static_cast<unsigned long long>(g_fault_address),
@@ -1662,7 +1680,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
                   static_cast<unsigned long long>(pc), total_blocks, svc_total,
                   idroid_exec_last_error());
       print_nearest_mapping(g_fault_address);
-      std::fflush(stderr);
+      std::fflush(diag());
       break;
     }
     if (rc != IDROID_EXEC_OK) {
@@ -1671,12 +1689,12 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
       const std::vector<HostMap> maps = read_host_maps();
       uint32_t word = 0;
       const bool have_word = safe_read_guest_word(maps, pc, &word);
-      std::fprintf(stderr, "stop=ERROR rc=%d pc=0x%llx word=", rc, static_cast<unsigned long long>(pc));
-      if (have_word) std::fprintf(stderr, "0x%08x", word);
-      else std::fprintf(stderr, "n/a");
-      std::fprintf(stderr, " blocks=%zu svcs=%zu error=%s\n", total_blocks, svc_total,
+      std::fprintf(diag(), "stop=ERROR rc=%d pc=0x%llx word=", rc, static_cast<unsigned long long>(pc));
+      if (have_word) std::fprintf(diag(), "0x%08x", word);
+      else std::fprintf(diag(), "n/a");
+      std::fprintf(diag(), " blocks=%zu svcs=%zu error=%s\n", total_blocks, svc_total,
                   idroid_exec_last_error());
-      std::fflush(stderr);
+      std::fflush(diag());
       break;
     }
     total_blocks += static_cast<size_t>(stop.blocks_executed);
@@ -1713,7 +1731,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
         number = static_cast<long long>(x16);
         name = idroid::trap::bsd_name(static_cast<int>(number));
       }
-      std::fprintf(stderr, "svc #%zu: pc=0x%llx imm=0x%x x16=0x%llx kind=%s number=%lld name=%s "
+      std::fprintf(diag(), "svc #%zu: pc=0x%llx imm=0x%x x16=0x%llx kind=%s number=%lld name=%s "
                   "x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx x4=0x%llx x5=0x%llx x6=0x%llx x7=0x%llx "
                   "blocks=%zu\n",
                   svc_total, static_cast<unsigned long long>(stop.trapping_pc), stop.svc_immediate,
@@ -1729,12 +1747,12 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
         auto is = [name](const char* n) { return std::strcmp(name, n) == 0; };
         if (is("open") || is("open_nocancel")) {
           if (guest_cstr(maps, xv[0], s, sizeof s))
-            std::fprintf(stderr, "svc #%zu args: path=\"%s\" flags=0x%llx mode=0x%llx\n", svc_total, s,
+            std::fprintf(diag(), "svc #%zu args: path=\"%s\" flags=0x%llx mode=0x%llx\n", svc_total, s,
                         static_cast<unsigned long long>(xv[1]),
                         static_cast<unsigned long long>(xv[2]));
         } else if (is("openat") || is("openat_nocancel")) {
           if (guest_cstr(maps, xv[1], s, sizeof s))
-            std::fprintf(stderr, "svc #%zu args: dirfd=%lld path=\"%s\" flags=0x%llx mode=0x%llx\n",
+            std::fprintf(diag(), "svc #%zu args: dirfd=%lld path=\"%s\" flags=0x%llx mode=0x%llx\n",
                         svc_total, static_cast<long long>(static_cast<int64_t>(xv[0])), s,
                         static_cast<unsigned long long>(xv[2]),
                         static_cast<unsigned long long>(xv[3]));
@@ -1742,68 +1760,72 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
                    is("lstat64_extended") || is("access") || is("chdir") || is("unlink") ||
                    is("mkdir") || is("rmdir") || is("readlink")) {
           if (guest_cstr(maps, xv[0], s, sizeof s))
-            std::fprintf(stderr, "svc #%zu args: path=\"%s\" a1=0x%llx a2=0x%llx\n", svc_total, s,
+            std::fprintf(diag(), "svc #%zu args: path=\"%s\" a1=0x%llx a2=0x%llx\n", svc_total, s,
                         static_cast<unsigned long long>(xv[1]),
                         static_cast<unsigned long long>(xv[2]));
         } else if (is("fstatat64") || is("faccessat")) {
           if (guest_cstr(maps, xv[1], s, sizeof s))
-            std::fprintf(stderr, "svc #%zu args: dirfd=%lld path=\"%s\" a2=0x%llx a3=0x%llx\n", svc_total,
+            std::fprintf(diag(), "svc #%zu args: dirfd=%lld path=\"%s\" a2=0x%llx a3=0x%llx\n", svc_total,
                         static_cast<long long>(static_cast<int64_t>(xv[0])), s,
                         static_cast<unsigned long long>(xv[2]),
                         static_cast<unsigned long long>(xv[3]));
         } else if (is("fsgetpath") || is("fsgetpath_ext")) {
           uint32_t fsid = 0;
           safe_read_guest_word(maps, xv[2], &fsid);
-          std::fprintf(stderr, "svc #%zu args: out=0x%llx size=0x%llx fsid=0x%x objid=0x%llx\n", svc_total,
+          std::fprintf(diag(), "svc #%zu args: out=0x%llx size=0x%llx fsid=0x%x objid=0x%llx\n", svc_total,
                       static_cast<unsigned long long>(xv[0]),
                       static_cast<unsigned long long>(xv[1]), fsid,
                       static_cast<unsigned long long>(xv[3]));
         } else if (is("shm_open") || is("shm_unlink") || is("sem_open") || is("sem_unlink")) {
           if (guest_cstr(maps, xv[0], s, sizeof s))
-            std::fprintf(stderr, "svc #%zu args: name=\"%s\" flags=0x%llx mode=0x%llx\n", svc_total, s,
+            std::fprintf(diag(), "svc #%zu args: name=\"%s\" flags=0x%llx mode=0x%llx\n", svc_total, s,
                         static_cast<unsigned long long>(xv[1]),
                         static_cast<unsigned long long>(xv[2]));
         } else if (is("__mac_syscall")) {
           if (guest_cstr(maps, xv[0], s, sizeof s))
-            std::fprintf(stderr, "svc #%zu args: policy=\"%s\" call=%llu arg=0x%llx\n", svc_total, s,
+            std::fprintf(diag(), "svc #%zu args: policy=\"%s\" call=%llu arg=0x%llx\n", svc_total, s,
                         static_cast<unsigned long long>(xv[1]),
                         static_cast<unsigned long long>(xv[2]));
         } else if (is("sysctl")) {
           uint32_t mib[4] = {};
           const size_t n = std::min<size_t>(static_cast<size_t>(xv[1]), 4);
           for (size_t k = 0; k < n; ++k) safe_read_guest_word(maps, xv[0] + k * 4, &mib[k]);
-          std::fprintf(stderr, "svc #%zu args: mib=[%u,%u,%u,%u] namelen=%llu oldp=0x%llx oldlenp=0x%llx "
-                      "newp=0x%llx newlen=%llu\n",
+          std::fprintf(diag(), "svc #%zu args: mib=[%u,%u,%u,%u] namelen=%llu oldp=0x%llx oldlenp=0x%llx "
+                      "newp=0x%llx newlen=%llu",
                       svc_total, mib[0], mib[1], mib[2], mib[3],
                       static_cast<unsigned long long>(xv[1]),
                       static_cast<unsigned long long>(xv[2]),
                       static_cast<unsigned long long>(xv[3]),
                       static_cast<unsigned long long>(xv[4]),
                       static_cast<unsigned long long>(xv[5]));
+          if (xv[1] >= 2 && mib[0] == 0 && mib[1] == 3 && xv[4] != 0 &&
+              guest_cstr(maps, xv[4], s, sizeof s))
+            std::fprintf(diag(), " name=\"%s\"", s);
+          std::fprintf(diag(), "\n");
         } else if (is("sysctlbyname")) {
           if (guest_cstr(maps, xv[0], s, sizeof s))
-            std::fprintf(stderr, "svc #%zu args: name=\"%s\" oldp=0x%llx oldlenp=0x%llx newp=0x%llx "
+            std::fprintf(diag(), "svc #%zu args: name=\"%s\" oldp=0x%llx oldlenp=0x%llx newp=0x%llx "
                         "newlen=%llu\n",
                         svc_total, s, static_cast<unsigned long long>(xv[1]),
                         static_cast<unsigned long long>(xv[2]),
                         static_cast<unsigned long long>(xv[3]),
                         static_cast<unsigned long long>(xv[4]));
         } else if (is("ioctl")) {
-          std::fprintf(stderr, "svc #%zu args: fd=%lld req=0x%llx arg=0x%llx\n", svc_total,
+          std::fprintf(diag(), "svc #%zu args: fd=%lld req=0x%llx arg=0x%llx\n", svc_total,
                       static_cast<long long>(static_cast<int64_t>(xv[0])),
                       static_cast<unsigned long long>(xv[1]),
                       static_cast<unsigned long long>(xv[2]));
         } else if (is("fcntl") || is("fcntl_nocancel")) {
-          std::fprintf(stderr, "svc #%zu args: fd=%lld cmd=%llu arg=0x%llx\n", svc_total,
+          std::fprintf(diag(), "svc #%zu args: fd=%lld cmd=%llu arg=0x%llx\n", svc_total,
                       static_cast<long long>(static_cast<int64_t>(xv[0])),
                       static_cast<unsigned long long>(xv[1]),
                       static_cast<unsigned long long>(xv[2]));
         } else if (is("close") || is("dup") || is("dup2")) {
-          std::fprintf(stderr, "svc #%zu args: fd=%lld a1=%lld\n", svc_total,
+          std::fprintf(diag(), "svc #%zu args: fd=%lld a1=%lld\n", svc_total,
                       static_cast<long long>(static_cast<int64_t>(xv[0])),
                       static_cast<long long>(static_cast<int64_t>(xv[1])));
         } else if (is("bsdthread_register")) {
-          std::fprintf(stderr, "svc #%zu args: thread_start=0x%llx wqthread=0x%llx pthread_size=0x%llx "
+          std::fprintf(diag(), "svc #%zu args: thread_start=0x%llx wqthread=0x%llx pthread_size=0x%llx "
                       "tsd=0x%llx tsd_size=0x%llx dispatchq=0x%llx\n",
                       svc_total, static_cast<unsigned long long>(xv[0]),
                       static_cast<unsigned long long>(xv[1]),
@@ -1812,7 +1834,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
                       static_cast<unsigned long long>(xv[4]),
                       static_cast<unsigned long long>(xv[5]));
         } else if (is("mach_msg2_trap")) {
-          std::fprintf(stderr, "svc #%zu args2: x0..x7 = 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n",
+          std::fprintf(diag(), "svc #%zu args2: x0..x7 = 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n",
                       svc_total, static_cast<unsigned long long>(xv[0]),
                       static_cast<unsigned long long>(xv[1]),
                       static_cast<unsigned long long>(xv[2]),
@@ -1822,22 +1844,42 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
                       static_cast<unsigned long long>(xv[6]),
                       static_cast<unsigned long long>(xv[7]));
         } else if (is("platform")) {
-          std::fprintf(stderr, "svc #%zu args: x0=0x%llx x3=%llu\n", svc_total,
+          std::fprintf(diag(), "svc #%zu args: x0=0x%llx x3=%llu\n", svc_total,
                       static_cast<unsigned long long>(xv[0]),
                       static_cast<unsigned long long>(xv[3]));
         } else if (is("gettimeofday")) {
-          std::fprintf(stderr, "svc #%zu args: tv=0x%llx tz=0x%llx mach_abs=0x%llx\n", svc_total,
+          std::fprintf(diag(), "svc #%zu args: tv=0x%llx tz=0x%llx mach_abs=0x%llx\n", svc_total,
                       static_cast<unsigned long long>(xv[0]),
                       static_cast<unsigned long long>(xv[1]),
                       static_cast<unsigned long long>(xv[2]));
         } else if (is("getentropy")) {
-          std::fprintf(stderr, "svc #%zu args: buf=0x%llx len=%llu\n", svc_total,
+          std::fprintf(diag(), "svc #%zu args: buf=0x%llx len=%llu\n", svc_total,
                       static_cast<unsigned long long>(xv[0]),
                       static_cast<unsigned long long>(xv[1]));
+        } else if (is("write") || is("write_nocancel")) {
+          const size_t n = static_cast<size_t>(std::min<uint64_t>(xv[2], 200));
+          std::vector<uint8_t> buf(n);
+          if (n && safe_read_guest_bytes(maps, xv[1], buf.data(), n)) {
+            std::fprintf(diag(), "svc #%zu args: fd=%lld buf=\"", svc_total,
+                         static_cast<long long>(static_cast<int64_t>(xv[0])));
+            for (size_t k = 0; k < n; ++k) {
+              const uint8_t c = buf[k];
+              if (c >= 0x20 && c < 0x7f && c != '"' && c != '\\') std::fputc(c, diag());
+              else if (c == '\n') std::fputs("\\n", diag());
+              else std::fprintf(diag(), "\\x%02x", c);
+            }
+            std::fprintf(diag(), "\"\n");
+          }
+        } else if (is("abort_with_payload") || is("terminate_with_payload")) {
+          const bool abort_call = is("abort_with_payload");
+          if (guest_cstr(maps, xv[abort_call ? 4 : 5], s, sizeof s))
+            std::fprintf(diag(), "svc #%zu args: namespace=%llu code=0x%llx reason=\"%s\"\n",
+                        svc_total, static_cast<unsigned long long>(xv[abort_call ? 0 : 1]),
+                        static_cast<unsigned long long>(xv[abort_call ? 1 : 2]), s);
         }
         (void)s2;
       }
-      std::fflush(stderr);
+      std::fflush(diag());
       idroid_exec_set_pc(th, stop.exception_return_pc);
       idroid_exec_bind_thread(th);
       ucontext_t uc{};
@@ -1852,32 +1894,32 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
         idroid_exec_get_x(th, 1, &rx1);
         idroid_exec_get_nzcv(th, &nzcv);
         idroid_exec_get_pc(th, &rpc);
-        std::fprintf(stderr, "svc #%zu result: x0=0x%llx x1=0x%llx carry=%u nzcv=0x%08x pc=0x%llx",
+        std::fprintf(diag(), "svc #%zu result: x0=0x%llx x1=0x%llx carry=%u nzcv=0x%08x pc=0x%llx",
                     svc_total, static_cast<unsigned long long>(rx0),
                     static_cast<unsigned long long>(rx1),
                     static_cast<unsigned>((nzcv >> 29) & 1u), nzcv,
                     static_cast<unsigned long long>(rpc));
         if ((nzcv >> 29) & 1u) {
           if (std::strcmp(kind, "bsd") == 0 || std::strcmp(kind, "bsd_indirect") == 0)
-            std::fprintf(stderr, " errno=%llu(%s)", static_cast<unsigned long long>(rx0),
+            std::fprintf(diag(), " errno=%llu(%s)", static_cast<unsigned long long>(rx0),
                         darwin_errname(rx0));
         }
         if (std::strcmp(name, "fsgetpath") == 0 || std::strcmp(name, "fsgetpath_ext") == 0) {
           const std::vector<HostMap> maps = read_host_maps();
           char s[512];
           if (guest_cstr(maps, xv[0], s, sizeof s))
-            std::fprintf(stderr, " out=\"%s\"", s);
+            std::fprintf(diag(), " out=\"%s\"", s);
         }
         if (std::strcmp(name, "open") == 0 || std::strcmp(name, "openat") == 0 ||
             std::strcmp(name, "open_nocancel") == 0 || std::strcmp(name, "openat_nocancel") == 0)
-          std::fprintf(stderr, " ret_fd=%lld", static_cast<long long>(rx0));
-        std::fprintf(stderr, "\n");
-        std::fflush(stderr);
+          std::fprintf(diag(), " ret_fd=%lld", static_cast<long long>(rx0));
+        std::fprintf(diag(), "\n");
+        std::fflush(diag());
       } else {
         idroid_exec_bind_thread(nullptr);
         uint64_t pc = 0;
         idroid_exec_get_pc(th, &pc);
-        std::fprintf(stderr, "stop=FAULT_IN_TRAP signal=%d address=0x%llx host_rip=0x%llx guest_pc=0x%llx "
+        std::fprintf(diag(), "stop=FAULT_IN_TRAP signal=%d address=0x%llx host_rip=0x%llx guest_pc=0x%llx "
                     "blocks=%zu svcs=%zu error=%s\n",
                     static_cast<int>(g_fault_signal),
                     static_cast<unsigned long long>(g_fault_address),
@@ -1885,7 +1927,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
                     static_cast<unsigned long long>(pc), total_blocks, svc_total,
                     idroid_exec_last_error());
         print_nearest_mapping(g_fault_address);
-        std::fflush(stderr);
+        std::fflush(diag());
         break;
       }
       uint64_t exec_entry = 0, exec_sp = 0, exec_exe_mh = 0, exec_dyld_mh = 0;
@@ -1901,10 +1943,10 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
       uint64_t pc = 0;
       idroid_exec_get_pc(th, &pc);
       if (is_registered(pc)) {
-        std::fprintf(stderr, "stop=ERROR reason=%u pc=0x%llx error=pc already inside a registered range "
+        std::fprintf(diag(), "stop=ERROR reason=%u pc=0x%llx error=pc already inside a registered range "
                     "but runtime reported UnmappedTarget\n",
                     IDROID_EXEC_STOP_UNMAPPED, static_cast<unsigned long long>(pc));
-        std::fflush(stderr);
+        std::fflush(diag());
         break;
       }
       uint64_t shared_lo = 0;
@@ -1919,13 +1961,13 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lazy0)
                 .count();
         if (rc != IDROID_EXEC_OK) {
-          std::fprintf(stderr, "stop=ERROR rc=%d pc=0x%llx error=lazy shared register_code at "
+          std::fprintf(diag(), "stop=ERROR rc=%d pc=0x%llx error=lazy shared register_code at "
                       "0x%llx+0x%llx failed: %s\n",
                       rc, static_cast<unsigned long long>(pc),
                       static_cast<unsigned long long>(shared_lo),
                       static_cast<unsigned long long>(shared_bytes.size()),
                       idroid_exec_last_error());
-          std::fflush(stderr);
+          std::fflush(diag());
           break;
         }
         registered_ranges[shared_lo] = shared_lo + shared_bytes.size();
@@ -1943,21 +1985,21 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
         }
       }
       if (holder == nullptr || holder->perms[0] != 'r' || pc + 4 > holder->hi) {
-        std::fprintf(stderr, "stop=UNMAPPED reason=%u pc=0x%llx error=guest pc is not in a readable host "
+        std::fprintf(diag(), "stop=UNMAPPED reason=%u pc=0x%llx error=guest pc is not in a readable host "
                     "mapping\n",
                     IDROID_EXEC_STOP_UNMAPPED, static_cast<unsigned long long>(pc));
-        std::fflush(stderr);
+        std::fflush(diag());
         break;
       }
       const uint64_t page_base = idroid::vm::round_down(pc);
       uint64_t base = std::max(page_base, holder->lo) & ~3ull;
       const uint64_t end = std::min(page_base + idroid::vm::kPage, holder->hi);
       if (base > pc || end < pc + 4 || end - base < 4) {
-        std::fprintf(stderr, "stop=UNMAPPED reason=%u pc=0x%llx error=cannot form a readable window "
+        std::fprintf(diag(), "stop=UNMAPPED reason=%u pc=0x%llx error=cannot form a readable window "
                     "[0x%llx,0x%llx)\n",
                     IDROID_EXEC_STOP_UNMAPPED, static_cast<unsigned long long>(pc),
                     static_cast<unsigned long long>(base), static_cast<unsigned long long>(end));
-        std::fflush(stderr);
+        std::fflush(diag());
         break;
       }
       const auto lazy0 = std::chrono::steady_clock::now();
@@ -1967,11 +2009,11 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lazy0)
               .count();
       if (rc != IDROID_EXEC_OK) {
-        std::fprintf(stderr, "stop=ERROR rc=%d pc=0x%llx error=lazy register_code at 0x%llx+0x%llx failed: "
+        std::fprintf(diag(), "stop=ERROR rc=%d pc=0x%llx error=lazy register_code at 0x%llx+0x%llx failed: "
                     "%s\n",
                     rc, static_cast<unsigned long long>(pc), static_cast<unsigned long long>(base),
                     static_cast<unsigned long long>(end - base), idroid_exec_last_error());
-        std::fflush(stderr);
+        std::fflush(diag());
         break;
       }
       registered_ranges[base] = end;
@@ -1987,33 +2029,33 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
     const std::vector<HostMap> maps = read_host_maps();
     uint32_t word = 0;
     const bool have_word = safe_read_guest_word(maps, pc, &word);
-    std::fprintf(stderr, "stop=%s reason=%u pc=0x%llx word=", stop_reason_name(stop.reason), stop.reason,
+    std::fprintf(diag(), "stop=%s reason=%u pc=0x%llx word=", stop_reason_name(stop.reason), stop.reason,
                 static_cast<unsigned long long>(pc));
-    if (have_word) std::fprintf(stderr, "0x%08x", word);
-    else std::fprintf(stderr, "n/a");
-    std::fprintf(stderr, " trapping_pc=0x%llx return_pc=0x%llx blocks=%zu svcs=%zu error=%s\n",
+    if (have_word) std::fprintf(diag(), "0x%08x", word);
+    else std::fprintf(diag(), "n/a");
+    std::fprintf(diag(), " trapping_pc=0x%llx return_pc=0x%llx blocks=%zu svcs=%zu error=%s\n",
                 static_cast<unsigned long long>(stop.trapping_pc),
                 static_cast<unsigned long long>(stop.exception_return_pc), total_blocks, svc_total,
                 idroid_exec_last_error());
     {
       uint64_t rx[31] = {};
       for (int r = 0; r < 31; ++r) idroid_exec_get_x(th, static_cast<uint32_t>(r), &rx[r]);
-      std::fprintf(stderr, "stop_regs:");
+      std::fprintf(diag(), "stop_regs:");
       for (int r = 0; r < 31; ++r)
-        std::fprintf(stderr, " x%d=0x%llx", r, static_cast<unsigned long long>(rx[r]));
-      std::fprintf(stderr, "\n");
+        std::fprintf(diag(), " x%d=0x%llx", r, static_cast<unsigned long long>(rx[r]));
+      std::fprintf(diag(), "\n");
       print_frame_chain(maps, rx[29]);
       for (int base_reg : {18, 21}) {
         const uint64_t base = rx[base_reg];
-        std::fprintf(stderr, "stop_x%d_q:", base_reg);
+        std::fprintf(diag(), "stop_x%d_q:", base_reg);
         for (int k = 0; k < 8; ++k) {
           uint32_t lo = 0, hi = 0;
           const uint64_t a = base + static_cast<uint64_t>(k) * 8;
           if (safe_read_guest_word(maps, a, &lo) && safe_read_guest_word(maps, a + 4, &hi))
-            std::fprintf(stderr, " [%d]=0x%llx", k * 8,
+            std::fprintf(diag(), " [%d]=0x%llx", k * 8,
                         static_cast<unsigned long long>((static_cast<uint64_t>(hi) << 32) | lo));
         }
-        std::fprintf(stderr, "\n");
+        std::fprintf(diag(), "\n");
       }
       {
         uint32_t lo = 0, hi = 0;
@@ -2021,9 +2063,9 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
             safe_read_guest_word(maps, rx[21] + 28, &hi)) {
           const uint64_t ptr = (static_cast<uint64_t>(hi) << 32) | lo;
           uint32_t w = 0;
-          std::fprintf(stderr, "stop_x21_p24: ptr=0x%llx", static_cast<unsigned long long>(ptr));
-          if (safe_read_guest_word(maps, ptr, &w)) std::fprintf(stderr, " word=0x%x", w);
-          std::fprintf(stderr, "\n");
+          std::fprintf(diag(), "stop_x21_p24: ptr=0x%llx", static_cast<unsigned long long>(ptr));
+          if (safe_read_guest_word(maps, ptr, &w)) std::fprintf(diag(), " word=0x%x", w);
+          std::fprintf(diag(), "\n");
         }
       }
       {
@@ -2036,16 +2078,16 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
           ++nw;
         }
         if (nw > 0) {
-          std::fprintf(stderr, "stop_ipc_words: pc=0x%llx", static_cast<unsigned long long>(ipc));
+          std::fprintf(diag(), "stop_ipc_words: pc=0x%llx", static_cast<unsigned long long>(ipc));
           for (int k = -3; k <= 3; ++k)
             if (safe_read_guest_word(maps, ipc + static_cast<uint64_t>(k * 4), &iw[k + 3]))
-              std::fprintf(stderr, " [%+d]=0x%08x", k * 4, iw[k + 3]);
-          std::fprintf(stderr, "\n");
+              std::fprintf(diag(), " [%+d]=0x%08x", k * 4, iw[k + 3]);
+          std::fprintf(diag(), "\n");
         }
         const uint64_t retpc = stop.exception_return_pc;
         uint32_t rw = 0;
         if (retpc != 0 && safe_read_guest_word(maps, retpc, &rw))
-          std::fprintf(stderr, "stop_poisoned_target_words: pc=0x%llx word0=0x%08x\n",
+          std::fprintf(diag(), "stop_poisoned_target_words: pc=0x%llx word0=0x%08x\n",
                       static_cast<unsigned long long>(retpc), rw);
       }
       uint32_t w = 0;
@@ -2056,11 +2098,11 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
         safe_read_guest_word(maps, a20, &lo);
         safe_read_guest_word(maps, a20 + 4, &hi);
         q = (static_cast<uint64_t>(hi) << 32) | lo;
-        std::fprintf(stderr, "stop_mem: [x20+16]=0x%llx\n", static_cast<unsigned long long>(q));
+        std::fprintf(diag(), "stop_mem: [x20+16]=0x%llx\n", static_cast<unsigned long long>(q));
       }
       for (const HostMap& m : maps) {
         if (rx[20] >= m.lo && rx[20] < m.hi)
-          std::fprintf(stderr, "stop_map20: [0x%llx,0x%llx) perms=%s\n",
+          std::fprintf(diag(), "stop_map20: [0x%llx,0x%llx) perms=%s\n",
                       static_cast<unsigned long long>(m.lo),
                       static_cast<unsigned long long>(m.hi), m.perms);
       }
@@ -2068,31 +2110,31 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
         uint64_t a = rx[20] + static_cast<uint64_t>(k) * 8;
         uint32_t lo = 0, hi = 0;
         if (safe_read_guest_word(maps, a, &lo) && safe_read_guest_word(maps, a + 4, &hi))
-          std::fprintf(stderr, "stop_q20[%d]: 0x%llx\n", k,
+          std::fprintf(diag(), "stop_q20[%d]: 0x%llx\n", k,
                       static_cast<unsigned long long>((static_cast<uint64_t>(hi) << 32) | lo));
       }
       {
         uint64_t target = rx[8] & 0x0000ffffffffffffull;
         uint32_t lo = 0, hi = 0;
         if (safe_read_guest_word(maps, target, &lo) && safe_read_guest_word(maps, target + 4, &hi))
-          std::fprintf(stderr, "stop_target: [0x%llx]=0x%08x 0x%08x\n",
+          std::fprintf(diag(), "stop_target: [0x%llx]=0x%08x 0x%08x\n",
                       static_cast<unsigned long long>(target), lo, hi);
       }
     }
-    std::fflush(stderr);
+    std::fflush(diag());
     break;
   }
 
   const double run_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - run_start)
           .count();
-  std::fprintf(stderr, "lazy_code_registration: regions=%zu bytes=%llu copies=%zu elapsed_ms=%.3f "
+  std::fprintf(diag(), "lazy_code_registration: regions=%zu bytes=%llu copies=%zu elapsed_ms=%.3f "
               "rss_kb=%llu\n",
               lazy_regions, static_cast<unsigned long long>(lazy_bytes), lazy_copies, lazy_ms,
               static_cast<unsigned long long>(rss_kb()));
-  std::fprintf(stderr, "dyld_run_summary: blocks=%zu svcs=%zu elapsed_ms=%.3f\n", total_blocks, svc_total,
+  std::fprintf(diag(), "dyld_run_summary: blocks=%zu svcs=%zu elapsed_ms=%.3f\n", total_blocks, svc_total,
               run_ms);
-  std::fflush(stderr);
+  std::fflush(diag());
   if (th != nullptr) idroid_exec_thread_destroy(th);
   if (pauth != nullptr) idroid_exec_pauth_context_destroy(pauth);
   if (rt != nullptr) idroid_exec_runtime_destroy(rt);
@@ -2148,8 +2190,8 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
   const int host_tid = static_cast<int>(gettid());
   if (idroid::current_thread() == nullptr) idroid::thread_prepare();
   if (!g_thread_pacga_ready) {
-    std::fprintf(stderr, "translated_thread: stopped: software PACGA key is not initialized\n");
-    std::fflush(stderr);
+    std::fprintf(diag(), "translated_thread: stopped: software PACGA key is not initialized\n");
+    std::fflush(diag());
     std::abort();
   }
   IdroidExecRuntime* rt = nullptr;
@@ -2157,9 +2199,9 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
       g_thread_cache_dir.empty() ? nullptr : g_thread_cache_dir.c_str(),
       IDROID_EXEC_FEATURE_SYSTEM_MODE, &rt);
   if (rc != IDROID_EXEC_OK || rt == nullptr) {
-    std::fprintf(stderr, "translated_thread: runtime create failed: rc=%d (%s)\n", rc,
+    std::fprintf(diag(), "translated_thread: runtime create failed: rc=%d (%s)\n", rc,
                  idroid_exec_last_error());
-    std::fflush(stderr);
+    std::fflush(diag());
     std::abort();
   }
   res->rt = rt;
@@ -2171,12 +2213,12 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
       rc = idroid_exec_register_code_runtime(rt, range.first, range.second.data(),
                                              range.second.size());
       if (rc != IDROID_EXEC_OK) {
-        std::fprintf(stderr,
+        std::fprintf(diag(),
                      "translated_thread: register_code at 0x%llx+0x%llx failed: rc=%d (%s)\n",
                      static_cast<unsigned long long>(range.first),
                      static_cast<unsigned long long>(range.second.size()), rc,
                      idroid_exec_last_error());
-        std::fflush(stderr);
+        std::fflush(diag());
         std::abort();
       }
       own[range.first] = range.first + range.second.size();
@@ -2193,9 +2235,9 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
   rc = idroid_exec_pauth_context_create_disabled_with_generic_key(
       IDROID_EXEC_ADDRESS_SPACE, g_thread_pacga_key, &pauth);
   if (rc != IDROID_EXEC_OK || pauth == nullptr) {
-    std::fprintf(stderr, "translated_thread: PA context create failed: rc=%d (%s)\n", rc,
+    std::fprintf(diag(), "translated_thread: PA context create failed: rc=%d (%s)\n", rc,
                  idroid_exec_last_error());
-    std::fflush(stderr);
+    std::fflush(diag());
     std::abort();
   }
   res->pauth = pauth;
@@ -2203,9 +2245,9 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
   IdroidExecThread* th = nullptr;
   rc = idroid_exec_thread_create(&th);
   if (rc != IDROID_EXEC_OK || th == nullptr) {
-    std::fprintf(stderr, "translated_thread: thread create failed: rc=%d (%s)\n", rc,
+    std::fprintf(diag(), "translated_thread: thread create failed: rc=%d (%s)\n", rc,
                  idroid_exec_last_error());
-    std::fflush(stderr);
+    std::fflush(diag());
     std::abort();
   }
   res->th = th;
@@ -2218,31 +2260,31 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
   idroid_exec_set_x(th, 18, regs[10]);
   idroid_exec_set_sp(th, regs[8]);
   idroid_exec_set_pc(th, regs[9]);
-  std::fprintf(stderr,
+  std::fprintf(diag(),
                "translated_thread: tid=%d pc=0x%llx sp=0x%llx x18=0x%llx ranges=%zu\n", host_tid,
                static_cast<unsigned long long>(regs[9]),
                static_cast<unsigned long long>(regs[8]),
                static_cast<unsigned long long>(regs[10]), own.size());
-  std::fflush(stderr);
+  std::fflush(diag());
 
   auto abort_thread_stop = [host_tid](const char* what, uint64_t pc, const IdroidExecStop& stop) {
-    std::fprintf(stderr,
+    std::fprintf(diag(),
                  "translated_thread stop=%s tid=%d pc=0x%llx trapping_pc=0x%llx blocks=%llu "
                  "error=%s\n",
                  what, host_tid, static_cast<unsigned long long>(pc),
                  static_cast<unsigned long long>(stop.trapping_pc),
                  static_cast<unsigned long long>(stop.blocks_executed),
                  idroid_exec_last_error());
-    std::fflush(stderr);
+    std::fflush(diag());
     std::abort();
   };
 
   for (;;) {
     const uint64_t used = g_shared_blocks.load();
     if (used >= g_shared_budget) {
-      std::fprintf(stderr, "translated_thread stop=BUDGET tid=%d blocks_used=%llu\n", host_tid,
+      std::fprintf(diag(), "translated_thread stop=BUDGET tid=%d blocks_used=%llu\n", host_tid,
                    static_cast<unsigned long long>(used));
-      std::fflush(stderr);
+      std::fflush(diag());
       break;
     }
     {
@@ -2258,7 +2300,7 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
     if (jumped) {
       uint64_t pc = 0;
       idroid_exec_get_pc(th, &pc);
-      std::fprintf(stderr,
+      std::fprintf(diag(),
                    "translated_thread stop=FAULT tid=%d signal=%d address=0x%llx host_rip=0x%llx "
                    "guest_pc=0x%llx error=%s\n",
                    host_tid, static_cast<int>(g_fault_signal),
@@ -2266,7 +2308,7 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
                    static_cast<unsigned long long>(g_fault_host_rip),
                    static_cast<unsigned long long>(pc), idroid_exec_last_error());
       print_nearest_mapping(g_fault_address);
-      std::fflush(stderr);
+      std::fflush(diag());
       std::abort();
     }
     rc = idroid_exec_run_with_system_and_pauth(rt, th, pauth, 0, 0, remaining, &stop);
@@ -2283,13 +2325,13 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
       const char* kind = "?";
       long long number = 0;
       const char* name = classify_svc(xv, x16, kind, &number);
-      std::fprintf(stderr,
+      std::fprintf(diag(),
                    "translated_thread svc: tid=%d x16=0x%llx number=%lld name=%s pc=0x%llx "
                    "blocks=%llu\n",
                    host_tid, static_cast<unsigned long long>(x16), number, name,
                    static_cast<unsigned long long>(stop.trapping_pc),
                    static_cast<unsigned long long>(stop.blocks_executed));
-      std::fflush(stderr);
+      std::fflush(diag());
       idroid_exec_set_pc(th, stop.exception_return_pc);
       idroid_exec_bind_thread(th);
       ucontext_t uc{};
@@ -2298,12 +2340,12 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
       if (!trap_jumped) {
         idroid::trap::dispatch(&uc);
         idroid_exec_bind_thread(nullptr);
-        std::fflush(stderr);
+        std::fflush(diag());
       } else {
         idroid_exec_bind_thread(nullptr);
         uint64_t pc = 0;
         idroid_exec_get_pc(th, &pc);
-        std::fprintf(stderr,
+        std::fprintf(diag(),
                      "translated_thread stop=FAULT_IN_TRAP tid=%d signal=%d address=0x%llx "
                      "host_rip=0x%llx guest_pc=0x%llx error=%s\n",
                      host_tid, static_cast<int>(g_fault_signal),
@@ -2311,16 +2353,16 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
                      static_cast<unsigned long long>(g_fault_host_rip),
                      static_cast<unsigned long long>(pc), idroid_exec_last_error());
         print_nearest_mapping(g_fault_address);
-        std::fflush(stderr);
+        std::fflush(diag());
         std::abort();
       }
       uint64_t exec_entry = 0, exec_sp = 0, exec_exe_mh = 0, exec_dyld_mh = 0;
       if (idroid::proc::translated_exec_take(&exec_entry, &exec_sp, &exec_exe_mh, &exec_dyld_mh)) {
-        std::fprintf(stderr,
+        std::fprintf(diag(),
                      "translated_thread stop=ERROR tid=%d error=execve on a secondary translated "
                      "thread is not implemented\n",
                      host_tid);
-        std::fflush(stderr);
+        std::fflush(diag());
         std::abort();
       }
       continue;
@@ -2329,11 +2371,11 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
       uint64_t pc = 0;
       idroid_exec_get_pc(th, &pc);
       if (is_registered(pc)) {
-        std::fprintf(stderr,
+        std::fprintf(diag(),
                      "translated_thread stop=ERROR tid=%d pc=0x%llx error=pc already inside a "
                      "registered range but runtime reported UnmappedTarget\n",
                      host_tid, static_cast<unsigned long long>(pc));
-        std::fflush(stderr);
+        std::fflush(diag());
         std::abort();
       }
       uint64_t shared_lo = 0;
@@ -2342,14 +2384,14 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
         rc = idroid_exec_register_code_runtime(rt, shared_lo, shared_bytes.data(),
                                                shared_bytes.size());
         if (rc != IDROID_EXEC_OK) {
-          std::fprintf(stderr,
+          std::fprintf(diag(),
                        "translated_thread stop=ERROR tid=%d rc=%d pc=0x%llx error=lazy shared "
                        "register_code at 0x%llx+0x%llx failed: %s\n",
                        host_tid, rc, static_cast<unsigned long long>(pc),
                        static_cast<unsigned long long>(shared_lo),
                        static_cast<unsigned long long>(shared_bytes.size()),
                        idroid_exec_last_error());
-          std::fflush(stderr);
+          std::fflush(diag());
           std::abort();
         }
         own[shared_lo] = shared_lo + shared_bytes.size();
@@ -2364,35 +2406,35 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
         }
       }
       if (holder == nullptr || holder->perms[0] != 'r' || pc + 4 > holder->hi) {
-        std::fprintf(stderr,
+        std::fprintf(diag(),
                      "translated_thread stop=UNMAPPED tid=%d reason=%u pc=0x%llx error=guest pc "
                      "is not in a readable host mapping\n",
                      host_tid, IDROID_EXEC_STOP_UNMAPPED, static_cast<unsigned long long>(pc));
-        std::fflush(stderr);
+        std::fflush(diag());
         std::abort();
       }
       const uint64_t page_base = idroid::vm::round_down(pc);
       uint64_t base = std::max(page_base, holder->lo) & ~3ull;
       const uint64_t end = std::min(page_base + idroid::vm::kPage, holder->hi);
       if (base > pc || end < pc + 4 || end - base < 4) {
-        std::fprintf(stderr,
+        std::fprintf(diag(),
                      "translated_thread stop=UNMAPPED tid=%d reason=%u pc=0x%llx error=cannot form "
                      "a readable window [0x%llx,0x%llx)\n",
                      host_tid, IDROID_EXEC_STOP_UNMAPPED, static_cast<unsigned long long>(pc),
                      static_cast<unsigned long long>(base), static_cast<unsigned long long>(end));
-        std::fflush(stderr);
+        std::fflush(diag());
         std::abort();
       }
       rc = idroid_exec_register_code_runtime(rt, base, reinterpret_cast<const uint8_t*>(base),
                                              static_cast<size_t>(end - base));
       if (rc != IDROID_EXEC_OK) {
-        std::fprintf(stderr,
+        std::fprintf(diag(),
                      "translated_thread stop=ERROR tid=%d rc=%d pc=0x%llx error=lazy "
                      "register_code at 0x%llx+0x%llx failed: %s\n",
                      host_tid, rc, static_cast<unsigned long long>(pc),
                      static_cast<unsigned long long>(base),
                      static_cast<unsigned long long>(end - base), idroid_exec_last_error());
-        std::fflush(stderr);
+        std::fflush(diag());
         std::abort();
       }
       own[base] = end;
@@ -2432,19 +2474,19 @@ int idroid_exec_selftest_main(int argc, char** argv) {
       requested = true;
     } else if (std::strcmp(argv[i], "--dyld-probe") == 0) {
       if (i + 1 >= argc) {
-        std::fprintf(stderr, "ikernel: --dyld-probe needs a firmware root directory\n");
+        std::fprintf(diag(), "ikernel: --dyld-probe needs a firmware root directory\n");
         return 2;
       }
       probe_root = argv[++i];
     } else if (std::strcmp(argv[i], "--dyld-run") == 0) {
       if (i + 1 >= argc) {
-        std::fprintf(stderr, "ikernel: --dyld-run needs a firmware root directory\n");
+        std::fprintf(diag(), "ikernel: --dyld-run needs a firmware root directory\n");
         return 2;
       }
       run_root = argv[++i];
     } else if (std::strcmp(argv[i], "--log") == 0) {
       if (i + 1 >= argc) {
-        std::fprintf(stderr, "ikernel: --log needs a value\n");
+        std::fprintf(diag(), "ikernel: --log needs a value\n");
         return 2;
       }
       const char* value = argv[++i];
@@ -2454,19 +2496,19 @@ int idroid_exec_selftest_main(int argc, char** argv) {
         if (std::strcmp(tok, "trap") == 0) log_trap = true;
     } else if (std::strcmp(argv[i], "--budget") == 0) {
       if (i + 1 >= argc || !parse_budget(argv[i + 1], &dyld_budget)) {
-        std::fprintf(stderr, "ikernel: --budget needs a non-negative integer block count\n");
+        std::fprintf(diag(), "ikernel: --budget needs a non-negative integer block count\n");
         return 2;
       }
       ++i;
     } else if (std::strcmp(argv[i], "--cache-dir") == 0) {
       if (i + 1 >= argc || argv[i + 1][0] == '\0') {
-        std::fprintf(stderr, "ikernel: --cache-dir needs a directory path\n");
+        std::fprintf(diag(), "ikernel: --cache-dir needs a directory path\n");
         return 2;
       }
       cache_dir = argv[++i];
     } else if (std::strcmp(argv[i], "--exe") == 0) {
       if (i + 1 >= argc || argv[i + 1][0] != '/') {
-        std::fprintf(stderr, "ikernel: --exe needs an absolute guest path\n");
+        std::fprintf(diag(), "ikernel: --exe needs an absolute guest path\n");
         return 2;
       }
       run_exe = argv[++i];
@@ -2476,13 +2518,13 @@ int idroid_exec_selftest_main(int argc, char** argv) {
       break;
     } else if (std::strcmp(argv[i], "--features") == 0) {
       if (i + 1 >= argc) {
-        std::fprintf(stderr, "ikernel: --features needs a feature mask\n");
+        std::fprintf(diag(), "ikernel: --features needs a feature mask\n");
         return 2;
       }
       char* end = nullptr;
       const unsigned long mask = std::strtoul(argv[++i], &end, 0);
       if (end == argv[i] || *end != '\0' || mask > 0xfffffffful) {
-        std::fprintf(stderr, "ikernel: invalid --features mask\n");
+        std::fprintf(diag(), "ikernel: invalid --features mask\n");
         return 2;
       }
       probe_features = static_cast<uint32_t>(mask);
@@ -2496,7 +2538,7 @@ int idroid_exec_selftest_main(int argc, char** argv) {
   IdroidExecRuntime* rt = nullptr;
   int rc = idroid_exec_runtime_create(nullptr, &rt);
   if (rc != IDROID_EXEC_OK) {
-    std::fprintf(stderr, "exec selftest: runtime create failed: rc=%d (%s)\n",
+    std::fprintf(diag(), "exec selftest: runtime create failed: rc=%d (%s)\n",
                  rc, idroid_exec_last_error());
   }
 
@@ -2518,7 +2560,7 @@ int idroid_exec_selftest_main(int argc, char** argv) {
   rc = idroid_exec_runtime_create_with_features(nullptr, IDROID_EXEC_FEATURE_SYSTEM_MODE,
                                                 &system_mode_rt);
   if (rc != IDROID_EXEC_OK || system_mode_rt == nullptr) {
-    std::fprintf(stderr, "exec selftest: SYSTEM_MODE runtime create failed: rc=%d (%s)\n",
+    std::fprintf(diag(), "exec selftest: SYSTEM_MODE runtime create failed: rc=%d (%s)\n",
                  rc, idroid_exec_last_error());
     case9_line = std::string("CASE 9: ERROR SYSTEM_MODE runtime create failed: ") +
                  idroid_exec_last_error();
@@ -2530,7 +2572,7 @@ int idroid_exec_selftest_main(int argc, char** argv) {
     IdroidExecPauthContext* pauth = nullptr;
     rc = idroid_exec_pauth_context_create(IDROID_EXEC_ADDRESS_SPACE, kTestPauthKeys, &pauth);
     if (rc != IDROID_EXEC_OK || pauth == nullptr) {
-      std::fprintf(stderr, "exec selftest: PA context create failed: rc=%d (%s)\n",
+      std::fprintf(diag(), "exec selftest: PA context create failed: rc=%d (%s)\n",
                    rc, idroid_exec_last_error());
       case9_line = std::string("CASE 9: ERROR PA context create failed: ") +
                    idroid_exec_last_error();

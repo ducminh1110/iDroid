@@ -14,15 +14,21 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/types.h>
+#include <sys/uio.h>
+#include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
+
+#include <algorithm>
 
 #include "avc.h"
 #include "guest_ctx.h"
 #include "isa_compat.h"
+#include "loader.h"
 #include "proc.h"
 #include "signals.h"
 #include "trap.h"
+#include "vm.h"
 
 namespace {
 
@@ -204,8 +210,92 @@ int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void
 
 void install_signal_handlers() { not_implemented("idroid::install_signal_handlers"); }
 void install_seccomp() { not_implemented("idroid::install_seccomp"); }
+#if defined(IDROID_X86_TRANSLATOR)
+namespace {
+bool read_guest_mem(uint64_t addr, void* out, size_t n) {
+  iovec local = {out, n}, remote = {reinterpret_cast<void*>(addr), n};
+  return process_vm_readv(static_cast<pid_t>(syscall(SYS_getpid)), &local, 1, &remote, 1, 0) ==
+         static_cast<ssize_t>(n);
+}
+void read_guest_cstr(uint64_t addr, char* out, size_t cap) {
+  size_t n = 0;
+  while (n + 1 < cap) {
+    size_t want = std::min<size_t>(cap - 1 - n, vm::kPage - (addr + n) % vm::kPage);
+    if (!read_guest_mem(addr + n, out + n, want)) break;
+    if (void* nul = memchr(out + n, 0, want)) {
+      n = static_cast<char*>(nul) - out;
+      break;
+    }
+    n += want;
+  }
+  out[n] = 0;
+  for (char* c = out; *c; ++c)
+    if (*c == '\n') *c = ' ';
+}
+}  // namespace
+
+// The translated backend can read guest memory directly for the crash log;
+// same frame walk and crash-info strings as signals.cpp's native backend.
+void log_guest_frames(uint64_t fp) {
+  for (int i = 0; i < 32 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
+    uint64_t pair[2];
+    if (!read_guest_mem(fp, pair, sizeof pair)) break;
+    std::fprintf(stderr, "  frame %2d %#llx\n", i,
+                 (unsigned long long)(pair[1] & 0x0000007FFFFFFFFFull));
+    if (pair[0] <= fp) break;
+    fp = pair[0];
+  }
+  std::fflush(stderr);
+}
+
+void log_crash_messages() {
+  const uint64_t base = loader::g_cache.base;
+  uint32_t images[2] = {};
+  if (!base || !read_guest_mem(base + 0x1c0, images, sizeof images) || images[1] > 20000) return;
+  for (uint32_t i = 0; i < images[1]; ++i) {
+    struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info{};
+    if (!read_guest_mem(base + images[0] + i * sizeof info, &info, sizeof info)) return;
+    uint32_t mh[8] = {};
+    if (!read_guest_mem(info.address, mh, sizeof mh) || mh[0] != 0xfeedfacf || mh[5] > (1u << 20))
+      continue;
+    static uint8_t cmds[1u << 16];
+    const uint32_t size = std::min<uint32_t>(mh[5], sizeof cmds);
+    if (!read_guest_mem(info.address + sizeof mh, cmds, size)) continue;
+    for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= size; ++k) {
+      uint32_t cmd = 0, len = 0;
+      memcpy(&cmd, cmds + at, 4);
+      memcpy(&len, cmds + at + 4, 4);
+      if (len < 8 || len > size - at) break;
+      if (cmd == 0x19 && len >= 72) {
+        uint32_t nsects = 0;
+        memcpy(&nsects, cmds + at + 64, 4);
+        for (uint32_t n = 0; n < nsects && 72 + (n + 1) * 80ull <= len; ++n) {
+          const uint8_t* sect = cmds + at + 72 + n * 80;
+          if (strncmp(reinterpret_cast<const char*>(sect), "__crash_info", 16) != 0) continue;
+          uint64_t addr = 0, fields[5] = {};
+          memcpy(&addr, sect + 32, 8);
+          if (!read_guest_mem(addr, fields, sizeof fields)) continue;
+          static const char* const kNames[] = {nullptr, "message", "signature", "backtrace", "message 2"};
+          for (int f = 1; f < 5; ++f) {
+            if (!fields[f]) continue;
+            char text[1024], path[256];
+            read_guest_cstr(fields[f], text, sizeof text);
+            read_guest_cstr(base + info.path_offset, path, sizeof path);
+            const char* name = strrchr(path, '/');
+            if (text[0])
+              std::fprintf(stderr, "  %s's %s: %s\n", name ? name + 1 : path, kNames[f], text);
+          }
+        }
+      }
+      at += len;
+    }
+  }
+  std::fflush(stderr);
+}
+#else
 void log_guest_frames(uint64_t) { not_implemented("idroid::log_guest_frames"); }
 void log_crash_messages() { not_implemented("idroid::log_crash_messages"); }
+#endif
 void probe_add(uint64_t, int, int, int64_t, int64_t) { not_implemented("idroid::probe_add"); }
 void poke_add(uint64_t, uint32_t) { not_implemented("idroid::poke_add"); }
 #if defined(IDROID_X86_TRANSLATOR)

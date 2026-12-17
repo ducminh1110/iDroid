@@ -411,6 +411,20 @@ notice.
    `kern.hostname: Mac`, an unknown oid exits 1; `ps` still prints only its header (the process
    list oid is empty, not changed). Self-test, probe, `id`, the pipe and both build modes
    unchanged.
+3y. **First run of `/sbin/launchd` on the translated backend (reproduced, stops at ignition):**
+   with the harness `--dyld-run ROOT --exe /sbin/launchd` the real arm64e launchd runs about 1100
+   system calls on its main thread, creates workqueue threads, runs `posix_spawn`, `wait4`, Mach
+   messages and file-system setup, then a worker thread calls `reboot(0xc00)` and the run ends
+   with `guest_exit: status=82`. The first failure before that is in the ignition step: launchd
+   reads `kern.bootuuid` (the kernel table has no such entry), then opens `/System/Volumes/Preboot`
+   with an empty path and gets ENOENT; opening `/dev/console` gives EACCES on this host. No value
+   was invented. Three small gaps were fixed, all in x86-only files: the harness started launchd
+   as pid 100 (it aborts unless it is pid 1, as the native start does), the crash and frame
+   logging functions aborted the host on x86_64, and launchd as pid 1 redirects the host's stderr
+   to /dev/null, which hid the harness log (the harness now logs through a private descriptor).
+   Not done: stops 4 to 10 were not reached; whether the native arm64 backend gets past the same
+   ignition step by another path was not checked; the harness does not call the device
+   initialisers that `main.cpp` calls before the first exec.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
