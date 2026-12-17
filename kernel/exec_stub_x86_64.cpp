@@ -123,16 +123,20 @@ void note_image(uint64_t, uint64_t) {}
 void forget(uint64_t, uint64_t) {}
 void forget_all() {}
 void reset_after_fork() {}
+// The native SIGILL handler is also missing here: pacga::emit_routine emits arm64
+// code that only runs natively, and pointer authentication is handled by Stela's
+// software PA context in the translator. Do not reserve or patch for PACGA stubs.
+bool pacga_stubs() { return false; }
 #else
 void note_image(uint64_t, uint64_t) { not_implemented("idroid::isa_compat::note_image"); }
 void forget(uint64_t, uint64_t) { not_implemented("idroid::isa_compat::forget"); }
 void forget_all() { not_implemented("idroid::isa_compat::forget_all"); }
 void reset_after_fork() { not_implemented("idroid::isa_compat::reset_after_fork"); }
+bool pacga_stubs() { not_implemented("idroid::isa_compat::pacga_stubs"); }
 #endif
 void note_copy(uint64_t, uint64_t, uint64_t) { not_implemented("idroid::isa_compat::note_copy"); }
 const uint64_t* generic_key() { not_implemented("idroid::isa_compat::generic_key"); }
 void set_pacga_stubs(bool) { not_implemented("idroid::isa_compat::set_pacga_stubs"); }
-bool pacga_stubs() { not_implemented("idroid::isa_compat::pacga_stubs"); }
 
 }  // namespace isa_compat
 

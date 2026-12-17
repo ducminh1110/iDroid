@@ -749,7 +749,13 @@ void map_shared_cache(const char* guest_dir) {
   g_cache_cpu_apps = needs_cpu_apps();
   if (g_cache_cpu_apps) apply_cache_words(host, "idroid-cpu-apps");
   if (identity::phone()) set_counter_rate();
+#if !defined(IDROID_X86_TRANSLATOR)
+  // The fast-svc rewrite branches guest code to a native arm64 trampoline that
+  // reads TPIDR_EL0 as ThreadHost* and enters entry.S; the translated backend
+  // cannot execute that trampoline, so keep plain svc #0x80 in the cache (the
+  // same reason exec_translated_x86_64.cpp restores dyld's rewritten sites).
   patch_shared_cache_fast_svc();
+#endif
   make_dynamic_region(guest_dir);
   reserve_pacga_regions();
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {

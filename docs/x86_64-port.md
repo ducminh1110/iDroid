@@ -242,6 +242,23 @@ notice.
    because the shared cache is not mapped, so `shared_region_check_np` returned a zero base and
    dyld dereferenced it. Next: map the shared cache (about 4.7 GB of executable mappings to
    register with the translator).
+3m. **Shared cache mapped, 33 system calls (reproduced; the agent that did most of it timed out
+   before writing a report, so the code was audited from its working tree):** `--dyld-run`
+   now maps the real shared cache the way `exec_image` does (82 executable mappings, 4.7 GB,
+   about 2 ms and 0.2 MB of resident memory: the loader mmaps the files, nothing is copied),
+   registers dyld's code and the pages the run reaches lazily, models `TPIDR_EL0`/`TPIDRRO_EL0`
+   reads, leaves the shared cache's `svc #0x80` sites in place (the fast-svc rewrite branches to
+   native arm64 code, so it is skipped under `IDROID_X86_TRANSLATOR` in `loader.cpp`), and
+   uses Stela patch 0004 (decode a FULL_SYSTEM block's terminal word with the system-mode
+   decoder, so exclusives, tag and checked-pointer instructions are accepted). The run reaches
+   173235 translated blocks and 33 system calls answered by `trap::dispatch` in about 0.35 s
+   and 27 MB resident: `shared_region_check_np`, `getpid`, `_kernelrpc_mach_vm_map_trap`,
+   `_kernelrpc_mach_vm_deallocate_trap`, `proc_info` among them. It then stops at
+   `PointerAuthenticationPoisonedBranch` (a `blraaz` through register x8 inside the shared
+   cache at `0x1804d472c`): a branch through a pointer whose authentication failed, with the
+   fixed test keys. Next: find out whether the pointer was signed by the cache build or by the
+   kernel at map time (`reserve_pacga_regions`, the dynamic region) and give the translated
+   backend the same keys and signing the native run has.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

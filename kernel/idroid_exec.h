@@ -33,6 +33,10 @@ extern "C" {
 // runtime was entered through idroid_exec_run_with_system, which supplies only
 // the System dispatcher); idroid_exec_last_error() names the instruction.
 #define IDROID_EXEC_STOP_PAUTH_REQUIRED 7u
+// PC is not inside any code region registered with the runtime (Stela's
+// StopReason::UnmappedTarget). The caller can register the code containing
+// trapping_pc/current pc and resume.
+#define IDROID_EXEC_STOP_UNMAPPED       8u
 
 // idroid_exec_stop.trap_kind values.
 #define IDROID_EXEC_TRAP_NONE 0u

@@ -15,6 +15,10 @@ use std::slice;
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use stela_compiler::aarch64::Register;
+use stela_compiler::aarch64::exclusive::{
+    Data as ExclusiveData, Kind as ExclusiveKind, Operand as ExclusiveOperand,
+};
 use stela_compiler::aarch64::system::registers::{Direction, RegisterAccess};
 use stela_compiler::block::system::SystemOperation;
 use stela_compiler::block::{
@@ -41,6 +45,7 @@ pub const IDROID_EXEC_STOP_UNSUPPORTED: u32 = 4;
 pub const IDROID_EXEC_STOP_OTHER: u32 = 5;
 pub const IDROID_EXEC_STOP_SYSTEM: u32 = 6;
 pub const IDROID_EXEC_STOP_PAUTH_REQUIRED: u32 = 7;
+pub const IDROID_EXEC_STOP_UNMAPPED: u32 = 8;
 
 pub const IDROID_EXEC_TRAP_NONE: u32 = 0;
 pub const IDROID_EXEC_TRAP_SVC: u32 = 1;
@@ -206,6 +211,41 @@ fn fill_trap_stop(stop: &mut IdroidExecStop, trap: &SynchronousTrap, blocks: usi
     reason
 }
 
+fn guest_register_get(registers: &GuestState, register: Register) -> u64 {
+    match register {
+        Register::X(index) if usize::from(index) < registers.x.len() => registers.x[usize::from(index)],
+        Register::Sp => registers.sp,
+        _ => 0,
+    }
+}
+
+fn guest_register_set(registers: &mut GuestState, register: Register, value: u64) {
+    match register {
+        Register::X(index) if usize::from(index) < registers.x.len() => {
+            registers.x[usize::from(index)] = value;
+        }
+        Register::Sp => registers.sp = value,
+        _ => {}
+    }
+}
+
+/// SAFFETY: `address` must be a readable direct-RAM guest address for `bytes`
+/// bytes (`1`, `2`, `4` or `8`).
+unsafe fn read_guest_le(address: u64, bytes: usize) -> u64 {
+    let mut buffer = [0u8; 8];
+    // SAFETY: caller guarantees the range is readable direct-RAM.
+    unsafe { ptr::copy_nonoverlapping(address as *const u8, buffer.as_mut_ptr(), bytes) };
+    u64::from_le_bytes(buffer)
+}
+
+/// SAFETY: `address` must be a writable direct-RAM guest address for `bytes`
+/// bytes (`1`, `2`, `4` or `8`).
+unsafe fn write_guest_le(address: u64, bytes: usize, value: u64) {
+    let buffer = value.to_le_bytes();
+    // SAFETY: caller guarantees the range is writable direct-RAM.
+    unsafe { ptr::copy_nonoverlapping(buffer.as_ptr(), address as *mut u8, bytes) };
+}
+
 // The only address space the C shim creates (BlockRuntime::new_with_profile(1, ...)).
 const HOST_ADDRESS_SPACE: u64 = 1;
 const DC_ZVA_BLOCK_BYTES: usize = 64;
@@ -224,6 +264,10 @@ static HOST_COUNTER_START: OnceLock<Instant> = OnceLock::new();
 struct HostSystemDispatcher {
     last_counter: u64,
     tco: bool,
+    /// 64-byte reservation granule of the last exclusive load (Stela engine
+    /// exclusive.rs uses CTR_EL0.ERG=64; a store-exclusive passes once in the
+    /// same granule and clears the monitor).
+    exclusive: Option<u64>,
     /// Set when a guest SVC stops the run so the caller sees a trap stop.
     pending_svc: Option<(u32, u64, u64)>,
 }
@@ -234,6 +278,7 @@ impl HostSystemDispatcher {
         Self {
             last_counter: 0,
             tco: false,
+            exclusive: None,
             pending_svc: None,
         }
     }
@@ -272,6 +317,29 @@ impl HostSystemDispatcher {
                     return Ok(());
                 }
                 0
+            }
+            // TPIDR_EL0 is the host ThreadHost* on the native backend and guest
+            // reads are rewritten to mov xzr (kernel/loader.cpp:868); model the
+            // same guest-visible value 0. Writes would clobber that host state
+            // natively and are not modeled here.
+            (3, 3, 13, 0, 2) => {
+                if !is_read {
+                    return Err(Failure::Backend(format!(
+                        "write to TPIDR_EL0 at pc={pc:#x} word={word:#010x} is not modeled"
+                    )));
+                }
+                0
+            }
+            // TPIDRRO_EL0 is the guest thread pointer; the native rewrite turns
+            // reads into mov xN, x18 (kernel/loader.cpp:867). The platform call
+            // sets x18 (kernel/trap.cpp:69-74).
+            (3, 3, 13, 0, 3) => {
+                if !is_read {
+                    return Err(Failure::Backend(format!(
+                        "write to read-only TPIDRRO_EL0 at pc={pc:#x} word={word:#010x}"
+                    )));
+                }
+                registers.x[18]
             }
             // CNTVCTSS_EL0 and the other counter selectors handled natively by
             // Stela's timer/clock paths. Reads take a host monotonic sample.
@@ -413,6 +481,78 @@ impl Dispatcher for HostSystemDispatcher {
                     "guest exception {operation:?} at pc={pc:#x} word={word:#010x}"
                 )))
             }
+            SystemOperation::Exclusive(Ok(operand)) => {
+                // Single-agent exclusive monitor over direct RAM, matching
+                // stela-engine's machine/engine/exclusive.rs: a 64-byte
+                // reservation granule set by a load (or pair), consumed once by
+                // a store in the same granule, cleared by CLREX.
+                match operand {
+                    ExclusiveOperand::Clear => {
+                        self.exclusive = None;
+                        Ok(next)
+                    }
+                    ExclusiveOperand::Transfer {
+                        element_bytes,
+                        base,
+                        data,
+                        kind,
+                    } => {
+                        let address = guest_register_get(registers, base);
+                        let element_bytes = usize::from(element_bytes);
+                        let registers_in = match data {
+                            ExclusiveData::Scalar(register) => [Some(register), None],
+                            ExclusiveData::Pair(pair) => [Some(pair[0]), Some(pair[1])],
+                        };
+                        let count = registers_in.iter().flatten().count();
+                        let size = element_bytes
+                            .checked_mul(count)
+                            .ok_or_else(|| Failure::Backend(format!(
+                                "exclusive size overflow at pc={pc:#x}"
+                            )))?;
+                        let last = address
+                            .checked_add(size as u64 - 1)
+                            .ok_or_else(|| Failure::Backend(format!(
+                                "exclusive address overflow at pc={pc:#x}"
+                            )))?;
+                        let granule = address & !63u64;
+                        match kind {
+                            ExclusiveKind::Load { .. } => {
+                                for (index, register) in
+                                    registers_in.iter().enumerate().filter_map(|(i, r)| r.map(|r| (i, r)))
+                                {
+                                    let at = address + (index * element_bytes) as u64;
+                                    // SAFETY: direct-RAM contract: guest addresses equal
+                                    // host addresses and the guest mapped readable memory.
+                                    let value = unsafe { read_guest_le(at, element_bytes) };
+                                    guest_register_set(registers, register, value);
+                                }
+                                self.exclusive = Some(granule);
+                                Ok(next)
+                            }
+                            ExclusiveKind::Store { status, .. } => {
+                                let passed = self.exclusive == Some(granule) && last & !63u64 == granule;
+                                self.exclusive = None;
+                                if passed {
+                                    for (index, register) in
+                                        registers_in.iter().enumerate().filter_map(|(i, r)| r.map(|r| (i, r)))
+                                    {
+                                        let at = address + (index * element_bytes) as u64;
+                                        let value = guest_register_get(registers, register);
+                                        // SAFETY: direct-RAM contract: guest addresses equal
+                                        // host addresses and the guest mapped writable memory.
+                                        unsafe { write_guest_le(at, element_bytes, value) };
+                                    }
+                                }
+                                guest_register_set(registers, status, u64::from(!passed));
+                                Ok(next)
+                            }
+                        }
+                    }
+                }
+            }
+            SystemOperation::Exclusive(Err(constrained)) => Err(Failure::Backend(format!(
+                "constrained-unpredictable exclusive {constrained:?} at pc={pc:#x} word={word:#010x}"
+            ))),
             other => Err(Failure::Backend(format!(
                 "unhandled System operation {other:?} at pc={pc:#x} word={word:#010x}"
             ))),
@@ -959,6 +1099,9 @@ pub extern "C" fn idroid_exec_run(
                 fill_stop(out, IDROID_EXEC_STOP_UNSUPPORTED, th.state.pc.0, blocks);
                 set_last_error(detail);
             }
+            StopReason::UnmappedTarget => {
+                fill_stop(out, IDROID_EXEC_STOP_UNMAPPED, th.state.pc.0, blocks);
+            }
             _ => {
                 fill_stop(out, IDROID_EXEC_STOP_OTHER, th.state.pc.0, blocks);
             }
@@ -1020,6 +1163,9 @@ pub extern "C" fn idroid_exec_run_with_system(
             StopReason::Unsupported { detail } => {
                 fill_stop(out, IDROID_EXEC_STOP_UNSUPPORTED, th.state.pc.0, blocks);
                 set_last_error(detail);
+            }
+            StopReason::UnmappedTarget => {
+                fill_stop(out, IDROID_EXEC_STOP_UNMAPPED, th.state.pc.0, blocks);
             }
             StopReason::SystemFailure { instruction, failure } => {
                 if let Some((immediate, trapping, ret)) = dispatcher.pending_svc.take() {
@@ -1175,6 +1321,9 @@ pub extern "C" fn idroid_exec_run_with_system_and_pauth(
             StopReason::Unsupported { detail } => {
                 fill_stop(out, IDROID_EXEC_STOP_UNSUPPORTED, th.state.pc.0, blocks);
                 set_last_error(detail);
+            }
+            StopReason::UnmappedTarget => {
+                fill_stop(out, IDROID_EXEC_STOP_UNMAPPED, th.state.pc.0, blocks);
             }
             StopReason::SystemFailure { instruction, failure } => {
                 if let Some((immediate, trapping, ret)) = dispatcher.pending_svc.take() {

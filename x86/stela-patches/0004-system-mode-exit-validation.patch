@@ -1,0 +1,62 @@
+--- a/crates/stela-engine/src/blocks.rs
++++ b/crates/stela-engine/src/blocks.rs
+@@ -679,6 +679,7 @@
+                     block.source_bytes,
+                     block.region_base,
+                     &current.source,
++                    self.profile.has(Features::FULL_SYSTEM),
+                 )?;
+                 Some(system::execution::Boundary::new(
+                     system_entry.ok_or(refuse!("System exit lacks validated entry"))?,
+--- a/crates/stela-engine/src/blocks/validate.rs
++++ b/crates/stela-engine/src/blocks/validate.rs
+@@ -6,7 +6,8 @@
+     block::{
+         ClockInstruction, PointerAuthentication, SynchronousTrap, SystemInstruction,
+         ThreadRegisterInstruction, decode_clock_instruction, decode_pointer_authentication,
+-        decode_system_instruction, decode_thread_register_instruction, decode_trap,
++        decode_system_instruction, decode_system_mode_instruction,
++        decode_thread_register_instruction, decode_trap,
+     },
+ };
+ use stela_contracts::{refuse, require};
+@@ -161,9 +162,19 @@
+     source_bytes: usize,
+     region_base: u64,
+     source: &[u8],
++    system_mode: bool,
+ ) -> Result<SystemInstruction> {
+     let word = validate_terminal_word(entry, exit, source_bytes, region_base, source)?;
+-    Ok(decode_system_instruction(exit, word)?.ok_or_else(|| {
++    // A FULL_SYSTEM block hands every System-class instruction to the runtime,
++    // including the families only the system-mode decoder owns (exclusives,
++    // unprivileged loads, tag and checked-pointer operations). Decode with the
++    // same profile the compiler used.
++    let decoded = if system_mode {
++        decode_system_mode_instruction(exit, word)?
++    } else {
++        decode_system_instruction(exit, word)?
++    };
++    Ok(decoded.ok_or_else(|| {
+         refuse!(
+             "native System exit is not an immutable System instruction",
+             exit = exit.0
+--- a/crates/stela-engine/src/blocks/tests.rs
++++ b/crates/stela-engine/src/blocks/tests.rs
+@@ -1211,11 +1211,11 @@
+     fn terminal_recovery_rejects_forged_pc_extent_and_non_system_word() {
+         let source: Vec<_> = [ADD, SVC].into_iter().flat_map(u32::to_le_bytes).collect();
+         let terminal = GuestAddress(BASE.0 + 4);
+-        assert!(validate_system_exit(BASE, terminal, source.len(), BASE.0, &source).is_ok());
+-        assert!(validate_system_exit(BASE, BASE, source.len(), BASE.0, &source).is_err());
+-        assert!(validate_system_exit(BASE, terminal, source.len() + 4, BASE.0, &source).is_err());
+-        assert!(validate_system_exit(BASE, BASE, 4, BASE.0, &source).is_err());
+-        assert!(validate_system_exit(BASE, terminal, source.len(), BASE.0, &source[..4]).is_err());
++        assert!(validate_system_exit(BASE, terminal, source.len(), BASE.0, &source, false).is_ok());
++        assert!(validate_system_exit(BASE, BASE, source.len(), BASE.0, &source, false).is_err());
++        assert!(validate_system_exit(BASE, terminal, source.len() + 4, BASE.0, &source, false).is_err());
++        assert!(validate_system_exit(BASE, BASE, 4, BASE.0, &source, false).is_err());
++        assert!(validate_system_exit(BASE, terminal, source.len(), BASE.0, &source[..4], false).is_err());
+     }
+ }
+ mod trap_validation {

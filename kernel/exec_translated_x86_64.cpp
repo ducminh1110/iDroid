@@ -79,6 +79,7 @@ const char* stop_reason_name(uint32_t reason) {
     case IDROID_EXEC_STOP_OTHER: return "OTHER";
     case IDROID_EXEC_STOP_SYSTEM: return "SYSTEM";
     case IDROID_EXEC_STOP_PAUTH_REQUIRED: return "PAUTH_REQUIRED";
+    case IDROID_EXEC_STOP_UNMAPPED: return "UNMAPPED";
     default: return "UNKNOWN";
   }
 }
@@ -1014,12 +1015,34 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   idroid::iosurface::init();
   idroid::vm::reserve_all();
 
-  // Not mapped here: loader::reset_and_map_shared_cache() would map the
-  // firmware's cache (82 executable mappings, about 4.7 GB) and register all
-  // of them with the translator. Continue without the cache and see how far
-  // dyld gets.
+  // Map the firmware's shared cache as proc::exec_image does
+  // (kernel/proc.cpp:437). The loader mmaps the subcache files at their guest
+  // addresses; nothing is copied into the translator's code snapshots here.
   const char* cache_dir = idroid::loader::shared_cache_dir();
-  std::printf("shared_cache: dir=%s mapped=0 skipped=not_mapped_by_dyld_run\n", cache_dir);
+  const uint64_t cache_rss_before = rss_kb();
+  const auto cache_start = std::chrono::steady_clock::now();
+  idroid::loader::reset_and_map_shared_cache(cache_dir);
+  const double cache_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cache_start)
+          .count();
+  const uint64_t cache_rss_after = rss_kb();
+  size_t cache_exec_maps = 0;
+  uint64_t cache_exec_bytes = 0;
+  for (const HostMap& m : read_host_maps()) {
+    if (m.perms[2] != 'x') continue;
+    if (m.lo < idroid::vm::kGuestLo || m.hi > idroid::vm::guest_hi()) continue;
+    ++cache_exec_maps;
+    cache_exec_bytes += m.hi - m.lo;
+  }
+  std::printf("shared_cache: dir=%s base=0x%llx size=0x%llx dyn_off=0x%llx dyn_size=0x%llx mapped=1 elapsed_ms=%.3f "
+              "rss_before_kb=%llu rss_after_kb=%llu exec_maps=%zu exec_bytes=%llu\n",
+              cache_dir, static_cast<unsigned long long>(idroid::loader::g_cache.base),
+              static_cast<unsigned long long>(idroid::loader::g_cache.size),
+              static_cast<unsigned long long>(idroid::loader::g_cache.dynamic_offset),
+              static_cast<unsigned long long>(idroid::loader::g_cache.dynamic_size), cache_ms,
+              static_cast<unsigned long long>(cache_rss_before),
+              static_cast<unsigned long long>(cache_rss_after), cache_exec_maps,
+              static_cast<unsigned long long>(cache_exec_bytes));
   std::fflush(stdout);
 
   // Same order as proc::exec_image (kernel/proc.cpp:437-440): after the shared
@@ -1137,13 +1160,24 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
           break;
         }
       if (overlaps) continue;
-      ranges.push_back({m.lo, m.hi - m.lo, "shared-cache"});
+      // Counted only: the cache's executable pages are registered lazily when
+      // execution reaches them (see the run loop).
       ++n_cache;
     }
   }
 
   std::printf("code_range_counts: dyld=%zu executable=%zu trampoline=%zu shared-cache=%zu\n", n_dyld,
               n_exe, n_tramp, n_cache);
+
+  // Every range registered with Stela is recorded here so a code page is
+  // copied into a Stela snapshot at most once.
+  std::map<uint64_t, uint64_t> registered_ranges;
+  auto is_registered = [&registered_ranges](uint64_t addr) {
+    auto it = registered_ranges.upper_bound(addr);
+    if (it == registered_ranges.begin()) return false;
+    --it;
+    return addr >= it->first && addr < it->second;
+  };
 
   IdroidExecRuntime* rt = nullptr;
   int rc = idroid_exec_runtime_create_with_features(block_cache_dir, IDROID_EXEC_FEATURE_SYSTEM_MODE, &rt);
@@ -1170,6 +1204,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
       return 1;
     }
     registered_bytes += r.len;
+    registered_ranges[r.lo] = r.lo + r.len;
   }
   const double reg_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - reg0).count();
@@ -1214,6 +1249,9 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   sigaction(SIGBUS, &sa, nullptr);
 
   size_t total_blocks = 0, svc_total = 0;
+  size_t lazy_regions = 0, lazy_copies = 0;
+  uint64_t lazy_bytes = 0;
+  double lazy_ms = 0;
   bool stopped = false;
   while (!stopped) {
     if (total_blocks >= budget) {
@@ -1346,6 +1384,65 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
       }
       continue;
     }
+    if (stop.reason == IDROID_EXEC_STOP_UNMAPPED) {
+      // Stela fetches from immutable registered snapshots only. Register the
+      // 16 KiB guest page holding pc from the mapped guest memory on demand;
+      // a page already covered by a registered range is never copied again.
+      uint64_t pc = 0;
+      idroid_exec_get_pc(th, &pc);
+      if (is_registered(pc)) {
+        std::printf("stop=ERROR reason=%u pc=0x%llx error=pc already inside a registered range "
+                    "but runtime reported UnmappedTarget\n",
+                    IDROID_EXEC_STOP_UNMAPPED, static_cast<unsigned long long>(pc));
+        std::fflush(stdout);
+        break;
+      }
+      const std::vector<HostMap> maps = read_host_maps();
+      const HostMap* holder = nullptr;
+      for (const HostMap& m : maps) {
+        if (pc >= m.lo && pc < m.hi) {
+          holder = &m;
+          break;
+        }
+      }
+      if (holder == nullptr || holder->perms[0] != 'r' || pc + 4 > holder->hi) {
+        std::printf("stop=UNMAPPED reason=%u pc=0x%llx error=guest pc is not in a readable host "
+                    "mapping\n",
+                    IDROID_EXEC_STOP_UNMAPPED, static_cast<unsigned long long>(pc));
+        std::fflush(stdout);
+        break;
+      }
+      const uint64_t page_base = idroid::vm::round_down(pc);
+      uint64_t base = std::max(page_base, holder->lo) & ~3ull;
+      const uint64_t end = std::min(page_base + idroid::vm::kPage, holder->hi);
+      if (base > pc || end < pc + 4 || end - base < 4) {
+        std::printf("stop=UNMAPPED reason=%u pc=0x%llx error=cannot form a readable window "
+                    "[0x%llx,0x%llx)\n",
+                    IDROID_EXEC_STOP_UNMAPPED, static_cast<unsigned long long>(pc),
+                    static_cast<unsigned long long>(base), static_cast<unsigned long long>(end));
+        std::fflush(stdout);
+        break;
+      }
+      const auto lazy0 = std::chrono::steady_clock::now();
+      rc = idroid_exec_register_code_runtime(rt, base, reinterpret_cast<const uint8_t*>(base),
+                                             static_cast<size_t>(end - base));
+      lazy_ms +=
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lazy0)
+              .count();
+      if (rc != IDROID_EXEC_OK) {
+        std::printf("stop=ERROR rc=%d pc=0x%llx error=lazy register_code at 0x%llx+0x%llx failed: "
+                    "%s\n",
+                    rc, static_cast<unsigned long long>(pc), static_cast<unsigned long long>(base),
+                    static_cast<unsigned long long>(end - base), idroid_exec_last_error());
+        std::fflush(stdout);
+        break;
+      }
+      registered_ranges[base] = end;
+      ++lazy_regions;
+      ++lazy_copies;
+      lazy_bytes += end - base;
+      continue;
+    }
     uint64_t pc = 0;
     idroid_exec_get_pc(th, &pc);
     const std::vector<HostMap> maps = read_host_maps();
@@ -1359,6 +1456,44 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
                 static_cast<unsigned long long>(stop.trapping_pc),
                 static_cast<unsigned long long>(stop.exception_return_pc), total_blocks, svc_total,
                 idroid_exec_last_error());
+    {
+      uint64_t rx[31] = {};
+      for (int r = 0; r < 31; ++r) idroid_exec_get_x(th, static_cast<uint32_t>(r), &rx[r]);
+      std::printf("stop_regs: x8=0x%llx x20=0x%llx x21=0x%llx x22=0x%llx x23=0x%llx x29=0x%llx\n",
+                  static_cast<unsigned long long>(rx[8]), static_cast<unsigned long long>(rx[20]),
+                  static_cast<unsigned long long>(rx[21]), static_cast<unsigned long long>(rx[22]),
+                  static_cast<unsigned long long>(rx[23]), static_cast<unsigned long long>(rx[29]));
+      uint32_t w = 0;
+      uint64_t q = 0;
+      const uint64_t a20 = rx[20] + 16;
+      if (safe_read_guest_word(maps, a20, &w) && safe_read_guest_word(maps, a20 + 4, &w)) {
+        uint32_t lo = 0, hi = 0;
+        safe_read_guest_word(maps, a20, &lo);
+        safe_read_guest_word(maps, a20 + 4, &hi);
+        q = (static_cast<uint64_t>(hi) << 32) | lo;
+        std::printf("stop_mem: [x20+16]=0x%llx\n", static_cast<unsigned long long>(q));
+      }
+      for (const HostMap& m : maps) {
+        if (rx[20] >= m.lo && rx[20] < m.hi)
+          std::printf("stop_map20: [0x%llx,0x%llx) perms=%s\n",
+                      static_cast<unsigned long long>(m.lo),
+                      static_cast<unsigned long long>(m.hi), m.perms);
+      }
+      for (int k = 0; k < 8; ++k) {
+        uint64_t a = rx[20] + static_cast<uint64_t>(k) * 8;
+        uint32_t lo = 0, hi = 0;
+        if (safe_read_guest_word(maps, a, &lo) && safe_read_guest_word(maps, a + 4, &hi))
+          std::printf("stop_q20[%d]: 0x%llx\n", k,
+                      static_cast<unsigned long long>((static_cast<uint64_t>(hi) << 32) | lo));
+      }
+      {
+        uint64_t target = rx[8] & 0x0000ffffffffffffull;
+        uint32_t lo = 0, hi = 0;
+        if (safe_read_guest_word(maps, target, &lo) && safe_read_guest_word(maps, target + 4, &hi))
+          std::printf("stop_target: [0x%llx]=0x%08x 0x%08x\n",
+                      static_cast<unsigned long long>(target), lo, hi);
+      }
+    }
     std::fflush(stdout);
     break;
   }
@@ -1366,6 +1501,10 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   const double run_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - run_start)
           .count();
+  std::printf("lazy_code_registration: regions=%zu bytes=%llu copies=%zu elapsed_ms=%.3f "
+              "rss_kb=%llu\n",
+              lazy_regions, static_cast<unsigned long long>(lazy_bytes), lazy_copies, lazy_ms,
+              static_cast<unsigned long long>(rss_kb()));
   std::printf("dyld_run_summary: blocks=%zu svcs=%zu elapsed_ms=%.3f\n", total_blocks, svc_total,
               run_ms);
   std::fflush(stdout);
