@@ -488,6 +488,22 @@ notice.
    daemons within 120 million blocks (about two minutes). Not changed: a fallback in shared
    code would alter native behaviour and was not tried. Next: a much longer run to see which
    processes launchd starts after its early-boot stage and what they ask for.
+3ad. **launchd starts the launch daemons (reproduced in part; first long run):** `--dyld-run`
+   now accepts `--log load` (it only knew `trap`), which prints one line per `exec` without the
+   system-call trace. Agent L6 ran launchd for about 110 seconds with a persistent translation
+   cache (`--cache-dir`, warm throughput about 2.9 million blocks per second on a 5-million-block
+   run). After the early-boot helpers launchd ran `/usr/libexec/xpcproxy` (18 execs, spawned with
+   a port action that carries the bootstrap port, so the null bootstrap port of step 3ac is the
+   early-boot tools only) and then daemons by path: `logd`, `configd`, `notifyd`, `syslogd`,
+   `opendirectoryd`, `securityd`, `diskarbitrationd`, `XProtect`, `UserEventAgent`, `smd`,
+   `logind`, `aslmanager`, `idroid-dns`; no `WindowServer` and no `mDNSResponder` yet. Reproduced
+   here: the option works (a 30-million-block run prints 12 exec lines). Not reproduced: the
+   daemon list. Problems seen and not fixed: `init_featureflags` printed `shm_open failed: 17`
+   and then hit a `brk #1`, which the translated secondary-thread loop turns into a host
+   `abort()` instead of a guest crash with a signal; the long run ended with exit 134 for a
+   reason not found; when a forked child reaches the block budget first, the harness kills the
+   others and the run exits with 137 instead of 3. Mach service names are not visible in the
+   logs.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

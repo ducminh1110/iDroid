@@ -1287,7 +1287,7 @@ struct HarnessDeviceArgs {
   const char* gpu_record = nullptr;
 };
 
-int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* block_cache_dir,
+int run_dyld_run(const char* root, size_t budget, bool log_trap, bool log_load, const char* block_cache_dir,
                  const char* exe_arg, int guest_argc, char** guest_argv,
                  const HarnessDeviceArgs& dev = HarnessDeviceArgs()) {
   const auto run_start = std::chrono::steady_clock::now();
@@ -1309,6 +1309,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
     idroid::g_log_mask |= static_cast<uint32_t>(idroid::Log::kTrap) |
                           static_cast<uint32_t>(idroid::Log::kEnter);
   }
+  if (log_load) idroid::g_log_mask |= static_cast<uint32_t>(idroid::Log::kLoad);
   idroid::path::set_root(root);
   // The portable kernel state that main.cpp initialises before proc::exec_image
   // (kernel/main.cpp:278-310), without the parts that spawn host threads.
@@ -2705,6 +2706,7 @@ int idroid_exec_selftest_main(int argc, char** argv) {
   int run_argc = 0;
   char** run_argv = nullptr;
   bool log_trap = false;
+  bool log_load = false;
   HarnessDeviceArgs dev_args;
   const char* cache_dir = nullptr;
   uint32_t probe_features = IDROID_EXEC_FEATURE_SYSTEM_MODE;
@@ -2732,8 +2734,10 @@ int idroid_exec_selftest_main(int argc, char** argv) {
       const char* value = argv[++i];
       char buf[256];
       std::snprintf(buf, sizeof buf, "%s", value);
-      for (char* tok = std::strtok(buf, ","); tok; tok = std::strtok(nullptr, ","))
+      for (char* tok = std::strtok(buf, ","); tok; tok = std::strtok(nullptr, ",")) {
         if (std::strcmp(tok, "trap") == 0) log_trap = true;
+        if (std::strcmp(tok, "load") == 0) log_load = true;
+      }
     } else if (std::strcmp(argv[i], "--budget") == 0) {
       if (i + 1 >= argc || !parse_budget(argv[i + 1], &dyld_budget)) {
         std::fprintf(diag(), "ikernel: --budget needs a non-negative integer block count\n");
@@ -2787,7 +2791,7 @@ int idroid_exec_selftest_main(int argc, char** argv) {
     }
   }
   if (run_root != nullptr)
-    return run_dyld_run(run_root, dyld_budget, log_trap, cache_dir, run_exe, run_argc, run_argv,
+    return run_dyld_run(run_root, dyld_budget, log_trap, log_load, cache_dir, run_exe, run_argc, run_argv,
                         dev_args);
   if (probe_root != nullptr) return run_dyld_probe(probe_root, dyld_budget, cache_dir, probe_features);
   if (!requested) return -1;
