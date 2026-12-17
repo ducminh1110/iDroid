@@ -522,6 +522,23 @@ notice.
    exited 3 with no orphan host processes (before: 137 once). The exit 134 of step 3ad is
    explained by the `abort()` on that `brk` (agent's reading; a 400-million-block rerun was not
    done). Only x86-only files changed; arm64 preprocessed output is identical for the other 47.
+3af. **Long launchd run on the fixed harness: two open translator-side faults (agent L8's report;
+   patch empty, standalone SIGILL reproductions are the agent's, not rerun here).** Correction
+   of 3ae: the exit 134 is **not** explained by the `brk` abort. With step 3ae in place the root
+   harness process (pid 1) again died with SIGABRT after about 112 seconds (exit 134, no
+   `stop=` line, no `dyld_run_summary`), so the cause is still unknown; stderr of the guest is
+   `/dev/null` and the candidate abort paths in the x86 harness print nothing. Second, two
+   daemons end with host SIGILL: `centaurid` (pid 48) and `logind` (pid 61), reproduced alone with
+   `--exe` (exit 132 after about 3.6 and 2.8 million blocks). Under gdb the fault is a `ud2` in
+   generated code right after the block epilogue; Stela emits `ud2` for guest-check recovery
+   sites (`GuestCheck`), and the x86 harness only installs SIGSEGV and SIGBUS handlers, so the
+   process just ends and the guest pc and instruction word are not known. Both processes had
+   only `mach_absolute_time` traps (Mach trap -3) before, so this is not a missing system call.
+   The launch daemons started, in order after the early-boot helpers: `xpcproxy` (16 times),
+   `BootCacheControl`, `centaurid`, `smd`, `UserEventAgent`, `logd`, `idroid-dns`, `syslogd`,
+   `diskarbitrationd`, `notifyd`, `XProtect`, `configd`, `securityd`, `opendirectoryd`, `logind`,
+   `aslmanager`, `logd_helper`; no `WindowServer`, no `mDNSResponder`, no Mach service name
+   visible in the logs.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
