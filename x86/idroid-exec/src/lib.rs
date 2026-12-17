@@ -341,6 +341,28 @@ impl HostSystemDispatcher {
                 }
                 registers.x[18]
             }
+            // FPCR (S3_3_C4_C4_0) and FPSR (S3_3_C4_C4_1): architectural
+            // floating-point control/status words Stela keeps in GuestState.
+            // Masks follow stela-compiler/src/aarch64/fp_register.rs
+            // (FPCR_ACCESS_MASK 0x07c89f07, FPSR_ACCESS_MASK 0x0800009f).
+            (3, 3, 4, 4, 0) => {
+                const MASK: u32 = 0x07c8_9f07;
+                if is_read {
+                    u64::from(registers.fpcr & MASK)
+                } else {
+                    registers.fpcr = source as u32 & MASK;
+                    return Ok(());
+                }
+            }
+            (3, 3, 4, 4, 1) => {
+                const MASK: u32 = 0x0800_009f;
+                if is_read {
+                    u64::from(registers.fpsr & MASK)
+                } else {
+                    registers.fpsr = source as u32 & MASK;
+                    return Ok(());
+                }
+            }
             // CNTVCTSS_EL0 and the other counter selectors handled natively by
             // Stela's timer/clock paths. Reads take a host monotonic sample.
             (3, 3, 14, 0, 6) | (3, 3, 14, 0, 2) | (3, 3, 14, 0, 1) | (3, 4, 15, 10, 6) => {

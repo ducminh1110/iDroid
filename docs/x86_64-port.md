@@ -290,6 +290,20 @@ notice.
    `sysctl`, `mach_msg2_trap` x12, `access`, `open`, `mprotect` and others. That the program's
    own code ran to its exit, not just dyld failing with status 0, is not yet shown; the next
    step runs a program whose output can be seen.
+3p. **Real programs run with visible output (reproduced):** `ikernel --dyld-run ROOT --exe PATH
+   [--budget N] [-- ARGS...]` (x86-only) builds argv, a small fixed environment and the apple
+   strings with `loader::build_stack` as `exec_image` does, leaves guest fds 0-2 as the host's
+   (the guest's `write` goes through the real `bsd` write path), moves the harness's own
+   diagnostics to stderr, and prints `guest_exit: status=N` from a hook in `proc::on_exit`
+   (guarded by `__x86_64__`). On the translated backend, with the shared cache, the macOS 27
+   programs `/bin/echo hello world` (prints `hello world`), `/bin/pwd` (`/`), `/bin/hostname`,
+   `/bin/date`, `/bin/ls /` (the root's directory listing) and `/bin/cat /etc/hosts` all run to
+   `exit(0)` in 2 to 10 s each and about 100 MB resident, 460 to 510 system calls and 0.7 to 1.2
+   million translated blocks. `/bin/sh -c 'echo from sh'` stops inside `execve` at the aborting
+   stub `guest_signals_on_exec`, and `/bin/zsh -c 'echo from zsh'` at `sigaction` in
+   `guest_sigaction`: the signal subsystem is the first one missing on this backend. Also done:
+   FPCR and FPSR reads and writes in the shim's system-register dispatcher, and no-op
+   `threads_retired_reset` and `probes_enable` in the translated build.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

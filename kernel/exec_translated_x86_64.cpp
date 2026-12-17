@@ -1014,7 +1014,7 @@ const char* darwin_errname(uint64_t e) {
 }
 
 void print_frame_chain(const std::vector<HostMap>& maps, uint64_t fp) {
-  std::printf("stop_frames:");
+  std::fprintf(stderr, "stop_frames:");
   for (int i = 0; i < 24 && fp != 0 && (fp & 7) == 0; ++i) {
     uint32_t lo = 0, hi = 0, llo = 0, lhi = 0;
     if (!safe_read_guest_word(maps, fp, &lo) || !safe_read_guest_word(maps, fp + 4, &hi) ||
@@ -1022,12 +1022,12 @@ void print_frame_chain(const std::vector<HostMap>& maps, uint64_t fp) {
       break;
     const uint64_t next = (static_cast<uint64_t>(hi) << 32) | lo;
     const uint64_t lr = (static_cast<uint64_t>(lhi) << 32) | llo;
-    std::printf(" [fp=0x%llx lr=0x%llx]", static_cast<unsigned long long>(fp),
+    std::fprintf(stderr, " [fp=0x%llx lr=0x%llx]", static_cast<unsigned long long>(fp),
                 static_cast<unsigned long long>(lr));
     if (next == 0 || next <= fp) break;
     fp = next;
   }
-  std::printf("\n");
+  std::fprintf(stderr, "\n");
 }
 
 volatile sig_atomic_t g_fault_signal = 0;
@@ -1057,29 +1057,41 @@ void print_nearest_mapping(uint64_t addr) {
   }
   if (containing >= 0) {
     const HostMap& m = maps[containing];
-    std::printf("fault_mapping: [0x%llx,0x%llx) perms=%s (contains fault address)\n",
+    std::fprintf(stderr, "fault_mapping: [0x%llx,0x%llx) perms=%s (contains fault address)\n",
                 static_cast<unsigned long long>(m.lo), static_cast<unsigned long long>(m.hi),
                 m.perms);
   } else {
     if (below >= 0) {
       const HostMap& m = maps[below];
-      std::printf("fault_nearest_below: [0x%llx,0x%llx) perms=%s gap=0x%llx\n",
+      std::fprintf(stderr, "fault_nearest_below: [0x%llx,0x%llx) perms=%s gap=0x%llx\n",
                   static_cast<unsigned long long>(m.lo), static_cast<unsigned long long>(m.hi),
                   m.perms, static_cast<unsigned long long>(addr - m.hi));
     }
     if (above >= 0) {
       const HostMap& m = maps[above];
-      std::printf("fault_nearest_above: [0x%llx,0x%llx) perms=%s gap=0x%llx\n",
+      std::fprintf(stderr, "fault_nearest_above: [0x%llx,0x%llx) perms=%s gap=0x%llx\n",
                   static_cast<unsigned long long>(m.lo), static_cast<unsigned long long>(m.hi),
                   m.perms, static_cast<unsigned long long>(m.lo - addr));
     }
   }
-  std::fflush(stdout);
+  std::fflush(stderr);
 }
 
-int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* block_cache_dir) {
+namespace {
+bool g_dyld_run_hook_active = false;
+void dyld_run_exit_hook(int wait_status) {
+  if (!g_dyld_run_hook_active) return;
+  std::fprintf(stderr, "guest_exit: status=%d\n", wait_status >> 8);
+  std::fflush(stderr);
+}
+}  // namespace
+
+int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* block_cache_dir,
+                 const char* exe_arg, int guest_argc, char** guest_argv) {
   const auto run_start = std::chrono::steady_clock::now();
   idroid::log_init();
+  g_dyld_run_hook_active = true;
+  idroid::proc::set_exit_log_hook(dyld_run_exit_hook);
   if (log_trap) {
     // Like main's --log parser for trap, plus entry lines so each svc's name is logged
     // when it enters trap::dispatch.
@@ -1098,7 +1110,11 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   idroid::iosurface::init();
   idroid::vm::reserve_all();
 
-  const char* exe_path = "/usr/bin/true";
+  const char* exe_path = exe_arg;
+  if (exe_path == nullptr || exe_path[0] != '/') {
+    std::fprintf(stderr, "dyld run: --exe needs an absolute path inside the root\n");
+    return 2;
+  }
   // State that proc::exec_image establishes before mapping the image
   // (kernel/proc.cpp:422-430): the process path, p_comm, g_exe_path and the
   // embedded code-signature image of the executable.
@@ -1125,7 +1141,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
     ++cache_exec_maps;
     cache_exec_bytes += m.hi - m.lo;
   }
-  std::printf("shared_cache: dir=%s base=0x%llx size=0x%llx dyn_off=0x%llx dyn_size=0x%llx mapped=1 elapsed_ms=%.3f "
+  std::fprintf(stderr, "shared_cache: dir=%s base=0x%llx size=0x%llx dyn_off=0x%llx dyn_size=0x%llx mapped=1 elapsed_ms=%.3f "
               "rss_before_kb=%llu rss_after_kb=%llu exec_maps=%zu exec_bytes=%llu\n",
               cache_dir, static_cast<unsigned long long>(idroid::loader::g_cache.base),
               static_cast<unsigned long long>(idroid::loader::g_cache.size),
@@ -1134,19 +1150,19 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
               static_cast<unsigned long long>(cache_rss_before),
               static_cast<unsigned long long>(cache_rss_after), cache_exec_maps,
               static_cast<unsigned long long>(cache_exec_bytes));
-  std::fflush(stdout);
+  std::fflush(stderr);
 
   // Same order as proc::exec_image (kernel/proc.cpp:437-440): after the shared
   // cache step and before map_executable.
   idroid::commpage::install();
 
   idroid::loader::Image exe;
-  int err = idroid::loader::map_executable(exe_path, &exe);
+  int err = idroid::loader::map_executable(resolved_exe, &exe);
   if (err != 0) {
     std::fprintf(stderr, "dyld run: map_executable %s failed: errno=%d\n", exe_path, err);
     return 1;
   }
-  std::printf("executable: path=%s mh=0x%llx entry=0x%llx platform=%u\n", exe_path,
+  std::fprintf(stderr, "executable: path=%s mh=0x%llx entry=0x%llx platform=%u\n", exe_path,
               static_cast<unsigned long long>(exe.mh),
               static_cast<unsigned long long>(exe.entry), exe.platform);
 
@@ -1156,7 +1172,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
     std::fprintf(stderr, "dyld run: map_dylinker /usr/lib/dyld failed: errno=%d\n", err);
     return 1;
   }
-  std::printf("dyld: mh=0x%llx entry=0x%llx\n", static_cast<unsigned long long>(dyld.mh),
+  std::fprintf(stderr, "dyld: mh=0x%llx entry=0x%llx\n", static_cast<unsigned long long>(dyld.mh),
               static_cast<unsigned long long>(dyld.entry));
   // proc::exec_image records dyld_all_image_infos here (kernel/proc.cpp:503-506).
   idroid::proc::update_dyld_info(dyld.all_image_info_addr, dyld.all_image_info_size);
@@ -1170,13 +1186,22 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   host_thread->thread_port = idroid::ipc::kobject_port(idroid::mig::Kobj::kThread, 0);
   host_thread->reply_port = 0;
 
-  const char* const argv[] = {"true", nullptr};
+  // Guest argv/envp on the stack, as proc::exec_image passes them
+  // (kernel/proc.cpp:414-421,499). argv[0] is the path given with --exe; the
+  // arguments after -- follow. Environment is main.cpp's fixed set
+  // (kernel/main.cpp:115-117).
+  std::vector<const char*> argv;
+  argv.push_back(exe_path);
+  for (int k = 0; k < guest_argc; ++k) argv.push_back(guest_argv[k]);
+  argv.push_back(nullptr);
   const char* const envp[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root",
                               "TMPDIR=/tmp/", nullptr};
   uint64_t stack_lo = 0, stack_hi = 0;
-  const uint64_t sp = idroid::loader::build_stack(exe, exe_path, 1, argv, envp, &stack_lo,
-                                                  &stack_hi, host_thread->thread_port);
-  std::printf("stack: sp=0x%llx lo=0x%llx hi=0x%llx main_thread_port=0x%x\n",
+  const uint64_t sp = idroid::loader::build_stack(exe, resolved_exe,
+                                                  static_cast<int>(argv.size() - 1), argv.data(),
+                                                  envp, &stack_lo, &stack_hi,
+                                                  host_thread->thread_port);
+  std::fprintf(stderr, "stack: sp=0x%llx lo=0x%llx hi=0x%llx main_thread_port=0x%x\n",
               static_cast<unsigned long long>(sp), static_cast<unsigned long long>(stack_lo),
               static_cast<unsigned long long>(stack_hi), host_thread->thread_port);
 
@@ -1212,8 +1237,8 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
         ++restored_svc;
       }
     }
-    std::printf("dyld_fast_svc_restored: sites=%zu\n", restored_svc);
-    std::fflush(stdout);
+    std::fprintf(stderr, "dyld_fast_svc_restored: sites=%zu\n", restored_svc);
+    std::fflush(stderr);
   }
   size_t tramp_refs = 0;
   for (const DyldSegment& s : dyld_seg) {
@@ -1228,7 +1253,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
       if (target >= dyld_tramp && target < dyld_tramp + idroid::vm::kPage) ++tramp_refs;
     }
   }
-  std::printf("dyld_trampoline: base=0x%llx size=0x%llx branch_targets=%zu\n",
+  std::fprintf(stderr, "dyld_trampoline: base=0x%llx size=0x%llx branch_targets=%zu\n",
               static_cast<unsigned long long>(dyld_tramp),
               static_cast<unsigned long long>(idroid::vm::kPage), tramp_refs);
 
@@ -1266,7 +1291,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
     }
   }
 
-  std::printf("code_range_counts: dyld=%zu executable=%zu trampoline=%zu shared-cache=%zu\n", n_dyld,
+  std::fprintf(stderr, "code_range_counts: dyld=%zu executable=%zu trampoline=%zu shared-cache=%zu\n", n_dyld,
               n_exe, n_tramp, n_cache);
 
   // Every range registered with Stela is recorded here so a code page is
@@ -1287,7 +1312,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
     return 1;
   }
   char names[256];
-  std::printf("translator_features: 0x%x (%s)\n", IDROID_EXEC_FEATURE_SYSTEM_MODE,
+  std::fprintf(stderr, "translator_features: 0x%x (%s)\n", IDROID_EXEC_FEATURE_SYSTEM_MODE,
               feature_names(IDROID_EXEC_FEATURE_SYSTEM_MODE, names, sizeof names));
 
   uint64_t registered_bytes = 0;
@@ -1309,12 +1334,12 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   const double reg_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - reg0).count();
   const uint64_t rss_after = rss_kb();
-  std::printf("code_registration: ranges=%zu bytes=%llu elapsed_ms=%.3f rss_before_kb=%llu "
+  std::fprintf(stderr, "code_registration: ranges=%zu bytes=%llu elapsed_ms=%.3f rss_before_kb=%llu "
               "rss_after_kb=%llu\n",
               ranges.size(), static_cast<unsigned long long>(registered_bytes), reg_ms,
               static_cast<unsigned long long>(rss_before),
               static_cast<unsigned long long>(rss_after));
-  std::fflush(stdout);
+  std::fflush(stderr);
 
   // The cache and the arm64e system are prepared for a host without pointer
   // authentication: fwprep applies slide info with no signatures and rewrites
@@ -1331,7 +1356,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
     idroid_exec_runtime_destroy(rt);
     return 1;
   }
-  std::printf("pauth_model: address-keys-disabled (native keys-off/isa_compat semantics)\n");
+  std::fprintf(stderr, "pauth_model: address-keys-disabled (native keys-off/isa_compat semantics)\n");
   IdroidExecThread* th = nullptr;
   rc = idroid_exec_thread_create(&th);
   if (rc != IDROID_EXEC_OK || th == nullptr) {
@@ -1344,10 +1369,10 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   idroid_exec_set_x(th, 30, 0);
   idroid_exec_set_sp(th, sp);
   idroid_exec_set_pc(th, dyld.entry);
-  std::printf("initial_thread: pc=0x%llx sp=0x%llx x30=0\n",
+  std::fprintf(stderr, "initial_thread: pc=0x%llx sp=0x%llx x30=0\n",
               static_cast<unsigned long long>(dyld.entry),
               static_cast<unsigned long long>(sp));
-  std::fflush(stdout);
+  std::fflush(stderr);
 
   struct sigaction sa {};
   sa.sa_sigaction = dyld_fault_handler;
@@ -1368,13 +1393,13 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
       const std::vector<HostMap> maps = read_host_maps();
       uint32_t word = 0;
       const bool have_word = safe_read_guest_word(maps, pc, &word);
-      std::printf("stop=BUDGET reason=%u pc=0x%llx word=", IDROID_EXEC_STOP_BUDGET,
+      std::fprintf(stderr, "stop=BUDGET reason=%u pc=0x%llx word=", IDROID_EXEC_STOP_BUDGET,
                   static_cast<unsigned long long>(pc));
-      if (have_word) std::printf("0x%08x", word);
-      else std::printf("n/a");
-      std::printf(" blocks=%zu svcs=%zu error=%s\n", total_blocks, svc_total,
+      if (have_word) std::fprintf(stderr, "0x%08x", word);
+      else std::fprintf(stderr, "n/a");
+      std::fprintf(stderr, " blocks=%zu svcs=%zu error=%s\n", total_blocks, svc_total,
                   idroid_exec_last_error());
-      std::fflush(stdout);
+      std::fflush(stderr);
       break;
     }
     const size_t remaining = budget - total_blocks;
@@ -1387,7 +1412,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
     } else {
       uint64_t pc = 0;
       idroid_exec_get_pc(th, &pc);
-      std::printf("stop=FAULT signal=%d address=0x%llx host_rip=0x%llx guest_pc=0x%llx blocks=%zu "
+      std::fprintf(stderr, "stop=FAULT signal=%d address=0x%llx host_rip=0x%llx guest_pc=0x%llx blocks=%zu "
                   "svcs=%zu error=%s\n",
                   static_cast<int>(g_fault_signal),
                   static_cast<unsigned long long>(g_fault_address),
@@ -1395,7 +1420,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
                   static_cast<unsigned long long>(pc), total_blocks, svc_total,
                   idroid_exec_last_error());
       print_nearest_mapping(g_fault_address);
-      std::fflush(stdout);
+      std::fflush(stderr);
       break;
     }
     if (rc != IDROID_EXEC_OK) {
@@ -1404,12 +1429,12 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
       const std::vector<HostMap> maps = read_host_maps();
       uint32_t word = 0;
       const bool have_word = safe_read_guest_word(maps, pc, &word);
-      std::printf("stop=ERROR rc=%d pc=0x%llx word=", rc, static_cast<unsigned long long>(pc));
-      if (have_word) std::printf("0x%08x", word);
-      else std::printf("n/a");
-      std::printf(" blocks=%zu svcs=%zu error=%s\n", total_blocks, svc_total,
+      std::fprintf(stderr, "stop=ERROR rc=%d pc=0x%llx word=", rc, static_cast<unsigned long long>(pc));
+      if (have_word) std::fprintf(stderr, "0x%08x", word);
+      else std::fprintf(stderr, "n/a");
+      std::fprintf(stderr, " blocks=%zu svcs=%zu error=%s\n", total_blocks, svc_total,
                   idroid_exec_last_error());
-      std::fflush(stdout);
+      std::fflush(stderr);
       break;
     }
     total_blocks += static_cast<size_t>(stop.blocks_executed);
@@ -1445,7 +1470,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
         number = static_cast<long long>(x16);
         name = idroid::trap::bsd_name(static_cast<int>(number));
       }
-      std::printf("svc #%zu: pc=0x%llx imm=0x%x x16=0x%llx kind=%s number=%lld name=%s "
+      std::fprintf(stderr, "svc #%zu: pc=0x%llx imm=0x%x x16=0x%llx kind=%s number=%lld name=%s "
                   "x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx x4=0x%llx x5=0x%llx x6=0x%llx x7=0x%llx "
                   "blocks=%zu\n",
                   svc_total, static_cast<unsigned long long>(stop.trapping_pc), stop.svc_immediate,
@@ -1461,12 +1486,12 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
         auto is = [name](const char* n) { return std::strcmp(name, n) == 0; };
         if (is("open") || is("open_nocancel")) {
           if (guest_cstr(maps, xv[0], s, sizeof s))
-            std::printf("svc #%zu args: path=\"%s\" flags=0x%llx mode=0x%llx\n", svc_total, s,
+            std::fprintf(stderr, "svc #%zu args: path=\"%s\" flags=0x%llx mode=0x%llx\n", svc_total, s,
                         static_cast<unsigned long long>(xv[1]),
                         static_cast<unsigned long long>(xv[2]));
         } else if (is("openat") || is("openat_nocancel")) {
           if (guest_cstr(maps, xv[1], s, sizeof s))
-            std::printf("svc #%zu args: dirfd=%lld path=\"%s\" flags=0x%llx mode=0x%llx\n",
+            std::fprintf(stderr, "svc #%zu args: dirfd=%lld path=\"%s\" flags=0x%llx mode=0x%llx\n",
                         svc_total, static_cast<long long>(static_cast<int64_t>(xv[0])), s,
                         static_cast<unsigned long long>(xv[2]),
                         static_cast<unsigned long long>(xv[3]));
@@ -1474,37 +1499,37 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
                    is("lstat64_extended") || is("access") || is("chdir") || is("unlink") ||
                    is("mkdir") || is("rmdir") || is("readlink")) {
           if (guest_cstr(maps, xv[0], s, sizeof s))
-            std::printf("svc #%zu args: path=\"%s\" a1=0x%llx a2=0x%llx\n", svc_total, s,
+            std::fprintf(stderr, "svc #%zu args: path=\"%s\" a1=0x%llx a2=0x%llx\n", svc_total, s,
                         static_cast<unsigned long long>(xv[1]),
                         static_cast<unsigned long long>(xv[2]));
         } else if (is("fstatat64") || is("faccessat")) {
           if (guest_cstr(maps, xv[1], s, sizeof s))
-            std::printf("svc #%zu args: dirfd=%lld path=\"%s\" a2=0x%llx a3=0x%llx\n", svc_total,
+            std::fprintf(stderr, "svc #%zu args: dirfd=%lld path=\"%s\" a2=0x%llx a3=0x%llx\n", svc_total,
                         static_cast<long long>(static_cast<int64_t>(xv[0])), s,
                         static_cast<unsigned long long>(xv[2]),
                         static_cast<unsigned long long>(xv[3]));
         } else if (is("fsgetpath") || is("fsgetpath_ext")) {
           uint32_t fsid = 0;
           safe_read_guest_word(maps, xv[2], &fsid);
-          std::printf("svc #%zu args: out=0x%llx size=0x%llx fsid=0x%x objid=0x%llx\n", svc_total,
+          std::fprintf(stderr, "svc #%zu args: out=0x%llx size=0x%llx fsid=0x%x objid=0x%llx\n", svc_total,
                       static_cast<unsigned long long>(xv[0]),
                       static_cast<unsigned long long>(xv[1]), fsid,
                       static_cast<unsigned long long>(xv[3]));
         } else if (is("shm_open") || is("shm_unlink") || is("sem_open") || is("sem_unlink")) {
           if (guest_cstr(maps, xv[0], s, sizeof s))
-            std::printf("svc #%zu args: name=\"%s\" flags=0x%llx mode=0x%llx\n", svc_total, s,
+            std::fprintf(stderr, "svc #%zu args: name=\"%s\" flags=0x%llx mode=0x%llx\n", svc_total, s,
                         static_cast<unsigned long long>(xv[1]),
                         static_cast<unsigned long long>(xv[2]));
         } else if (is("__mac_syscall")) {
           if (guest_cstr(maps, xv[0], s, sizeof s))
-            std::printf("svc #%zu args: policy=\"%s\" call=%llu arg=0x%llx\n", svc_total, s,
+            std::fprintf(stderr, "svc #%zu args: policy=\"%s\" call=%llu arg=0x%llx\n", svc_total, s,
                         static_cast<unsigned long long>(xv[1]),
                         static_cast<unsigned long long>(xv[2]));
         } else if (is("sysctl")) {
           uint32_t mib[4] = {};
           const size_t n = std::min<size_t>(static_cast<size_t>(xv[1]), 4);
           for (size_t k = 0; k < n; ++k) safe_read_guest_word(maps, xv[0] + k * 4, &mib[k]);
-          std::printf("svc #%zu args: mib=[%u,%u,%u,%u] namelen=%llu oldp=0x%llx oldlenp=0x%llx "
+          std::fprintf(stderr, "svc #%zu args: mib=[%u,%u,%u,%u] namelen=%llu oldp=0x%llx oldlenp=0x%llx "
                       "newp=0x%llx newlen=%llu\n",
                       svc_total, mib[0], mib[1], mib[2], mib[3],
                       static_cast<unsigned long long>(xv[1]),
@@ -1514,28 +1539,28 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
                       static_cast<unsigned long long>(xv[5]));
         } else if (is("sysctlbyname")) {
           if (guest_cstr(maps, xv[0], s, sizeof s))
-            std::printf("svc #%zu args: name=\"%s\" oldp=0x%llx oldlenp=0x%llx newp=0x%llx "
+            std::fprintf(stderr, "svc #%zu args: name=\"%s\" oldp=0x%llx oldlenp=0x%llx newp=0x%llx "
                         "newlen=%llu\n",
                         svc_total, s, static_cast<unsigned long long>(xv[1]),
                         static_cast<unsigned long long>(xv[2]),
                         static_cast<unsigned long long>(xv[3]),
                         static_cast<unsigned long long>(xv[4]));
         } else if (is("ioctl")) {
-          std::printf("svc #%zu args: fd=%lld req=0x%llx arg=0x%llx\n", svc_total,
+          std::fprintf(stderr, "svc #%zu args: fd=%lld req=0x%llx arg=0x%llx\n", svc_total,
                       static_cast<long long>(static_cast<int64_t>(xv[0])),
                       static_cast<unsigned long long>(xv[1]),
                       static_cast<unsigned long long>(xv[2]));
         } else if (is("fcntl") || is("fcntl_nocancel")) {
-          std::printf("svc #%zu args: fd=%lld cmd=%llu arg=0x%llx\n", svc_total,
+          std::fprintf(stderr, "svc #%zu args: fd=%lld cmd=%llu arg=0x%llx\n", svc_total,
                       static_cast<long long>(static_cast<int64_t>(xv[0])),
                       static_cast<unsigned long long>(xv[1]),
                       static_cast<unsigned long long>(xv[2]));
         } else if (is("close") || is("dup") || is("dup2")) {
-          std::printf("svc #%zu args: fd=%lld a1=%lld\n", svc_total,
+          std::fprintf(stderr, "svc #%zu args: fd=%lld a1=%lld\n", svc_total,
                       static_cast<long long>(static_cast<int64_t>(xv[0])),
                       static_cast<long long>(static_cast<int64_t>(xv[1])));
         } else if (is("bsdthread_register")) {
-          std::printf("svc #%zu args: thread_start=0x%llx wqthread=0x%llx pthread_size=0x%llx "
+          std::fprintf(stderr, "svc #%zu args: thread_start=0x%llx wqthread=0x%llx pthread_size=0x%llx "
                       "tsd=0x%llx tsd_size=0x%llx dispatchq=0x%llx\n",
                       svc_total, static_cast<unsigned long long>(xv[0]),
                       static_cast<unsigned long long>(xv[1]),
@@ -1544,7 +1569,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
                       static_cast<unsigned long long>(xv[4]),
                       static_cast<unsigned long long>(xv[5]));
         } else if (is("mach_msg2_trap")) {
-          std::printf("svc #%zu args2: x0..x7 = 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n",
+          std::fprintf(stderr, "svc #%zu args2: x0..x7 = 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n",
                       svc_total, static_cast<unsigned long long>(xv[0]),
                       static_cast<unsigned long long>(xv[1]),
                       static_cast<unsigned long long>(xv[2]),
@@ -1554,22 +1579,22 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
                       static_cast<unsigned long long>(xv[6]),
                       static_cast<unsigned long long>(xv[7]));
         } else if (is("platform")) {
-          std::printf("svc #%zu args: x0=0x%llx x3=%llu\n", svc_total,
+          std::fprintf(stderr, "svc #%zu args: x0=0x%llx x3=%llu\n", svc_total,
                       static_cast<unsigned long long>(xv[0]),
                       static_cast<unsigned long long>(xv[3]));
         } else if (is("gettimeofday")) {
-          std::printf("svc #%zu args: tv=0x%llx tz=0x%llx mach_abs=0x%llx\n", svc_total,
+          std::fprintf(stderr, "svc #%zu args: tv=0x%llx tz=0x%llx mach_abs=0x%llx\n", svc_total,
                       static_cast<unsigned long long>(xv[0]),
                       static_cast<unsigned long long>(xv[1]),
                       static_cast<unsigned long long>(xv[2]));
         } else if (is("getentropy")) {
-          std::printf("svc #%zu args: buf=0x%llx len=%llu\n", svc_total,
+          std::fprintf(stderr, "svc #%zu args: buf=0x%llx len=%llu\n", svc_total,
                       static_cast<unsigned long long>(xv[0]),
                       static_cast<unsigned long long>(xv[1]));
         }
         (void)s2;
       }
-      std::fflush(stdout);
+      std::fflush(stderr);
       idroid_exec_set_pc(th, stop.exception_return_pc);
       idroid_exec_bind_thread(th);
       ucontext_t uc{};
@@ -1584,32 +1609,32 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
         idroid_exec_get_x(th, 1, &rx1);
         idroid_exec_get_nzcv(th, &nzcv);
         idroid_exec_get_pc(th, &rpc);
-        std::printf("svc #%zu result: x0=0x%llx x1=0x%llx carry=%u nzcv=0x%08x pc=0x%llx",
+        std::fprintf(stderr, "svc #%zu result: x0=0x%llx x1=0x%llx carry=%u nzcv=0x%08x pc=0x%llx",
                     svc_total, static_cast<unsigned long long>(rx0),
                     static_cast<unsigned long long>(rx1),
                     static_cast<unsigned>((nzcv >> 29) & 1u), nzcv,
                     static_cast<unsigned long long>(rpc));
         if ((nzcv >> 29) & 1u) {
           if (std::strcmp(kind, "bsd") == 0 || std::strcmp(kind, "bsd_indirect") == 0)
-            std::printf(" errno=%llu(%s)", static_cast<unsigned long long>(rx0),
+            std::fprintf(stderr, " errno=%llu(%s)", static_cast<unsigned long long>(rx0),
                         darwin_errname(rx0));
         }
         if (std::strcmp(name, "fsgetpath") == 0 || std::strcmp(name, "fsgetpath_ext") == 0) {
           const std::vector<HostMap> maps = read_host_maps();
           char s[512];
           if (guest_cstr(maps, xv[0], s, sizeof s))
-            std::printf(" out=\"%s\"", s);
+            std::fprintf(stderr, " out=\"%s\"", s);
         }
         if (std::strcmp(name, "open") == 0 || std::strcmp(name, "openat") == 0 ||
             std::strcmp(name, "open_nocancel") == 0 || std::strcmp(name, "openat_nocancel") == 0)
-          std::printf(" ret_fd=%lld", static_cast<long long>(rx0));
-        std::printf("\n");
-        std::fflush(stdout);
+          std::fprintf(stderr, " ret_fd=%lld", static_cast<long long>(rx0));
+        std::fprintf(stderr, "\n");
+        std::fflush(stderr);
       } else {
         idroid_exec_bind_thread(nullptr);
         uint64_t pc = 0;
         idroid_exec_get_pc(th, &pc);
-        std::printf("stop=FAULT_IN_TRAP signal=%d address=0x%llx host_rip=0x%llx guest_pc=0x%llx "
+        std::fprintf(stderr, "stop=FAULT_IN_TRAP signal=%d address=0x%llx host_rip=0x%llx guest_pc=0x%llx "
                     "blocks=%zu svcs=%zu error=%s\n",
                     static_cast<int>(g_fault_signal),
                     static_cast<unsigned long long>(g_fault_address),
@@ -1617,7 +1642,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
                     static_cast<unsigned long long>(pc), total_blocks, svc_total,
                     idroid_exec_last_error());
         print_nearest_mapping(g_fault_address);
-        std::fflush(stdout);
+        std::fflush(stderr);
         break;
       }
       continue;
@@ -1629,10 +1654,10 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
       uint64_t pc = 0;
       idroid_exec_get_pc(th, &pc);
       if (is_registered(pc)) {
-        std::printf("stop=ERROR reason=%u pc=0x%llx error=pc already inside a registered range "
+        std::fprintf(stderr, "stop=ERROR reason=%u pc=0x%llx error=pc already inside a registered range "
                     "but runtime reported UnmappedTarget\n",
                     IDROID_EXEC_STOP_UNMAPPED, static_cast<unsigned long long>(pc));
-        std::fflush(stdout);
+        std::fflush(stderr);
         break;
       }
       const std::vector<HostMap> maps = read_host_maps();
@@ -1644,21 +1669,21 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
         }
       }
       if (holder == nullptr || holder->perms[0] != 'r' || pc + 4 > holder->hi) {
-        std::printf("stop=UNMAPPED reason=%u pc=0x%llx error=guest pc is not in a readable host "
+        std::fprintf(stderr, "stop=UNMAPPED reason=%u pc=0x%llx error=guest pc is not in a readable host "
                     "mapping\n",
                     IDROID_EXEC_STOP_UNMAPPED, static_cast<unsigned long long>(pc));
-        std::fflush(stdout);
+        std::fflush(stderr);
         break;
       }
       const uint64_t page_base = idroid::vm::round_down(pc);
       uint64_t base = std::max(page_base, holder->lo) & ~3ull;
       const uint64_t end = std::min(page_base + idroid::vm::kPage, holder->hi);
       if (base > pc || end < pc + 4 || end - base < 4) {
-        std::printf("stop=UNMAPPED reason=%u pc=0x%llx error=cannot form a readable window "
+        std::fprintf(stderr, "stop=UNMAPPED reason=%u pc=0x%llx error=cannot form a readable window "
                     "[0x%llx,0x%llx)\n",
                     IDROID_EXEC_STOP_UNMAPPED, static_cast<unsigned long long>(pc),
                     static_cast<unsigned long long>(base), static_cast<unsigned long long>(end));
-        std::fflush(stdout);
+        std::fflush(stderr);
         break;
       }
       const auto lazy0 = std::chrono::steady_clock::now();
@@ -1668,11 +1693,11 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lazy0)
               .count();
       if (rc != IDROID_EXEC_OK) {
-        std::printf("stop=ERROR rc=%d pc=0x%llx error=lazy register_code at 0x%llx+0x%llx failed: "
+        std::fprintf(stderr, "stop=ERROR rc=%d pc=0x%llx error=lazy register_code at 0x%llx+0x%llx failed: "
                     "%s\n",
                     rc, static_cast<unsigned long long>(pc), static_cast<unsigned long long>(base),
                     static_cast<unsigned long long>(end - base), idroid_exec_last_error());
-        std::fflush(stdout);
+        std::fflush(stderr);
         break;
       }
       registered_ranges[base] = end;
@@ -1686,33 +1711,33 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
     const std::vector<HostMap> maps = read_host_maps();
     uint32_t word = 0;
     const bool have_word = safe_read_guest_word(maps, pc, &word);
-    std::printf("stop=%s reason=%u pc=0x%llx word=", stop_reason_name(stop.reason), stop.reason,
+    std::fprintf(stderr, "stop=%s reason=%u pc=0x%llx word=", stop_reason_name(stop.reason), stop.reason,
                 static_cast<unsigned long long>(pc));
-    if (have_word) std::printf("0x%08x", word);
-    else std::printf("n/a");
-    std::printf(" trapping_pc=0x%llx return_pc=0x%llx blocks=%zu svcs=%zu error=%s\n",
+    if (have_word) std::fprintf(stderr, "0x%08x", word);
+    else std::fprintf(stderr, "n/a");
+    std::fprintf(stderr, " trapping_pc=0x%llx return_pc=0x%llx blocks=%zu svcs=%zu error=%s\n",
                 static_cast<unsigned long long>(stop.trapping_pc),
                 static_cast<unsigned long long>(stop.exception_return_pc), total_blocks, svc_total,
                 idroid_exec_last_error());
     {
       uint64_t rx[31] = {};
       for (int r = 0; r < 31; ++r) idroid_exec_get_x(th, static_cast<uint32_t>(r), &rx[r]);
-      std::printf("stop_regs:");
+      std::fprintf(stderr, "stop_regs:");
       for (int r = 0; r < 31; ++r)
-        std::printf(" x%d=0x%llx", r, static_cast<unsigned long long>(rx[r]));
-      std::printf("\n");
+        std::fprintf(stderr, " x%d=0x%llx", r, static_cast<unsigned long long>(rx[r]));
+      std::fprintf(stderr, "\n");
       print_frame_chain(maps, rx[29]);
       for (int base_reg : {18, 21}) {
         const uint64_t base = rx[base_reg];
-        std::printf("stop_x%d_q:", base_reg);
+        std::fprintf(stderr, "stop_x%d_q:", base_reg);
         for (int k = 0; k < 8; ++k) {
           uint32_t lo = 0, hi = 0;
           const uint64_t a = base + static_cast<uint64_t>(k) * 8;
           if (safe_read_guest_word(maps, a, &lo) && safe_read_guest_word(maps, a + 4, &hi))
-            std::printf(" [%d]=0x%llx", k * 8,
+            std::fprintf(stderr, " [%d]=0x%llx", k * 8,
                         static_cast<unsigned long long>((static_cast<uint64_t>(hi) << 32) | lo));
         }
-        std::printf("\n");
+        std::fprintf(stderr, "\n");
       }
       {
         uint32_t lo = 0, hi = 0;
@@ -1720,9 +1745,9 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
             safe_read_guest_word(maps, rx[21] + 28, &hi)) {
           const uint64_t ptr = (static_cast<uint64_t>(hi) << 32) | lo;
           uint32_t w = 0;
-          std::printf("stop_x21_p24: ptr=0x%llx", static_cast<unsigned long long>(ptr));
-          if (safe_read_guest_word(maps, ptr, &w)) std::printf(" word=0x%x", w);
-          std::printf("\n");
+          std::fprintf(stderr, "stop_x21_p24: ptr=0x%llx", static_cast<unsigned long long>(ptr));
+          if (safe_read_guest_word(maps, ptr, &w)) std::fprintf(stderr, " word=0x%x", w);
+          std::fprintf(stderr, "\n");
         }
       }
       {
@@ -1735,16 +1760,16 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
           ++nw;
         }
         if (nw > 0) {
-          std::printf("stop_ipc_words: pc=0x%llx", static_cast<unsigned long long>(ipc));
+          std::fprintf(stderr, "stop_ipc_words: pc=0x%llx", static_cast<unsigned long long>(ipc));
           for (int k = -3; k <= 3; ++k)
             if (safe_read_guest_word(maps, ipc + static_cast<uint64_t>(k * 4), &iw[k + 3]))
-              std::printf(" [%+d]=0x%08x", k * 4, iw[k + 3]);
-          std::printf("\n");
+              std::fprintf(stderr, " [%+d]=0x%08x", k * 4, iw[k + 3]);
+          std::fprintf(stderr, "\n");
         }
         const uint64_t retpc = stop.exception_return_pc;
         uint32_t rw = 0;
         if (retpc != 0 && safe_read_guest_word(maps, retpc, &rw))
-          std::printf("stop_poisoned_target_words: pc=0x%llx word0=0x%08x\n",
+          std::fprintf(stderr, "stop_poisoned_target_words: pc=0x%llx word0=0x%08x\n",
                       static_cast<unsigned long long>(retpc), rw);
       }
       uint32_t w = 0;
@@ -1755,11 +1780,11 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
         safe_read_guest_word(maps, a20, &lo);
         safe_read_guest_word(maps, a20 + 4, &hi);
         q = (static_cast<uint64_t>(hi) << 32) | lo;
-        std::printf("stop_mem: [x20+16]=0x%llx\n", static_cast<unsigned long long>(q));
+        std::fprintf(stderr, "stop_mem: [x20+16]=0x%llx\n", static_cast<unsigned long long>(q));
       }
       for (const HostMap& m : maps) {
         if (rx[20] >= m.lo && rx[20] < m.hi)
-          std::printf("stop_map20: [0x%llx,0x%llx) perms=%s\n",
+          std::fprintf(stderr, "stop_map20: [0x%llx,0x%llx) perms=%s\n",
                       static_cast<unsigned long long>(m.lo),
                       static_cast<unsigned long long>(m.hi), m.perms);
       }
@@ -1767,31 +1792,31 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
         uint64_t a = rx[20] + static_cast<uint64_t>(k) * 8;
         uint32_t lo = 0, hi = 0;
         if (safe_read_guest_word(maps, a, &lo) && safe_read_guest_word(maps, a + 4, &hi))
-          std::printf("stop_q20[%d]: 0x%llx\n", k,
+          std::fprintf(stderr, "stop_q20[%d]: 0x%llx\n", k,
                       static_cast<unsigned long long>((static_cast<uint64_t>(hi) << 32) | lo));
       }
       {
         uint64_t target = rx[8] & 0x0000ffffffffffffull;
         uint32_t lo = 0, hi = 0;
         if (safe_read_guest_word(maps, target, &lo) && safe_read_guest_word(maps, target + 4, &hi))
-          std::printf("stop_target: [0x%llx]=0x%08x 0x%08x\n",
+          std::fprintf(stderr, "stop_target: [0x%llx]=0x%08x 0x%08x\n",
                       static_cast<unsigned long long>(target), lo, hi);
       }
     }
-    std::fflush(stdout);
+    std::fflush(stderr);
     break;
   }
 
   const double run_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - run_start)
           .count();
-  std::printf("lazy_code_registration: regions=%zu bytes=%llu copies=%zu elapsed_ms=%.3f "
+  std::fprintf(stderr, "lazy_code_registration: regions=%zu bytes=%llu copies=%zu elapsed_ms=%.3f "
               "rss_kb=%llu\n",
               lazy_regions, static_cast<unsigned long long>(lazy_bytes), lazy_copies, lazy_ms,
               static_cast<unsigned long long>(rss_kb()));
-  std::printf("dyld_run_summary: blocks=%zu svcs=%zu elapsed_ms=%.3f\n", total_blocks, svc_total,
+  std::fprintf(stderr, "dyld_run_summary: blocks=%zu svcs=%zu elapsed_ms=%.3f\n", total_blocks, svc_total,
               run_ms);
-  std::fflush(stdout);
+  std::fflush(stderr);
   idroid_exec_thread_destroy(th);
   idroid_exec_pauth_context_destroy(pauth);
   idroid_exec_runtime_destroy(rt);
@@ -1804,6 +1829,9 @@ int idroid_exec_selftest_main(int argc, char** argv) {
   bool requested = false;
   const char* probe_root = nullptr;
   const char* run_root = nullptr;
+  const char* run_exe = "/usr/bin/true";
+  int run_argc = 0;
+  char** run_argv = nullptr;
   bool log_trap = false;
   const char* cache_dir = nullptr;
   uint32_t probe_features = IDROID_EXEC_FEATURE_SYSTEM_MODE;
@@ -1845,6 +1873,16 @@ int idroid_exec_selftest_main(int argc, char** argv) {
         return 2;
       }
       cache_dir = argv[++i];
+    } else if (std::strcmp(argv[i], "--exe") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] != '/') {
+        std::fprintf(stderr, "ikernel: --exe needs an absolute guest path\n");
+        return 2;
+      }
+      run_exe = argv[++i];
+    } else if (std::strcmp(argv[i], "--") == 0) {
+      run_argv = argv + i + 1;
+      run_argc = argc - i - 1;
+      break;
     } else if (std::strcmp(argv[i], "--features") == 0) {
       if (i + 1 >= argc) {
         std::fprintf(stderr, "ikernel: --features needs a feature mask\n");
@@ -1859,7 +1897,8 @@ int idroid_exec_selftest_main(int argc, char** argv) {
       probe_features = static_cast<uint32_t>(mask);
     }
   }
-  if (run_root != nullptr) return run_dyld_run(run_root, dyld_budget, log_trap, cache_dir);
+  if (run_root != nullptr)
+    return run_dyld_run(run_root, dyld_budget, log_trap, cache_dir, run_exe, run_argc, run_argv);
   if (probe_root != nullptr) return run_dyld_probe(probe_root, dyld_budget, cache_dir, probe_features);
   if (!requested) return -1;
 

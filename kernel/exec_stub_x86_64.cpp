@@ -78,7 +78,13 @@ ThreadHost* current_thread() { not_implemented("idroid::current_thread"); }
 ThreadHost* thread_prepare() { not_implemented("idroid::thread_prepare"); }
 bool thread_registered(const ThreadHost*) { not_implemented("idroid::thread_registered"); }
 void thread_retire() { not_implemented("idroid::thread_retire"); }
+#if defined(IDROID_X86_TRANSLATOR)
+// The translated backend has no native signals.cpp retired-stack list; the
+// single translated main thread has no retired ThreadHost blocks to release.
+void threads_retired_reset() {}
+#else
 void threads_retired_reset() { not_implemented("idroid::threads_retired_reset"); }
+#endif
 int thread_suspend_port(uint32_t) { not_implemented("idroid::thread_suspend_port"); }
 int thread_resume_port(uint32_t) { not_implemented("idroid::thread_resume_port"); }
 int thread_get_state_port(uint32_t, uint32_t, uint32_t*, uint32_t*) {
@@ -130,7 +136,13 @@ void log_guest_frames(uint64_t) { not_implemented("idroid::log_guest_frames"); }
 void log_crash_messages() { not_implemented("idroid::log_crash_messages"); }
 void probe_add(uint64_t, int, int, int64_t, int64_t) { not_implemented("idroid::probe_add"); }
 void poke_add(uint64_t, uint32_t) { not_implemented("idroid::poke_add"); }
+#if defined(IDROID_X86_TRANSLATOR)
+// probes_configured() is false on the translated backend, so there is no probe
+// to enable; exec_image's call is a no-op rather than an abort.
+void probes_enable(bool) {}
+#else
 void probes_enable(bool) { not_implemented("idroid::probes_enable"); }
+#endif
 // Probes cannot be configured on the translated backend (probe_add/poke_add
 // abort), so none is configured: map_macho takes the deterministic no-ASLR path.
 #if defined(IDROID_X86_TRANSLATOR)

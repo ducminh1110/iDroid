@@ -37,6 +37,10 @@ void record_exec_image(const char* guest_path, char* canonical_out, size_t canon
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
 void on_exit(int status);
+#if defined(__x86_64__)
+// x86_64 harness hook to print the guest's exit status before _exit().
+void set_exit_log_hook(void (*fn)(int wait_status));
+#endif
 // Does not return on a thread of a process that another of its threads is ending.
 void stay_if_ending();
 
