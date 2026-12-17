@@ -118,13 +118,18 @@ namespace isa_compat {
 // host SIGILL emulation range table to populate. loader::map_dylinker still reports
 // every mapped executable image here, like any other backend.
 void note_image(uint64_t, uint64_t) {}
+// The range table stays empty (note_image above is a no-op), so forgetting a
+// range, clearing it, or resetting its lock after fork has nothing to do.
+void forget(uint64_t, uint64_t) {}
+void forget_all() {}
+void reset_after_fork() {}
 #else
 void note_image(uint64_t, uint64_t) { not_implemented("idroid::isa_compat::note_image"); }
-#endif
-void note_copy(uint64_t, uint64_t, uint64_t) { not_implemented("idroid::isa_compat::note_copy"); }
 void forget(uint64_t, uint64_t) { not_implemented("idroid::isa_compat::forget"); }
 void forget_all() { not_implemented("idroid::isa_compat::forget_all"); }
 void reset_after_fork() { not_implemented("idroid::isa_compat::reset_after_fork"); }
+#endif
+void note_copy(uint64_t, uint64_t, uint64_t) { not_implemented("idroid::isa_compat::note_copy"); }
 const uint64_t* generic_key() { not_implemented("idroid::isa_compat::generic_key"); }
 void set_pacga_stubs(bool) { not_implemented("idroid::isa_compat::set_pacga_stubs"); }
 bool pacga_stubs() { not_implemented("idroid::isa_compat::pacga_stubs"); }

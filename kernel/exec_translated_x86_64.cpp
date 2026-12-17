@@ -22,11 +22,17 @@
 #include <ucontext.h>
 #include <sys/ucontext.h>
 
+#include "commpage.h"
 #include "idroid_exec.h"
+#include "ipc.h"
+#include "iosurface.h"
 #include "loader.h"
 #include "log.h"
 #include "macho.h"
+#include "memobj.h"
 #include "path.h"
+#include "proc.h"
+#include "shm.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -997,17 +1003,28 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
                           static_cast<uint32_t>(idroid::Log::kEnter);
   }
   idroid::path::set_root(root);
+  // The portable kernel state that main.cpp initialises before proc::exec_image
+  // (kernel/main.cpp:279-303), without the parts that spawn host threads.
+  idroid::shm::init();
+  idroid::trap::init_status_lock();
+  idroid::trap::init_ino_cache();
+  idroid::ipc::init(100);
+  idroid::proc::init_first(100);
+  idroid::memobj::init();
+  idroid::iosurface::init();
   idroid::vm::reserve_all();
 
-  // Tested separately: loader::reset_and_map_shared_cache() calls vm::reset(),
-  // which calls memobj::reset_local() -> isa_compat::forget_all() at
-  // kernel/memobj.cpp:1367; on this x86_64 translated build that stub prints
-  // "x86_64 host: idroid::isa_compat::forget_all not implemented" and aborts
-  // (kernel/exec_stub_x86_64.cpp:126). Continue without the cache and check
-  // whether dyld starts without it.
+  // Not mapped here: loader::reset_and_map_shared_cache() would map the
+  // firmware's cache (82 executable mappings, about 4.7 GB) and register all
+  // of them with the translator. Continue without the cache and see how far
+  // dyld gets.
   const char* cache_dir = idroid::loader::shared_cache_dir();
-  std::printf("shared_cache: dir=%s mapped=0 skipped=isa_compat::forget_all_stub\n", cache_dir);
+  std::printf("shared_cache: dir=%s mapped=0 skipped=not_mapped_by_dyld_run\n", cache_dir);
   std::fflush(stdout);
+
+  // Same order as proc::exec_image (kernel/proc.cpp:437-440): after the shared
+  // cache step and before map_executable.
+  idroid::commpage::install();
 
   const char* exe_path = "/usr/bin/true";
   idroid::loader::Image exe;
@@ -1044,6 +1061,37 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   uint64_t dyld_slide = 0, dyld_tramp = 0, exe_slide = 0, exe_tramp = 0;
   if (!parse_dyld_segments(dyld, &dyld_seg, &dyld_slide, &dyld_tramp)) return 1;
   if (!parse_dyld_segments(exe, &exe_seg, &exe_slide, &exe_tramp)) return 1;
+  // loader::map_dylinker rewrote dyld's svc #0x80 sites into branches to
+  // per-site thunks in the trampoline page. Those thunks read TPIDR_EL0 as a
+  // native ThreadHost pointer and branch to arm64 entry.S idroid_fast_svc_entry
+  // (kernel/loader.cpp:457-465), which cannot run through the translator. Put
+  // the original svc #0x80 word back so SVC reaches trap::dispatch.
+  size_t restored_svc = 0;
+  if (dyld_tramp != 0) {
+    constexpr uint32_t kSvcInsn = 0xd4001001u;
+    for (const DyldSegment& s : dyld_seg) {
+      if (!(s.initprot & 4) || !s.filesize) continue;
+      auto* w = reinterpret_cast<const uint32_t*>(s.vmaddr);
+      const uint64_t nw = s.filesize / 4;
+      for (uint64_t k = 0; k < nw; ++k) {
+        const uint32_t word = w[k];
+        if ((word & 0xfc000000u) != 0x14000000u) continue;
+        const int32_t imm26 = static_cast<int32_t>((word & 0x03ffffffu) << 6) >> 6;
+        const uint64_t insn = s.vmaddr + k * 4;
+        const uint64_t target = insn + static_cast<uint64_t>(static_cast<int64_t>(imm26) * 4);
+        if (target < dyld_tramp + 0x20 || target >= dyld_tramp + idroid::vm::kPage) continue;
+        if ((target - (dyld_tramp + 0x20)) % 16 != 0) continue;
+        if (!idroid::vm::write_code(insn, &kSvcInsn, sizeof kSvcInsn)) {
+          std::fprintf(stderr, "dyld run: restore svc at 0x%llx failed\n",
+                       static_cast<unsigned long long>(insn));
+          return 1;
+        }
+        ++restored_svc;
+      }
+    }
+    std::printf("dyld_fast_svc_restored: sites=%zu\n", restored_svc);
+    std::fflush(stdout);
+  }
   size_t tramp_refs = 0;
   for (const DyldSegment& s : dyld_seg) {
     if (!(s.initprot & 4) || !s.filesize) continue;
@@ -1230,10 +1278,16 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
       const char* kind = "?";
       const char* name = "?";
       long long number = 0;
+      // Classification mirrors trap.cpp:69-110: platform, then the 32-bit
+      // ARM time traps (-3/-4), then negative Mach traps, then BSD.
       if (x16 == 0x80000000ull) {
         kind = "platform";
         name = "platform";
         number = static_cast<long long>(static_cast<int32_t>(x3));
+      } else if (static_cast<int32_t>(x16) == -3 || static_cast<int32_t>(x16) == -4) {
+        kind = "arm_time";
+        number = static_cast<long long>(static_cast<int32_t>(x16));
+        name = number == -3 ? "MACH_ARM_TRAP_ABSTIME" : "MACH_ARM_TRAP_CONTTIME";
       } else if (static_cast<int64_t>(x16) < 0) {
         kind = "mach";
         number = -static_cast<long long>(static_cast<int64_t>(x16));
@@ -1263,6 +1317,18 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
       if (!trap_jumped) {
         idroid::trap::dispatch(&uc);
         idroid_exec_bind_thread(nullptr);
+        uint64_t rx0 = 0, rx1 = 0, rpc = 0;
+        uint32_t nzcv = 0;
+        idroid_exec_get_x(th, 0, &rx0);
+        idroid_exec_get_x(th, 1, &rx1);
+        idroid_exec_get_nzcv(th, &nzcv);
+        idroid_exec_get_pc(th, &rpc);
+        std::printf("svc #%zu result: x0=0x%llx x1=0x%llx carry=%u nzcv=0x%08x pc=0x%llx\n",
+                    svc_total, static_cast<unsigned long long>(rx0),
+                    static_cast<unsigned long long>(rx1),
+                    static_cast<unsigned>((nzcv >> 29) & 1u), nzcv,
+                    static_cast<unsigned long long>(rpc));
+        std::fflush(stdout);
       } else {
         idroid_exec_bind_thread(nullptr);
         uint64_t pc = 0;

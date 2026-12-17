@@ -229,6 +229,19 @@ notice.
    commpage (`vm::kCommpage = 0xFFFFFC000`): the commpage that `proc::exec_image` installs
    (`commpage::install()`) is not installed by `--dyld-run` yet. Next: install it. Still 0
    SVCs. New x86-only options `--cache-dir DIR` and `--features MASK`.
+3l. **First answered system calls (reproduced):** with the commpage installed, Stela patch 0003
+   (`x86/stela-patches/0003-block-exit-word.patch`: split a side exit's word into kind and
+   skipped count before validating the kind), the portable kernel state `main.cpp` sets up
+   initialised, the loader's fast-svc thunks turned back into plain `svc #0x80` (the thunk
+   branches to native arm64 code), and `isa_compat::forget*` as no-ops in the translated build,
+   `--dyld-run` runs the real dyld through 14 system calls, each answered by
+   `idroid::trap::dispatch`: `MACH_ARM_TRAP_ABSTIME`, `task_self_trap`, `mach_reply_port`,
+   `thread_selfid`, the platform call, `crossarch_trap` (twice), `_kernelrpc_mach_vm_protect_trap`
+   (four times), `csrctl`, `fsgetpath` and `shared_region_check_np`, about 19800 translated
+   blocks in 84 ms. It then stops with a host SIGSEGV (`address=0x1f0 guest_pc=0x10400ca44`)
+   because the shared cache is not mapped, so `shared_region_check_np` returned a zero base and
+   dyld dereferenced it. Next: map the shared cache (about 4.7 GB of executable mappings to
+   register with the translator).
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

@@ -1,0 +1,32 @@
+--- a/crates/stela-engine/src/blocks.rs
++++ b/crates/stela-engine/src/blocks.rs
+@@ -574,7 +574,10 @@
+                 // the caller's direct-RAM contract covers the call.
+                 unsafe { block.mapping.call_block(&mut state.registers)? }
+             };
+-            let BlockExit { next_pc, kind } = native_exit;
++            let BlockExit { next_pc, kind: raw_kind } = native_exit;
++            // RDX carries an ExitWord: low 8 bits are the kind and the next
++            // 12 are the side exit's skipped instructions.
++            let (kind, _skipped) = stela_compiler::x86_64::chain::ExitWord::split(raw_kind);
+             let exit_kind = ExitKind::try_from(kind)
+                 .map_err(|_| refuse!("invalid native block exit kind", kind))?;
+             if matches!(
+@@ -586,7 +589,7 @@
+                     | ExitKind::Return
+             ) {
+                 state.pc = GuestAddress(next_pc);
+-                outcome.last_exit = Some((next_pc, kind));
++                outcome.last_exit = Some((next_pc, raw_kind));
+                 outcome.blocks_executed += completed_blocks;
+                 continue;
+             }
+@@ -697,7 +700,7 @@
+                 None
+             };
+             state.pc = GuestAddress(next_pc);
+-            outcome.last_exit = Some((next_pc, kind));
++            outcome.last_exit = Some((next_pc, raw_kind));
+             outcome.blocks_executed += completed_blocks;
+             if let Some(boundary) = system_boundary {
+                 let instruction = boundary.instruction();
