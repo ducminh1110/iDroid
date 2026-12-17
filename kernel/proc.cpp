@@ -542,13 +542,13 @@ void stay_if_ending() {
 }
 
 #if defined(__x86_64__)
-static void (*g_exit_log_hook)(int wait_status) = nullptr;
-void set_exit_log_hook(void (*fn)(int wait_status)) { g_exit_log_hook = fn; }
+static void (*g_exit_log_hook)(int32_t pid, const char* path, int wait_status) = nullptr;
+void set_exit_log_hook(void (*fn)(int32_t pid, const char* path, int wait_status)) { g_exit_log_hook = fn; }
 #endif
 
 void on_exit(int status) {
 #if defined(__x86_64__)
-  if (g_exit_log_hook != nullptr) g_exit_log_hook(status);
+  if (g_exit_log_hook != nullptr) g_exit_log_hook(g ? self().pid : 0, g ? self().path : "", status);
 #endif
   int none = 0;
   if (!g_ending.compare_exchange_strong(none, gettid(), std::memory_order_acq_rel)) stay_if_ending();

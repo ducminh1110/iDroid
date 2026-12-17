@@ -1178,15 +1178,20 @@ void print_nearest_mapping(uint64_t addr) {
 namespace {
 bool g_dyld_run_hook_active = false;
 pid_t g_dyld_run_root_host_pid = 0;
-void dyld_run_exit_hook(int wait_status) {
+void dyld_run_exit_hook(int32_t guest_pid, const char* path, int wait_status) {
   if (!g_dyld_run_hook_active) return;
-  // Only the root guest process prints the harness's guest_exit line: forked
-  // guest children are separate host processes with their own exit status,
-  // reported to their guest parent by wait4 like the native backend.
-  if (getpid() != g_dyld_run_root_host_pid) return;
-  // Do not let the harness exit before host children forked from this root
-  // process have ended and flushed their output. A shell normally wait4s its
-  // children before exiting; this covers a root that exits first.
+  const bool root = (getpid() == g_dyld_run_root_host_pid);
+  // Every guest process logs its own end (pid, path, exit status or fatal
+  // signal). wait_status carries exit(status)<<8 from exit/reboot, or a Darwin
+  // signal number in the low byte from a fatal signal path.
+  const int sig = wait_status & 0x7f;
+  const int code = wait_status >> 8;
+  std::fprintf(diag(), "guest_process_exit: pid=%d path=\"%s\" exit=%d signal=%d raw=0x%x\n",
+               guest_pid, path ? path : "", sig ? -1 : code, sig, static_cast<unsigned>(wait_status));
+  std::fflush(diag());
+  if (!root) return;
+  // The root guest process also keeps the harness's guest_exit line and waits
+  // for host children forked from this root process so their output is flushed.
   for (;;) {
     int st = 0;
     pid_t r = waitpid(-1, &st, 0);
@@ -1197,6 +1202,7 @@ void dyld_run_exit_hook(int wait_status) {
   std::fprintf(diag(), "guest_exit: status=%d\n", wait_status >> 8);
   std::fflush(diag());
 }
+
 }  // namespace
 
 // ---- shared state between the main run loop and spawned guest threads ----
@@ -1254,6 +1260,20 @@ std::string g_thread_cache_dir;
 std::atomic<uint64_t> g_shared_blocks{0};
 uint64_t g_shared_budget = 0;
 
+// Stop the whole harness cleanly when the global translated-block budget is
+// exhausted: kill remaining guest host processes and leave with status 3
+// instead of letting a secondary thread's budget stop become a host abort.
+[[noreturn]] void harness_budget_exit(int host_tid) {
+  std::fprintf(diag(), "dyld_run_summary: blocks=%llu (block budget exhausted in thread %d)\n",
+               static_cast<unsigned long long>(g_shared_blocks.load()), host_tid);
+  std::fprintf(diag(), "harness: block budget exhausted\n");
+  std::fflush(diag());
+  int32_t pids[idroid::proc::kMaxProcs];
+  const int n = idroid::proc::host_pids(pids, idroid::proc::kMaxProcs);
+  for (int i = 0; i < n; ++i)
+    if (pids[i] > 0 && pids[i] != getpid()) kill(pids[i], SIGKILL);
+  _exit(3);
+}
 }  // namespace
 
 struct HarnessDeviceArgs {
@@ -1631,6 +1651,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   uint64_t lazy_bytes = 0;
   double lazy_ms = 0;
   bool stopped = false;
+  bool budget_stopped = false;
 
   // Execve on the translated backend: proc::exec_image has mapped the new
   // executable and dyld, rebuilt the stack, updated the process/thread state
@@ -1739,6 +1760,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
       std::fprintf(diag(), " blocks=%zu svcs=%zu error=%s\n", total_blocks, svc_total,
                   idroid_exec_last_error());
       std::fflush(diag());
+      budget_stopped = true;
       break;
     }
     {
@@ -1768,7 +1790,8 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
       std::fflush(diag());
       break;
     }
-    if (rc != IDROID_EXEC_OK) {
+    if (stop.reason == IDROID_EXEC_STOP_BUDGET) budget_stopped = true;
+    if (rc != IDROID_EXEC_OK && stop.reason != IDROID_EXEC_STOP_BUDGET) {
       uint64_t pc = 0;
       idroid_exec_get_pc(th, &pc);
       const std::vector<HostMap> maps = read_host_maps();
@@ -2223,6 +2246,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   std::fprintf(diag(), "dyld_run_summary: blocks=%zu svcs=%zu elapsed_ms=%.3f\n", total_blocks, svc_total,
               run_ms);
   std::fflush(diag());
+  if (budget_stopped) harness_budget_exit(static_cast<int>(gettid()));
   if (th != nullptr) idroid_exec_thread_destroy(th);
   if (pauth != nullptr) idroid_exec_pauth_context_destroy(pauth);
   if (rt != nullptr) idroid_exec_runtime_destroy(rt);
@@ -2373,7 +2397,7 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
       std::fprintf(diag(), "translated_thread stop=BUDGET tid=%d blocks_used=%llu\n", host_tid,
                    static_cast<unsigned long long>(used));
       std::fflush(diag());
-      break;
+      harness_budget_exit(host_tid);
     }
     {
       idroid_exec_bind_thread(th);
@@ -2401,6 +2425,12 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
     }
     rc = idroid_exec_run_with_system_and_pauth(rt, th, pauth, 0, 0, remaining, &stop);
     g_shared_blocks.fetch_add(stop.blocks_executed);
+    if (rc == IDROID_EXEC_OK && stop.reason == IDROID_EXEC_STOP_BUDGET) {
+      std::fprintf(diag(), "translated_thread stop=BUDGET tid=%d blocks_used=%llu\n", host_tid,
+                   static_cast<unsigned long long>(g_shared_blocks.load()));
+      std::fflush(diag());
+      harness_budget_exit(host_tid);
+    }
     if (rc != IDROID_EXEC_OK) {
       uint64_t pc = 0;
       idroid_exec_get_pc(th, &pc);

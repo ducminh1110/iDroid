@@ -456,6 +456,24 @@ notice.
    block budget ends the run; both are next. Self-test, probe, `echo`, `sh`, the zsh pipeline,
    `id`, `sw_vers`, `sysctl` and both build modes are unchanged; arm64 preprocessed output
    differs only in this x86-only file.
+3ab. **launchd run ends cleanly; the helper processes can be listed; the bootstrap port is
+   missing (reproduced):** the host abort at the end of a `--dyld-run` was not a teardown
+   problem: a secondary translated thread reached the block budget, the loop had no branch for
+   that reason and called `abort()`. A budget stop now prints a summary (`harness: block budget
+   exhausted`), stops the other guest processes and exits with status 3; every other stop
+   reason (a real guest crash or error) is unchanged. The harness now logs the exit of every
+   guest process (`guest_process_exit: pid path exit signal`). Measured with
+   `--dyld-run ROOT --init-devices ... --budget 120000000 --exe /sbin/launchd`: exit status 3
+   after about two minutes; 42 guest processes exited, none by a signal; 16 with status 0,
+   25 with status 1 (24 forked children of `/usr/libexec/dirhelper` and
+   `/usr/libexec/sysstatuscheck`) and `/usr/libexec/prng_seedctl` with status 12; two helpers
+   (`auearlyboot`, `aidearlyboot`) were still running at the end (counts vary a little from run
+   to run: an agent run with trace logging counted 17 and 25). The first child to fail,
+   `dirhelper`, called `chroot` and got ENOSYS: the portable syscall table has no handler, so
+   this is shared code and was not changed. The main open problem: every child's
+   `task_get_special_port(TASK_BOOTSTRAP_PORT)` returns the null port name and no bootstrap
+   check-in answer from launchd was seen, so no Mach service of macOS can be looked up yet.
+   Next: find out why the bootstrap port is null in the translated processes.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

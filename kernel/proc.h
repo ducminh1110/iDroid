@@ -48,7 +48,7 @@ bool translated_exec_take(uint64_t* entry, uint64_t* sp, uint64_t* exe_mh, uint6
 void on_exit(int status);
 #if defined(__x86_64__)
 // x86_64 harness hook to print the guest's exit status before _exit().
-void set_exit_log_hook(void (*fn)(int wait_status));
+void set_exit_log_hook(void (*fn)(int32_t pid, const char* path, int wait_status));
 #endif
 // Does not return on a thread of a process that another of its threads is ending.
 void stay_if_ending();
