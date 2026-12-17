@@ -425,6 +425,21 @@ notice.
    Not done: stops 4 to 10 were not reached; whether the native arm64 backend gets past the same
    ignition step by another path was not checked; the harness does not call the device
    initialisers that `main.cpp` calls before the first exec.
+3z. **Why the launchd stop is probably a harness gap, not a missing `kern.bootuuid` (analysis,
+   one change deliberately NOT merged):** agent L2 read the native source and found that native
+   provides no `kern.bootuuid`, no boot-group directory under `/System/Volumes/Preboot` and no
+   `/dev/console` handling either, yet the native macOS in Docker does get past launchd's ignition
+   step (the native log shows `libignition: preboot: ignition failed: 2` and launchd goes on).
+   So the same root cannot be what makes the translated run reboot. What the harness lacks is what
+   `kernel/main.cpp` does before the first exec: `iokit::init_panel_power()`, `battery::init()`,
+   `sensors::init()`, `wifi::init()`, `iokit::init()`, `iokit::init_input()`,
+   `gpu::write_corevideo_alignment()`, the signal handlers and the seccomp filter. launchd's
+   ignition reads the boot information from the IO registry, so a run without `iokit::init()` is
+   not comparable. L2's patch that makes `kern.bootuuid` return a random per-boot UUID (shared
+   code, reproduced on the translated backend: the oid read succeeds, launchd then looks for
+   `Preboot/<uuid>` and fails there) was not merged: on native the oid reads ENOENT today and
+   launchd continues, and a value could push native launchd onto the failing branch, which would
+   risk the working macOS guest. Next: give the harness the same initialisation as `main()`.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
