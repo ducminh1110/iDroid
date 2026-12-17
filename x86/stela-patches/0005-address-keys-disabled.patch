@@ -1,0 +1,129 @@
+--- a/crates/stela-engine/src/pauth.rs
++++ b/crates/stela-engine/src/pauth.rs
+@@ -70,6 +70,11 @@
+     pub fn from_words(ia: [u64; 2], ib: [u64; 2], da: [u64; 2], db: [u64; 2]) -> Self {
+         Self::from_optional_words([Some(ia), Some(ib), Some(da), Some(db)])
+     }
++    /// A key set with no keys. Paired with [`Context::with_address_keys_disabled`]
++    /// it models a process whose address-authentication keys are turned off.
++    pub fn disabled() -> Self {
++        Self::from_optional_words([None; 4])
++    }
+     /// Build a key set where absent keys stay absent rather than zero.
+     pub(crate) fn from_optional_words(words: [Option<[u64; 2]>; 4]) -> Self {
+         Self {
+@@ -98,6 +103,9 @@
+     keyed: bool,
+     /// The regime's layouts worked out ahead ([`Self::with_layouts`]).
+     layouts: Option<Layouts>,
++    /// Address-authentication keys disabled: PAC/AUT/XPAC are no-ops and
++    /// authenticated branches/returns/loads take their plain forms.
++    address_keys_disabled: bool,
+ }
+ 
+ /// Every PAC layout of one translation regime, by domain, by signing or
+@@ -240,9 +248,22 @@
+             regime: None,
+             keyed: false,
+             layouts: None,
++            address_keys_disabled: false,
+         }
+     }
+ 
++    /// Model a regime with the four address-authentication keys disabled, as
++    /// the native backend has them: on a PAuth host `signals.cpp` turns the
++    /// keys off (`PR_PAC_SET_ENABLED_KEYS`, mask 0xf, enable 0), and on a host
++    /// without PAuth `isa_compat.cpp` emulates the instructions as plain forms.
++    pub fn with_address_keys_disabled(mut self) -> Self {
++        self.address_keys_disabled = true;
++        self
++    }
++    pub fn address_keys_disabled(&self) -> bool {
++        self.address_keys_disabled
++    }
++
+     /// Lay PAC fields out for the EL1&0 regime this TCR_EL1 describes, as
+     /// the system-mode engine requires, instead of the fixed process profile.
+     pub fn with_translation_regime(mut self, tcr: u64) -> Self {
+@@ -302,7 +323,7 @@
+         }
+     }
+     pub fn has_key(&self, key: Key) -> bool {
+-        self.keys.words[key.index()].is_some()
++        self.address_keys_disabled || self.keys.words[key.index()].is_some()
+     }
+ 
+     /// InsertPAC with the process's VA47 controls (`PROCESS_TCR`): instruction
+@@ -312,6 +333,9 @@
+     /// PAC bit62 (instruction) or54 (data), following June2026 Arm ASL, rather
+     /// than the older Unicorn invalid-extension behavior. Enhanced profiles XOR the PAC field.
+     pub fn sign(&self, key: Key, pointer: u64, modifier: u64) -> Result<u64, AuthenticationError> {
++        if self.address_keys_disabled {
++            return Ok(pointer);
++        }
+         Ok(self.sign_with(key, self.keys.get(key)?, pointer, modifier))
+     }
+ 
+@@ -367,6 +391,12 @@
+         modifier: u64,
+         combined: bool,
+     ) -> Result<AuthResult, AuthenticationError> {
++        if self.address_keys_disabled {
++            return Ok(AuthResult {
++                pointer,
++                authenticated: true,
++            });
++        }
+         let result = self
+             .authenticate_with(key, self.keys.get(key)?, pointer, modifier, combined)
+             .map_err(|failure| AuthenticationError::Failure { code: failure.code })?;
+@@ -424,6 +454,9 @@
+     /// even when that domain's cryptographic key was not provided.
+     #[inline]
+     pub fn strip(&self, key: Key, pointer: u64) -> u64 {
++        if self.address_keys_disabled {
++            return pointer;
++        }
+         policy::authentication_input(self.layout(key_domain(key), pointer, false), pointer)
+     }
+ 
+--- a/crates/stela-engine/src/pauth/tests.rs
++++ b/crates/stela-engine/src/pauth/tests.rs
+@@ -633,6 +633,37 @@
+     Ok(())
+ }
+ #[test]
++fn disabled_address_keys_make_pac_auth_and_xpac_plain_forms() -> Result<()> {
++    let context = Context::new(73, Keys::disabled()).with_address_keys_disabled();
++    assert!(context.address_keys_disabled());
++    assert!(!context.has_generic_key());
++    let pointer = 0x1_804d_472c_u64;
++    for key in [Key::Ia, Key::Ib, Key::Da, Key::Db] {
++        assert!(context.has_key(key));
++        assert_eq!(context.sign(key, pointer, 0x1000)?, pointer);
++        let expected = AuthResult {
++            pointer,
++            authenticated: true,
++        };
++        assert_eq!(context.authenticate(key, pointer, 0x1000)?, expected);
++        assert_eq!(
++            context.authenticate_operation(key, pointer, 0x1000, true)?,
++            expected
++        );
++        assert_eq!(context.strip(key, pointer), pointer);
++    }
++    assert_eq!(context.sign_ib(pointer, 0)?, pointer);
++    assert_eq!(
++        context.authenticate_ib(pointer, 0)?,
++        AuthResult {
++            pointer,
++            authenticated: true
++        }
++    );
++    Ok(())
++}
++
++#[test]
+ fn generic_key_is_independent_and_pacga_zeros_its_lower_half() -> Result<()> {
+     let key = [0x1122334455667788, 0x99aabbccddeeff00];
+     let context = Context::new(73, all_keys().with_generic_words(key));

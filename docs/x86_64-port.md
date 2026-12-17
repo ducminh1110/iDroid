@@ -259,6 +259,23 @@ notice.
    fixed test keys. Next: find out whether the pointer was signed by the cache build or by the
    kernel at map time (`reserve_pacga_regions`, the dynamic region) and give the translated
    backend the same keys and signing the native run has.
+3n. **Pointer-authentication model fixed, 301 system calls (reproduced; the agent timed out, so the code
+   was audited from its working tree):** the stop of 3m was a `blraaz x8` in dyld itself (not in
+   the cache) whose target, an unsigned pointer, failed authentication with the fixed test keys.
+   The native design never authenticates addresses: `fwprep` rewrites the cache's executable
+   mappings to plain forms (`tools/fwprep/cache.go` `plainPauth`), and `kernel/isa_compat.cpp`
+   (`address_pac`) does the same on SIGILL for code outside the cache (PAC and AUT become NOPs,
+   authenticated branches, returns and loads become plain ones). Stela patch 0005 adds
+   `Context::with_address_keys_disabled` (with `Keys::disabled`) with exactly those semantics and
+   the translated runtime now uses it (the generic key stays). With it `--dyld-run` runs 388323
+   blocks and answers 301 system calls through `trap::dispatch` in 2.2 s and 69 MB resident:
+   mostly `stat64` (131) and `_kernelrpc_mach_vm_protect_trap` (46), plus `openat`, `open`,
+   `close`, `fcntl`, `dup`, `sysctl`, `__mac_syscall`, `shm_open`, `mach_msg2_trap`,
+   `bsdthread_register`, `getentropy`, `mach_port_construct`. It then stops on a guest
+   `brk #0xb001` at `0x18555a4f4` (software breakpoint in the shared cache, called from
+   `0x185552cbc`): a deliberate crash of the guest, not a translator failure. Next: find which
+   libsystem/dyld check that is and which of its inputs came from a kernel answer that differs
+   from the native run (compare the trap log with a native arm64 run of the same root).
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

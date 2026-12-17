@@ -850,6 +850,31 @@ pub extern "C" fn idroid_exec_pauth_context_create(
     })
 }
 
+/// Create a PA context with the four address-authentication keys disabled,
+/// matching the native backend when PA keys are off (`kernel/signals.cpp`) or
+/// the host has no PAuth and `kernel/isa_compat.cpp` emulates the plain forms.
+/// PAC/AUT/XPAC are no-ops; authenticated branches, returns and loads take
+/// their unauthenticated forms and never poison the target.
+#[unsafe(no_mangle)]
+pub extern "C" fn idroid_exec_pauth_context_create_disabled(
+    address_space: u64,
+    out_context: *mut *mut IdroidExecPauthContext,
+) -> i32 {
+    ffi(|| {
+        if out_context.is_null() {
+            return invalid("out_context is null");
+        }
+        // SAFETY: out_context was checked non-null and points to caller storage.
+        unsafe { *out_context = ptr::null_mut() };
+        let context = PauthContext::new(address_space, PauthKeys::disabled())
+            .with_address_keys_disabled();
+        let handle = Box::new(IdroidExecPauthContext { context });
+        // SAFETY: handle is a fresh heap allocation whose ownership moves to the caller.
+        unsafe { *out_context = Box::into_raw(handle) };
+        IDROID_EXEC_OK
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn idroid_exec_pauth_context_destroy(context: *mut IdroidExecPauthContext) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -1249,6 +1274,26 @@ pub extern "C" fn idroid_exec_run_with_system(
                     instruction.instruction_pc.0
                 ));
             }
+            StopReason::PointerAuthenticationPoisonedBranch {
+                instruction,
+                poisoned_target,
+            }
+            | StopReason::PointerAuthenticationPoisonedReturn {
+                instruction,
+                poisoned_target,
+            } => {
+                *out = IdroidExecStop {
+                    reason: IDROID_EXEC_STOP_OTHER,
+                    trapping_pc: instruction.instruction_pc.0,
+                    exception_return_pc: poisoned_target.0,
+                    blocks_executed: blocks as u64,
+                    ..IdroidExecStop::default()
+                };
+                set_last_error(&format!(
+                    "unhandled stop reason: poisoned authenticated transfer at pc={:#x} target={:#x}",
+                    instruction.instruction_pc.0, poisoned_target.0
+                ));
+            }
             other => {
                 fill_stop(out, IDROID_EXEC_STOP_OTHER, th.state.pc.0, blocks);
                 set_last_error(&format!("unhandled stop reason: {other:?}"));
@@ -1405,6 +1450,26 @@ pub extern "C" fn idroid_exec_run_with_system_and_pauth(
                 set_last_error(&format!(
                     "pointer-authentication unsupported at pc={:#x}: {detail}",
                     instruction.instruction_pc.0
+                ));
+            }
+            StopReason::PointerAuthenticationPoisonedBranch {
+                instruction,
+                poisoned_target,
+            }
+            | StopReason::PointerAuthenticationPoisonedReturn {
+                instruction,
+                poisoned_target,
+            } => {
+                *out = IdroidExecStop {
+                    reason: IDROID_EXEC_STOP_OTHER,
+                    trapping_pc: instruction.instruction_pc.0,
+                    exception_return_pc: poisoned_target.0,
+                    blocks_executed: blocks as u64,
+                    ..IdroidExecStop::default()
+                };
+                set_last_error(&format!(
+                    "unhandled stop reason: poisoned authenticated transfer at pc={:#x} target={:#x}",
+                    instruction.instruction_pc.0, poisoned_target.0
                 ));
             }
             other => {

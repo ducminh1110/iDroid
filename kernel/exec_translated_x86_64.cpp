@@ -1216,14 +1216,22 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
               static_cast<unsigned long long>(rss_after));
   std::fflush(stdout);
 
+  // The cache and the arm64e system are prepared for a host without pointer
+  // authentication: fwprep applies slide info with no signatures and rewrites
+  // the cache's PAC instructions to plain forms (tools/fwprep/cache.go), and
+  // the native backend either disables the address keys (signals.cpp) or
+  // emulates the remaining instructions as plain forms (isa_compat.cpp).
+  // Model the same keys-off regime for translated code; the fixed test keys
+  // are still used by --exec-selftest's PA check cases.
   IdroidExecPauthContext* pauth = nullptr;
-  rc = idroid_exec_pauth_context_create(IDROID_EXEC_ADDRESS_SPACE, kTestPauthKeys, &pauth);
+  rc = idroid_exec_pauth_context_create_disabled(IDROID_EXEC_ADDRESS_SPACE, &pauth);
   if (rc != IDROID_EXEC_OK || pauth == nullptr) {
-    std::fprintf(stderr, "dyld run: PA context create failed: rc=%d (%s)\n", rc,
+    std::fprintf(stderr, "dyld run: disabled PA context create failed: rc=%d (%s)\n", rc,
                  idroid_exec_last_error());
     idroid_exec_runtime_destroy(rt);
     return 1;
   }
+  std::printf("pauth_model: address-keys-disabled (native keys-off/isa_compat semantics)\n");
   IdroidExecThread* th = nullptr;
   rc = idroid_exec_thread_create(&th);
   if (rc != IDROID_EXEC_OK || th == nullptr) {
@@ -1459,10 +1467,32 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
     {
       uint64_t rx[31] = {};
       for (int r = 0; r < 31; ++r) idroid_exec_get_x(th, static_cast<uint32_t>(r), &rx[r]);
-      std::printf("stop_regs: x8=0x%llx x20=0x%llx x21=0x%llx x22=0x%llx x23=0x%llx x29=0x%llx\n",
-                  static_cast<unsigned long long>(rx[8]), static_cast<unsigned long long>(rx[20]),
-                  static_cast<unsigned long long>(rx[21]), static_cast<unsigned long long>(rx[22]),
-                  static_cast<unsigned long long>(rx[23]), static_cast<unsigned long long>(rx[29]));
+      std::printf("stop_regs:");
+      for (int r = 0; r < 31; ++r)
+        std::printf(" x%d=0x%llx", r, static_cast<unsigned long long>(rx[r]));
+      std::printf("\n");
+      {
+        uint64_t ipc = stop.trapping_pc;
+        uint32_t iw[7] = {};
+        int nw = 0;
+        for (int k = -3; k <= 3; ++k) {
+          const uint64_t a = ipc + static_cast<uint64_t>(k * 4);
+          if (a < 4 || !safe_read_guest_word(maps, a, &iw[k + 3])) continue;
+          ++nw;
+        }
+        if (nw > 0) {
+          std::printf("stop_ipc_words: pc=0x%llx", static_cast<unsigned long long>(ipc));
+          for (int k = -3; k <= 3; ++k)
+            if (safe_read_guest_word(maps, ipc + static_cast<uint64_t>(k * 4), &iw[k + 3]))
+              std::printf(" [%+d]=0x%08x", k * 4, iw[k + 3]);
+          std::printf("\n");
+        }
+        const uint64_t retpc = stop.exception_return_pc;
+        uint32_t rw = 0;
+        if (retpc != 0 && safe_read_guest_word(maps, retpc, &rw))
+          std::printf("stop_poisoned_target_words: pc=0x%llx word0=0x%08x\n",
+                      static_cast<unsigned long long>(retpc), rw);
+      }
       uint32_t w = 0;
       uint64_t q = 0;
       const uint64_t a20 = rx[20] + 16;

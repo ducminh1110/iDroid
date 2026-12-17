@@ -148,6 +148,11 @@ int idroid_exec_run_with_system(IdroidExecRuntime* runtime, IdroidExecThread* th
 // The shim never substitutes host randomness for missing keys.
 int idroid_exec_pauth_context_create(uint64_t address_space, const uint64_t* key_words,
                                      IdroidExecPauthContext** out_context);
+// Create a PAuth context with the address-authentication keys disabled: the
+// translated backend models the native keys-off/no-PAuth emulation (PAC/AUT
+// are no-ops; authenticated branches, returns and loads are plain forms).
+int idroid_exec_pauth_context_create_disabled(uint64_t address_space,
+                                              IdroidExecPauthContext** out_context);
 void idroid_exec_pauth_context_destroy(IdroidExecPauthContext* context);
 
 // Same run contract as idroid_exec_run_with_system, but also supplies the
