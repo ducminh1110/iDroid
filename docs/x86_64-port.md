@@ -216,6 +216,19 @@ notice.
    shared cache cannot be mapped yet because `loader::reset_and_map_shared_cache` reaches the
    aborting x86 stub `isa_compat::forget_all`, so the run goes without it; its 82 executable
    mappings total about 4.7 GB, which the shim's code registration would copy at least once.
+3k. **Cause of the 3j stop found and fixed (Stela patch 0002):** `x86/stela-patches/0002-source-map-offset.patch`
+   (5 lines, `stela-compiler/src/x86_64/block.rs`) resets the first source-map row of a
+   system-profile block to native offset 0: the pinned-register live-in loads are emitted
+   before the first row, so the compiler wrote offset 4 while the engine's validation requires
+   0 when a block has no memory requirements. Experiments (agent R, the cache and profile
+   were ruled out; reverting the 0001 pinned-entry hunk does not remove it): a fresh cache
+   directory fails identically, the profile is part of the cache key, the probe never writes
+   the cache, and reverting only the 0001 `aot.rs` hunk makes the run fault earlier. With 0001
+   and 0002 applied, `--dyld-run` gets past `0x104030384` and stops at
+   `FAULT signal=11 address=0xfffffc091 guest_pc=0x1040802e0`, which is inside the guest
+   commpage (`vm::kCommpage = 0xFFFFFC000`): the commpage that `proc::exec_image` installs
+   (`commpage::install()`) is not installed by `--dyld-run` yet. Next: install it. Still 0
+   SVCs. New x86-only options `--cache-dir DIR` and `--features MASK`.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

@@ -1,3 +1,5 @@
 SPDX-License-Identifier: GPL-2.0-or-later
-These patches are against GPL-2.0-or-later Stela-Mods code; apply them to ../stela-mods before configuring CMake: (cd ../stela-mods && patch -p1 < ../src/x86/stela-patches/0001-pa-plus-system.patch).
+These patches are against GPL-2.0-or-later Stela-Mods code; apply them in order to ../stela-mods before configuring CMake: (cd ../stela-mods && patch -p1 < ../src/x86/stela-patches/0001-pa-plus-system.patch && patch -p1 < ../src/x86/stela-patches/0002-source-map-offset.patch).
+0001 maps FULL_SYSTEM native blocks through Stela's pinned wrapper and adds a combined PA+System run entry point.
+0002 makes the first source-map row of an emitted block start at native offset 0, covering a pinned span's live-in loads that are emitted before the first guest instruction.
 CMake -DIDROID_X86_TRANSLATOR=ON applies no Stela patches automatically and fails in cargo if the patched API is missing.

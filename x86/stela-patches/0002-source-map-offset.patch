@@ -1,0 +1,16 @@
+diff --git a/crates/stela-compiler/src/x86_64/block.rs b/crates/stela-compiler/src/x86_64/block.rs
+index 4f7f450..7d8d4b2 100644
+--- a/crates/stela-compiler/src/x86_64/block.rs
++++ b/crates/stela-compiler/src/x86_64/block.rs
+@@ -1918,6 +1918,11 @@ fn emit_selected(
+     // After the terminal, whose direct exits end the code before them.
+     let instructions_run = block.source_map.len();
+     debug_assert_eq!(instructions_run, source_rows);
++    // A pinned span's live-in loads are emitted before the first row; they
++    // belong to the first guest instruction, as other prologues do.
++    if let Some((_, first)) = block.source_map.first_mut() {
++        *first = 0;
++    }
+     for (jump, target, run) in side_exits {
+         let mut asm = code.asm();
+         asm.bind(jump);

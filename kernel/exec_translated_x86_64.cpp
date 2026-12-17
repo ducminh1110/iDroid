@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -696,7 +697,8 @@ const char* feature_names(uint32_t mask, char* buffer, size_t size) {
   return buffer;
 }
 
-int run_dyld_probe(const char* root, size_t budget) {
+int run_dyld_probe(const char* root, size_t budget, const char* block_cache_dir,
+                    uint32_t features) {
   const auto probe_start = std::chrono::steady_clock::now();
   idroid::log_init();
   idroid::path::set_root(root);
@@ -745,16 +747,15 @@ int run_dyld_probe(const char* root, size_t budget) {
               static_cast<unsigned long long>(idroid::vm::kPage), tramp_refs);
 
   IdroidExecRuntime* rt = nullptr;
-  constexpr uint32_t kProbeFeatures = IDROID_EXEC_FEATURE_SYSTEM_MODE;
-  int rc = idroid_exec_runtime_create_with_features(nullptr, kProbeFeatures, &rt);
+  int rc = idroid_exec_runtime_create_with_features(block_cache_dir, features, &rt);
   if (rc != IDROID_EXEC_OK || rt == nullptr) {
     std::fprintf(stderr, "dyld probe: runtime create failed: rc=%d (%s)\n", rc,
                  idroid_exec_last_error());
     return 1;
   }
   char names[256];
-  std::printf("translator_features: 0x%x (%s)\n", kProbeFeatures,
-              feature_names(kProbeFeatures, names, sizeof names));
+  std::printf("translator_features: 0x%x (%s)\n", features,
+              feature_names(features, names, sizeof names));
   int registered = 0;
   for (const DyldSegment& s : segments) {
     if (!(s.initprot & 4) || !s.filesize) continue;
@@ -986,7 +987,7 @@ void print_nearest_mapping(uint64_t addr) {
   std::fflush(stdout);
 }
 
-int run_dyld_run(const char* root, size_t budget, bool log_trap) {
+int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* block_cache_dir) {
   const auto run_start = std::chrono::steady_clock::now();
   idroid::log_init();
   if (log_trap) {
@@ -1097,7 +1098,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap) {
               n_exe, n_tramp, n_cache);
 
   IdroidExecRuntime* rt = nullptr;
-  int rc = idroid_exec_runtime_create_with_features(nullptr, IDROID_EXEC_FEATURE_SYSTEM_MODE, &rt);
+  int rc = idroid_exec_runtime_create_with_features(block_cache_dir, IDROID_EXEC_FEATURE_SYSTEM_MODE, &rt);
   if (rc != IDROID_EXEC_OK || rt == nullptr) {
     std::fprintf(stderr, "dyld run: runtime create failed: rc=%d (%s)\n", rc,
                  idroid_exec_last_error());
@@ -1315,6 +1316,8 @@ int idroid_exec_selftest_main(int argc, char** argv) {
   const char* probe_root = nullptr;
   const char* run_root = nullptr;
   bool log_trap = false;
+  const char* cache_dir = nullptr;
+  uint32_t probe_features = IDROID_EXEC_FEATURE_SYSTEM_MODE;
   size_t dyld_budget = 5000;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--exec-selftest") == 0) {
@@ -1347,10 +1350,28 @@ int idroid_exec_selftest_main(int argc, char** argv) {
         return 2;
       }
       ++i;
+    } else if (std::strcmp(argv[i], "--cache-dir") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        std::fprintf(stderr, "ikernel: --cache-dir needs a directory path\n");
+        return 2;
+      }
+      cache_dir = argv[++i];
+    } else if (std::strcmp(argv[i], "--features") == 0) {
+      if (i + 1 >= argc) {
+        std::fprintf(stderr, "ikernel: --features needs a feature mask\n");
+        return 2;
+      }
+      char* end = nullptr;
+      const unsigned long mask = std::strtoul(argv[++i], &end, 0);
+      if (end == argv[i] || *end != '\0' || mask > 0xfffffffful) {
+        std::fprintf(stderr, "ikernel: invalid --features mask\n");
+        return 2;
+      }
+      probe_features = static_cast<uint32_t>(mask);
     }
   }
-  if (run_root != nullptr) return run_dyld_run(run_root, dyld_budget, log_trap);
-  if (probe_root != nullptr) return run_dyld_probe(probe_root, dyld_budget);
+  if (run_root != nullptr) return run_dyld_run(run_root, dyld_budget, log_trap, cache_dir);
+  if (probe_root != nullptr) return run_dyld_probe(probe_root, dyld_budget, cache_dir, probe_features);
   if (!requested) return -1;
 
   IdroidExecRuntime* rt = nullptr;
