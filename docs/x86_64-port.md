@@ -440,6 +440,22 @@ notice.
    `Preboot/<uuid>` and fails there) was not merged: on native the oid reads ENOENT today and
    launchd continues, and a value could push native launchd onto the failing branch, which would
    risk the working macOS guest. Next: give the harness the same initialisation as `main()`.
+3aa. **launchd keeps running and starts its helpers (reproduced; both parts are needed):** the
+   harness got `--init-devices` (the device and registry initialisation `main()` does before the
+   first exec; the seccomp filter and the native signal handlers are left out on purpose: the
+   filter traps by host address range and the translated backend installs its own signal
+   handlers), and an `exec` on a secondary translated thread (launchd spawns its helpers from a
+   worker thread) now restarts the translator runtime for the new image instead of aborting.
+   Measured with `--dyld-run ROOT [--init-devices ...] --budget 40000000 --exe /sbin/launchd`:
+   without `--init-devices` launchd still ends with `reboot(0xc00)` (exit 82, one `posix_spawn`);
+   with it there is no `reboot`, launchd issues 24 `posix_spawn` calls and 22 children run
+   translated code (`/sbin/mount`, `init_data_protection`, `usermanagerd`, `xpcroleaccountd`,
+   `tzinit`, ... by path), until the block budget ends the run. The earlier ignition error
+   (`ignite() returned 2`) is still printed, as on native. Not known: whether the children exit
+   cleanly (only pid 1's exit is logged), and why the host process aborts (exit 134) when the
+   block budget ends the run; both are next. Self-test, probe, `echo`, `sh`, the zsh pipeline,
+   `id`, `sw_vers`, `sysctl` and both build modes are unchanged; arm64 preprocessed output
+   differs only in this x86-only file.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

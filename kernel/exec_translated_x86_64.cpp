@@ -29,8 +29,17 @@
 #include <sys/wait.h>
 #include <sys/random.h>
 
+#include "battery.h"
 #include "commpage.h"
+#include "cpu_topo.h"
+#include "darwin.h"
+#include "fileport.h"
+#include "gpu.h"
+#include "hostlink.h"
 #include "idroid_exec.h"
+#include "identity.h"
+#include "iokit.h"
+#include "sensors.h"
 #include "ipc.h"
 #include "iosurface.h"
 #include "loader.h"
@@ -41,8 +50,10 @@
 #include "proc.h"
 #include "shm.h"
 #include "signals.h"
+#include "torch.h"
 #include "trap.h"
 #include "vm.h"
+#include "wifi.h"
 
 namespace idroid {
 extern char g_exe_path[1024];
@@ -1245,18 +1256,29 @@ uint64_t g_shared_budget = 0;
 
 }  // namespace
 
+struct HarnessDeviceArgs {
+  bool init_devices = false;
+  const char* panel = nullptr;
+  int panel_port = -1;   // -1: keep hostlink's default (27042)
+  int refresh_hz = 0;    // 0: keep hostlink's default (60)
+  int touch_rotate = -1;
+  const char* serial = nullptr;
+  const char* gpu_host = nullptr;
+  const char* gpu_record = nullptr;
+};
+
 int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* block_cache_dir,
-                 const char* exe_arg, int guest_argc, char** guest_argv) {
+                 const char* exe_arg, int guest_argc, char** guest_argv,
+                 const HarnessDeviceArgs& dev = HarnessDeviceArgs()) {
   const auto run_start = std::chrono::steady_clock::now();
   idroid::log_init();
   // The guest (launchd as pid 1) points its fd 0-2 at /dev/null; keep the
-  // harness's own diagnostics on a separate descriptor so the log survives.
+  // harness's own diagnostics on the kernel log descriptor (kLogFd, a dup of
+  // host stderr that guest dup2/close and CLOEXEC_DEFAULT do not touch) so the
+  // log survives in the parent and in spawned children.
   {
-    const int saved = fcntl(2, F_DUPFD_CLOEXEC, 1001);
-    if (saved >= 0) {
-      g_diag_file = fdopen(saved, "w");
-      if (g_diag_file) setvbuf(g_diag_file, nullptr, _IONBF, 0);
-    }
+    g_diag_file = fdopen(idroid::kLogFd, "w");
+    if (g_diag_file) setvbuf(g_diag_file, nullptr, _IONBF, 0);
   }
   g_dyld_run_hook_active = true;
   g_dyld_run_root_host_pid = getpid();
@@ -1269,17 +1291,80 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   }
   idroid::path::set_root(root);
   // The portable kernel state that main.cpp initialises before proc::exec_image
-  // (kernel/main.cpp:279-303), without the parts that spawn host threads.
+  // (kernel/main.cpp:278-310), without the parts that spawn host threads.
+  // --init-devices adds the device/registry initialisation native main() does
+  // before the first exec; the default keeps the older harness scope so the
+  // echo/sh/zsh/id/sw_vers/sysctl runs are unchanged.
+  if (dev.init_devices) {
+    idroid::darwin::g_macos_ssv = idroid::identity::mac();
+    if (dev.panel) {
+      unsigned pw = 0, ph = 0, ppi = 0;
+      const int n = std::sscanf(dev.panel, "%ux%u@%u", &pw, &ph, &ppi);
+      if (n >= 2 && pw >= 320 && pw <= 4096 && ph >= 320 && ph <= 4096) {
+        idroid::iokit::g_panel_width = pw;
+        idroid::iokit::g_panel_height = ph;
+        if (n == 3 && ppi >= 120 && ppi <= 1000) idroid::iokit::g_panel_ppi = ppi;
+      }
+    }
+    if (dev.panel_port >= 0) idroid::hostlink::g_port = dev.panel_port;
+    if (dev.refresh_hz >= 10 && dev.refresh_hz <= 240) {
+      idroid::hostlink::g_refresh_hz = dev.refresh_hz;
+      static char beat[40];
+      std::snprintf(beat, sizeof beat, "CA_HEARTBEAT_RATE=%d", dev.refresh_hz);
+      idroid::proc::g_panel_env = beat;
+    }
+    if (dev.touch_rotate == 0 || dev.touch_rotate == 90 || dev.touch_rotate == 180 ||
+        dev.touch_rotate == 270)
+      idroid::iokit::g_touch_rotate = dev.touch_rotate;
+    if (dev.serial) idroid::iokit::set_serial(dev.serial);
+    const auto& id = idroid::identity::get();
+    std::fprintf(diag(),
+                 "init_devices: mac_ssv=%d machine=%s panel=%ux%u@%u rotate=%d port=%d refresh=%d\n",
+                 idroid::darwin::g_macos_ssv ? 1 : 0, id.machine,
+                 idroid::iokit::g_panel_width ? idroid::iokit::g_panel_width : id.panel_width,
+                 idroid::iokit::g_panel_height ? idroid::iokit::g_panel_height : id.panel_height,
+                 idroid::iokit::g_panel_ppi ? idroid::iokit::g_panel_ppi : id.panel_ppi,
+                 idroid::iokit::g_touch_rotate, idroid::hostlink::g_port,
+                 idroid::hostlink::g_refresh_hz);
+    std::fflush(diag());
+  }
   idroid::shm::init();
   idroid::trap::init_status_lock();
   idroid::trap::init_ino_cache();
+  if (dev.init_devices) {
+    idroid::cpu_topo::init();
+    idroid::iokit::init_panel_power();
+    idroid::battery::init();
+    idroid::sensors::init();
+    idroid::wifi::init();
+    idroid::iokit::init();
+    idroid::torch::init();
+  }
   // main.cpp:296-300 starts launchd as pid 1 and every other first program
   // as pid 100; launchd refuses to run with any other pid.
   const int first_pid = (exe_arg != nullptr && std::strcmp(exe_arg, "/sbin/launchd") == 0) ? 1 : 100;
   idroid::ipc::init(first_pid);
   idroid::proc::init_first(first_pid);
+  if (dev.init_devices) idroid::fileport::init();
   idroid::memobj::init();
   idroid::iosurface::init();
+  if (dev.init_devices) {
+    idroid::iokit::init_input();
+    if (dev.gpu_host ? !idroid::gpu::use_host(dev.gpu_host)
+                     : dev.gpu_record && !idroid::gpu::use_record(dev.gpu_record)) {
+      std::fprintf(diag(), "dyld run: GPU device setup failed (degrading without a GPU)\n");
+      std::fflush(diag());
+    }
+    if (first_pid == 1) idroid::gpu::write_corevideo_alignment();
+    // Omitted on the translated backend: install_signal_handlers() installs the native
+    // arm64 idroid_signal_entry/isa_compat handlers that are not built for x86_64 (their
+    // stubs abort); guest signals are installed per guest sigaction by
+    // signals_state_x86_64.cpp (translated_host_signal_handler) and the harness installs
+    // dyld_fault_handler for SIGSEGV/SIGBUS below. install_seccomp() must not be called:
+    // its filter traps syscalls whose pc is in the guest address range, but translated
+    // guest code executes host x86_64 text, so the filter would not distinguish guest
+    // syscalls and its x86_64 stub aborts.
+  }
   idroid::vm::reserve_all();
 
   // The native backend gives the guest's PACGA (generic key) instructions a
@@ -1870,6 +1955,9 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
             }
             std::fprintf(diag(), "\"\n");
           }
+        } else if (is("posix_spawn")) {
+          if (guest_cstr(maps, xv[1], s, sizeof s))
+            std::fprintf(diag(), "svc #%zu args: path=\"%s\"\n", svc_total, s);
         } else if (is("abort_with_payload") || is("terminate_with_payload")) {
           const bool abort_call = is("abort_with_payload");
           if (guest_cstr(maps, xv[abort_call ? 4 : 5], s, sizeof s))
@@ -2327,10 +2415,25 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
       const char* name = classify_svc(xv, x16, kind, &number);
       std::fprintf(diag(),
                    "translated_thread svc: tid=%d x16=0x%llx number=%lld name=%s pc=0x%llx "
-                   "blocks=%llu\n",
+                   "blocks=%llu",
                    host_tid, static_cast<unsigned long long>(x16), number, name,
                    static_cast<unsigned long long>(stop.trapping_pc),
                    static_cast<unsigned long long>(stop.blocks_executed));
+      if (std::strcmp(name, "posix_spawn") == 0) {
+        const std::vector<HostMap> maps = read_host_maps();
+        uint64_t x1 = 0;
+        idroid_exec_get_x(th, 1, &x1);
+        char spath[512];
+        if (guest_cstr(maps, x1, spath, sizeof spath))
+          std::fprintf(diag(), " path=\"%s\"", spath);
+      } else if (std::strcmp(name, "reboot") == 0) {
+        uint64_t x1 = 0;
+        idroid_exec_get_x(th, 1, &x1);
+        std::fprintf(diag(), " x0=0x%llx x1=0x%llx",
+                     static_cast<unsigned long long>(xv[0]),
+                     static_cast<unsigned long long>(x1));
+      }
+      std::fprintf(diag(), "\n");
       std::fflush(diag());
       idroid_exec_set_pc(th, stop.exception_return_pc);
       idroid_exec_bind_thread(th);
@@ -2358,12 +2461,118 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
       }
       uint64_t exec_entry = 0, exec_sp = 0, exec_exe_mh = 0, exec_dyld_mh = 0;
       if (idroid::proc::translated_exec_take(&exec_entry, &exec_sp, &exec_exe_mh, &exec_dyld_mh)) {
+        // posix_spawn/execve in a secondary translated thread (and its forked child
+        // process): proc::exec_image has mapped the new image and dyld and recorded
+        // the entry. Replace this thread's translator runtime with the new image,
+        // as the main run loop's restart_after_exec does for pid-level execs.
         std::fprintf(diag(),
-                     "translated_thread stop=ERROR tid=%d error=execve on a secondary translated "
-                     "thread is not implemented\n",
-                     host_tid);
+                     "translated_thread: exec tid=%d entry=0x%llx sp=0x%llx exe_mh=0x%llx "
+                     "dyld_mh=0x%llx\n",
+                     host_tid, static_cast<unsigned long long>(exec_entry),
+                     static_cast<unsigned long long>(exec_sp),
+                     static_cast<unsigned long long>(exec_exe_mh),
+                     static_cast<unsigned long long>(exec_dyld_mh));
         std::fflush(diag());
-        std::abort();
+        idroid::loader::Image new_exe, new_dyld;
+        new_exe.mh = exec_exe_mh;
+        new_dyld.mh = exec_dyld_mh;
+        std::vector<DyldSegment> new_dyld_seg, new_exe_seg;
+        uint64_t new_dyld_slide = 0, new_dyld_tramp = 0, new_exe_slide = 0, new_exe_tramp = 0;
+        if (!parse_dyld_segments(new_dyld, &new_dyld_seg, &new_dyld_slide, &new_dyld_tramp) ||
+            !parse_dyld_segments(new_exe, &new_exe_seg, &new_exe_slide, &new_exe_tramp)) {
+          std::fprintf(diag(),
+                       "translated_thread: cannot parse new image segments after exec tid=%d\n",
+                       host_tid);
+          std::fflush(diag());
+          std::abort();
+        }
+        size_t new_restored = restore_dyld_svc_sites(new_dyld_seg, new_dyld_tramp);
+        size_t new_tramp_refs = count_tramp_refs_in(new_dyld_seg, new_dyld_tramp);
+        std::vector<GuestCodeRange> new_ranges;
+        for (const DyldSegment& seg : new_dyld_seg)
+          if ((seg.initprot & 4) && seg.filesize)
+            new_ranges.push_back({seg.vmaddr, seg.filesize, "dyld"});
+        for (const DyldSegment& seg : new_exe_seg)
+          if ((seg.initprot & 4) && seg.filesize)
+            new_ranges.push_back({seg.vmaddr, seg.filesize, "executable"});
+        if (new_tramp_refs != 0)
+          new_ranges.push_back({new_dyld_tramp, idroid::vm::kPage, "trampoline"});
+        std::fprintf(diag(),
+                     "translated_thread: exec ranges=%zu restored_svc=%zu tramp_refs=%zu "
+                     "trampoline=0x%llx\n",
+                     new_ranges.size(), new_restored, new_tramp_refs,
+                     static_cast<unsigned long long>(new_dyld_tramp));
+        std::fflush(diag());
+        if (res->th != nullptr) { idroid_exec_thread_destroy(res->th); res->th = nullptr; }
+        if (res->pauth != nullptr) {
+          idroid_exec_pauth_context_destroy(res->pauth);
+          res->pauth = nullptr;
+        }
+        if (res->rt != nullptr) {
+          idroid_exec_runtime_destroy(res->rt);
+          res->rt = nullptr;
+        }
+        th = nullptr;
+        pauth = nullptr;
+        rt = nullptr;
+        own.clear();
+        shared_code_clear();
+        rc = idroid_exec_runtime_create_with_features(
+            g_thread_cache_dir.empty() ? nullptr : g_thread_cache_dir.c_str(),
+            IDROID_EXEC_FEATURE_SYSTEM_MODE, &rt);
+        if (rc != IDROID_EXEC_OK || rt == nullptr) {
+          std::fprintf(diag(),
+                       "translated_thread: exec runtime create failed: tid=%d rc=%d (%s)\n",
+                       host_tid, rc, idroid_exec_last_error());
+          std::fflush(diag());
+          std::abort();
+        }
+        res->rt = rt;
+        for (const GuestCodeRange& r : new_ranges) {
+          rc = idroid_exec_register_code_runtime(rt, r.lo,
+                                                 reinterpret_cast<const uint8_t*>(r.lo),
+                                                 static_cast<size_t>(r.len));
+          if (rc != IDROID_EXEC_OK) {
+            std::fprintf(diag(),
+                         "translated_thread: exec register_code %s at 0x%llx+0x%llx failed: "
+                         "tid=%d rc=%d (%s)\n",
+                         r.kind, static_cast<unsigned long long>(r.lo),
+                         static_cast<unsigned long long>(r.len), host_tid, rc,
+                         idroid_exec_last_error());
+            std::fflush(diag());
+            std::abort();
+          }
+          own[r.lo] = r.lo + r.len;
+          shared_code_add(r.lo, reinterpret_cast<const uint8_t*>(r.lo),
+                          static_cast<size_t>(r.len));
+        }
+        rc = idroid_exec_pauth_context_create_disabled_with_generic_key(
+            IDROID_EXEC_ADDRESS_SPACE, g_thread_pacga_key, &pauth);
+        if (rc != IDROID_EXEC_OK || pauth == nullptr) {
+          std::fprintf(diag(),
+                       "translated_thread: exec PA context create failed: tid=%d rc=%d (%s)\n",
+                       host_tid, rc, idroid_exec_last_error());
+          std::fflush(diag());
+          std::abort();
+        }
+        res->pauth = pauth;
+        rc = idroid_exec_thread_create(&th);
+        if (rc != IDROID_EXEC_OK || th == nullptr) {
+          std::fprintf(diag(),
+                       "translated_thread: exec thread create failed: tid=%d rc=%d (%s)\n",
+                       host_tid, rc, idroid_exec_last_error());
+          std::fflush(diag());
+          std::abort();
+        }
+        res->th = th;
+        idroid_exec_set_x(th, 30, 0);
+        idroid_exec_set_sp(th, exec_sp);
+        idroid_exec_set_pc(th, exec_entry);
+        std::fprintf(diag(),
+                     "translated_thread: exec resumed tid=%d pc=0x%llx sp=0x%llx x30=0\n",
+                     host_tid, static_cast<unsigned long long>(exec_entry),
+                     static_cast<unsigned long long>(exec_sp));
+        std::fflush(diag());
       }
       continue;
     }
@@ -2466,6 +2675,7 @@ int idroid_exec_selftest_main(int argc, char** argv) {
   int run_argc = 0;
   char** run_argv = nullptr;
   bool log_trap = false;
+  HarnessDeviceArgs dev_args;
   const char* cache_dir = nullptr;
   uint32_t probe_features = IDROID_EXEC_FEATURE_SYSTEM_MODE;
   size_t dyld_budget = 5000;
@@ -2512,6 +2722,22 @@ int idroid_exec_selftest_main(int argc, char** argv) {
         return 2;
       }
       run_exe = argv[++i];
+    } else if (std::strcmp(argv[i], "--init-devices") == 0) {
+      dev_args.init_devices = true;
+    } else if (std::strcmp(argv[i], "--panel") == 0 && i + 1 < argc) {
+      dev_args.panel = argv[++i];
+    } else if (std::strcmp(argv[i], "--panel-port") == 0 && i + 1 < argc) {
+      dev_args.panel_port = std::atoi(argv[++i]);
+    } else if (std::strcmp(argv[i], "--refresh") == 0 && i + 1 < argc) {
+      dev_args.refresh_hz = std::atoi(argv[++i]);
+    } else if (std::strcmp(argv[i], "--touch-rotate") == 0 && i + 1 < argc) {
+      dev_args.touch_rotate = std::atoi(argv[++i]);
+    } else if (std::strcmp(argv[i], "--serial") == 0 && i + 1 < argc) {
+      dev_args.serial = argv[++i];
+    } else if (std::strcmp(argv[i], "--gpu") == 0 && i + 1 < argc) {
+      dev_args.gpu_host = argv[++i];
+    } else if (std::strcmp(argv[i], "--gpu-record") == 0 && i + 1 < argc) {
+      dev_args.gpu_record = argv[++i];
     } else if (std::strcmp(argv[i], "--") == 0) {
       run_argv = argv + i + 1;
       run_argc = argc - i - 1;
@@ -2531,7 +2757,8 @@ int idroid_exec_selftest_main(int argc, char** argv) {
     }
   }
   if (run_root != nullptr)
-    return run_dyld_run(run_root, dyld_budget, log_trap, cache_dir, run_exe, run_argc, run_argv);
+    return run_dyld_run(run_root, dyld_budget, log_trap, cache_dir, run_exe, run_argc, run_argv,
+                        dev_args);
   if (probe_root != nullptr) return run_dyld_probe(probe_root, dyld_budget, cache_dir, probe_features);
   if (!requested) return -1;
 
