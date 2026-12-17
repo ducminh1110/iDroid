@@ -65,6 +65,22 @@ typedef struct IdroidExecStop {
   uint64_t blocks_executed;
 } IdroidExecStop;
 
+#if defined(IDROID_X86_TRANSLATOR)
+// Diagnostic description of a host address inside a loaded block's native
+// code: the guest instruction PC and word of the recovery site covering it.
+// site_kind is the Stela RecoverySiteKind tag (2 = GuestCheck).
+typedef struct IdroidExecFaultSite {
+  uint32_t found;
+  uint32_t site_kind;
+  uint64_t block_pc;
+  uint64_t block_host;
+  uint64_t native_offset;
+  uint64_t guest_pc;
+  uint32_t instruction_word;
+  uint32_t reserved;
+} IdroidExecFaultSite;
+#endif
+
 // Create a translator runtime. cache_dir may be NULL to create and remove a
 // private cache directory in the current working directory.
 int idroid_exec_runtime_create(const char* cache_dir, IdroidExecRuntime** out_runtime);
@@ -98,6 +114,14 @@ int idroid_exec_register_code(IdroidExecRuntime* runtime, uint64_t base,
 // still copies the bytes once into its owned immutable CodeRegion).
 int idroid_exec_register_code_runtime(IdroidExecRuntime* runtime, uint64_t base,
                                       const uint8_t* code, size_t len);
+
+#if defined(IDROID_X86_TRANSLATOR)
+// Diagnose a host address inside translated code: looks up the loaded block
+// and recovery row covering it (diagnostic only; executes and changes nothing).
+// Returns IDROID_EXEC_OK with out_site->found = 0 when no loaded block owns it.
+int idroid_exec_diagnose_host_fault(IdroidExecRuntime* runtime, uint64_t host_address,
+                                    IdroidExecFaultSite* out_site);
+#endif
 
 // Map a guest memory region at its exact native address. initial_bytes may be
 // NULL when initial_bytes_len is zero; rwx_flags uses IDROID_EXEC_MEM_*.

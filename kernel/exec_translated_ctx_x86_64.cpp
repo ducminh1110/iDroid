@@ -13,23 +13,25 @@
 #include "guest_ctx.h"
 #include "idroid_exec.h"
 
+extern "C" FILE* idroid_x86_diag();
+
 namespace {
 
 thread_local IdroidExecThread* g_thread = nullptr;
 
 IdroidExecThread* bound_thread(const char* what) {
   if (g_thread == nullptr) {
-    std::fprintf(stderr, "x86_64 translated guest: %s with no bound guest thread\n", what);
-    std::fflush(stderr);
+    std::fprintf(idroid_x86_diag(), "x86_64 translated guest: %s with no bound guest thread\n", what);
+    std::fflush(idroid_x86_diag());
     std::abort();
   }
   return g_thread;
 }
 
 [[noreturn]] void shim_failed(const char* what, int rc) {
-  std::fprintf(stderr, "x86_64 translated guest: %s failed: rc=%d (%s)\n", what, rc,
+  std::fprintf(idroid_x86_diag(), "x86_64 translated guest: %s failed: rc=%d (%s)\n", what, rc,
                idroid_exec_last_error());
-  std::fflush(stderr);
+  std::fflush(idroid_x86_diag());
   std::abort();
 }
 
@@ -98,8 +100,8 @@ void set_pstate(ucontext_t&, uint64_t v) {
 
 uint32_t pc_offset() {
   // There is no guest ucontext_t layout on x86_64; only arm64 builds use this offset.
-  std::fprintf(stderr, "x86_64 translated guest: guest::pc_offset has no x86_64 meaning\n");
-  std::fflush(stderr);
+  std::fprintf(idroid_x86_diag(), "x86_64 translated guest: guest::pc_offset has no x86_64 meaning\n");
+  std::fflush(idroid_x86_diag());
   std::abort();
 }
 

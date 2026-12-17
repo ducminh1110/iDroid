@@ -539,6 +539,25 @@ notice.
    `diskarbitrationd`, `notifyd`, `XProtect`, `configd`, `securityd`, `opendirectoryd`, `logind`,
    `aslmanager`, `logd_helper`; no `WindowServer`, no `mDNSResponder`, no Mach service name
    visible in the logs.
+3ag. **The SIGILL is a tagged pointer; the abort was a missing function (audited, partly
+   reproduced):** (1) a Stela guest check fails (`ud2`) when a block touches a pointer whose top
+   byte is set: in `centaurid` the instruction is `stp w8, w19, [x0]` at guest pc `0x180430540` with
+   `x0 = 0x800000034bfb3cd0` (agent report; the same guest pc and instruction word appeared in
+   my own run). The block runtime's range check runs with the top byte kept and never reads the
+   top-byte-ignore setting of the translation control register, so it rejects the tag; Stela's
+   other engine (`Machine`) has a variant that strips it. Native hardware ignores the byte, so
+   this is a translator gap, not a guest bug. A new Stela patch (0006) and shim function map a
+   host fault address to the guest pc and word, the harness now catches the host SIGILL, prints
+   `stop=GUEST_CHECK ...` and delivers a guest SIGSEGV. (2) The root abort was
+   `idroid_guest_store32` being a stub that aborts on x86 (called from `bsd_misc.cpp` after
+   `fileport_makeport`); `idroid_guest_store32` and `idroid_guest_cas32` now exist for the x86
+   backend (`process_vm_writev`, `process_vm_readv` plus a host atomic compare-exchange, same
+   return values as the native entry.S versions). My rerun of launchd with 450 million blocks
+   ran more than 500 seconds with the root alive and no `not implemented` line (before: dead at
+   112 seconds); it did not reach the budget before the wall limit. In that run the same guest pc
+   `0x180430540` ended `centaurid`, `logind` (three times), `smd`, `configd`, `tccd`, `XProtect`,
+   `auearlyboot` and `aidearlyboot` with signal 11, so one library routine and one cause stop
+   many daemons. Next: make the block runtime strip the top byte.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

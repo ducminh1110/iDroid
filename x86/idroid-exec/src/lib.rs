@@ -188,6 +188,19 @@ pub struct IdroidExecStop {
     pub blocks_executed: u64,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IdroidExecFaultSite {
+    pub found: u32,
+    pub site_kind: u32,
+    pub block_pc: u64,
+    pub block_host: u64,
+    pub native_offset: u64,
+    pub guest_pc: u64,
+    pub instruction_word: u32,
+    pub reserved: u32,
+}
+
 static NEXT_CACHE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn fill_stop(stop: &mut IdroidExecStop, reason: u32, state_pc: u64, blocks: usize) {
@@ -1820,6 +1833,47 @@ pub extern "C" fn idroid_exec_translate_block(
         }
         // SAFETY: out_info was checked non-null.
         unsafe { *out_info = info };
+        IDROID_EXEC_OK
+    })
+}
+
+/// Diagnose a host address inside translated code using the runtime's loaded
+/// block mappings and recovery rows. Diagnostic only.
+#[unsafe(no_mangle)]
+pub extern "C" fn idroid_exec_diagnose_host_fault(
+    runtime: *mut IdroidExecRuntime,
+    host_address: u64,
+    out_site: *mut IdroidExecFaultSite,
+) -> i32 {
+    ffi(|| {
+        if runtime.is_null() || out_site.is_null() {
+            return invalid("runtime or out_site is null");
+        }
+        // SAFETY: the caller passes live pointers and the runtime is not being
+        // mutated concurrently (single-threaded fault handling on this host thread).
+        let rt = unsafe { &*runtime };
+        let site = match rt.runtime.diagnose_host_fault(host_address) {
+            Ok(Some(site)) => site,
+            Ok(None) => {
+                // SAFETY: out_site was checked non-null.
+                unsafe { *out_site = IdroidExecFaultSite::default() };
+                return IDROID_EXEC_OK;
+            }
+            Err(error) => return engine_error(error),
+        };
+        // SAFETY: out_site was checked non-null.
+        unsafe {
+            *out_site = IdroidExecFaultSite {
+                found: 1,
+                site_kind: site.site_kind,
+                block_pc: site.block_pc,
+                block_host: site.block_host,
+                native_offset: site.native_offset as u64,
+                guest_pc: site.guest_pc,
+                instruction_word: site.instruction_word,
+                reserved: 0,
+            }
+        };
         IDROID_EXEC_OK
     })
 }

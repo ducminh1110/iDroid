@@ -1,0 +1,199 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+--- a/crates/stela-engine/src/blocks.rs
++++ b/crates/stela-engine/src/blocks.rs
+@@ -37,7 +37,7 @@
+     CompileError, GuestAddress,
+     block::{
+         BlockExit, BlockProfile, ExitKind, Features, MAX_BLOCK_INSTRUCTIONS,
+-        PointerAuthenticationOperation, analyze_with_profile,
++        PointerAuthenticationOperation, analyze_and_plan, analyze_with_profile,
+     },
+ };
+ use validate::{
+@@ -65,6 +65,21 @@
+     source_bytes: usize,
+     prepared: crate::artifact::LoadedArtifact,
+     mapping: platform::Mapping,
++    /// Offset of the compiled block body inside the mapped code: non-zero for
++    /// a FULL_SYSTEM block wrapped by `pinned::entered`.
++    body_offset: usize,
++}
++
++/// A loaded block's recovery site covering a host address, for diagnostics.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct HostFaultSite {
++    pub block_pc: u64,
++    pub block_host: u64,
++    pub native_offset: usize,
++    pub guest_pc: u64,
++    pub instruction_word: u32,
++    /// Tag of `stela_compiler::block::RecoverySiteKind` (2 = GuestCheck).
++    pub site_kind: u32,
+ }
+ 
+ /// Source registration, resolution and execution are serialized through &mut.
+@@ -845,6 +860,99 @@
+         Ok(outcome)
+     }
+ 
++    /// Diagnostic description of a host address inside a loaded block's
++    /// native mapping: the guest instruction PC/word of the recovery row that
++    /// covers it (site kind as [`stela_compiler::block::RecoverySiteKind`]'s
++    /// tag). Recompiles the immutable source plan to obtain its recovery rows;
++    /// executes and modifies nothing. Returns `Ok(None)` when no loaded block
++    /// owns `host_address`.
++    pub fn diagnose_host_fault(&self, host_address: u64) -> Result<Option<HostFaultSite>> {
++        let mut found = None;
++        for (&block_pc, block) in &self.loaded {
++            let base = block.mapping.entry() as u64;
++            let len = block.mapping.length() as u64;
++            if host_address >= base && host_address < base.saturating_add(len) {
++                found = Some((
++                    block_pc,
++                    base,
++                    block.body_offset,
++                    block.region_base,
++                    block.source_bytes,
++                ));
++                break;
++            }
++        }
++        let Some((block_pc, host_base, body_offset, region_base, _source_bytes)) = found else {
++            return Ok(None);
++        };
++        let native_offset = (host_address - host_base) as usize;
++        let Some((base, region)) = self.region(GuestAddress(block_pc)) else {
++            return Ok(None);
++        };
++        let offset = (block_pc - base) as usize;
++        let available = ((region.source.len() - offset) / 4).min(MAX_BLOCK_INSTRUCTIONS) * 4;
++        let window = &region.source[offset..offset + available];
++        let options = stela_compiler::Options::new(self.profile, self.target);
++        let planned = if self.profile.has(Features::LEAF) {
++            analyze_with_profile(window, GuestAddress(block_pc), self.profile).map(|analysis| {
++                (
++                    analysis,
++                    stela_compiler::block::CompilationPlan::new(
++                        window,
++                        GuestAddress(block_pc),
++                        &options,
++                    ),
++                )
++            })
++        } else {
++            analyze_and_plan(window, GuestAddress(block_pc), &options)
++        };
++        let (_, plan) = match planned {
++            Ok(planned) => planned,
++            Err(_) => return Ok(None),
++        };
++        let plan = plan?.with_resident_loops();
++        let compiled = match plan.compile() {
++            Ok(compiled) => compiled,
++            Err(_) => return Ok(None),
++        };
++        let mut guest_pc = block_pc;
++        let mut site_kind = 0u32;
++        if let Some(body_off) = native_offset.checked_sub(body_offset) {
++            if let Some(row) = compiled
++                .fault_recovery
++                .iter()
++                .find(|row| row.start <= body_off && body_off < row.end)
++            {
++                site_kind = row.site.kind() as u32;
++                if let Ok(position) = row.retirement.position() {
++                    guest_pc = position.pc.0;
++                }
++            } else if let Some(&(pc, _)) = compiled
++                .native
++                .source_map
++                .iter()
++                .rev()
++                .find(|(_, at)| *at <= body_off)
++            {
++                guest_pc = pc.0;
++            }
++        }
++        let guest_word = guest_pc
++            .checked_sub(region_base)
++            .and_then(|o| region.source.get(o as usize..o as usize + 4))
++            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
++            .unwrap_or(0);
++        Ok(Some(HostFaultSite {
++            block_pc,
++            block_host: host_base,
++            native_offset,
++            guest_pc,
++            instruction_word: guest_word,
++            site_kind,
++        }))
++    }
++
+     /// Inspect source/native identity and reverse maps without exposing RX pointers.
+     pub fn loaded_manifest(&self, pc: GuestAddress) -> Option<&crate::Manifest> {
+         self.loaded.get(&pc.0).map(|block| &block.prepared.manifest)
+--- a/crates/stela-engine/src/blocks/aot.rs
++++ b/crates/stela-engine/src/blocks/aot.rs
+@@ -50,11 +50,11 @@
+         // Full-system blocks keep guest registers in host callee-saved
+         // registers; enter them through the compiler's pinned wrapper.
+         let wrapped;
+-        let native = if profile.has(Features::FULL_SYSTEM) {
++        let (native, body_offset) = if profile.has(Features::FULL_SYSTEM) {
+             wrapped = stela_compiler::x86_64::pinned::entered(native);
+-            wrapped.as_slice()
++            (wrapped.as_slice(), wrapped.len() - native.len())
+         } else {
+-            native
++            (native, 0)
+         };
+         let mapping = platform::Mapping::new(native)?;
+         serialize_instruction_execution()?;
+@@ -65,6 +65,7 @@
+             source_bytes,
+             prepared,
+             mapping,
++            body_offset,
+         })
+     }
+ }
+--- a/crates/stela-engine/src/execution/platform/posix.rs
++++ b/crates/stela-engine/src/execution/platform/posix.rs
+@@ -74,6 +74,11 @@
+         self.pointer.as_ptr() as usize
+     }
+ 
++    /// Length of the owned RX mapping in bytes. Diagnostic use only.
++    pub fn length(&self) -> usize {
++        self.length
++    }
++
+     /// Invoke this owned mapping with the compiler's leaf ABI.
+     ///
+     /// # Safety
+--- a/crates/stela-engine/src/execution/platform/freestanding.rs
++++ b/crates/stela-engine/src/execution/platform/freestanding.rs
+@@ -9,6 +9,10 @@
+     Err(refuse!("UNSUPPORTED native blocks: the freestanding build maps no native code").into())
+ }
+ impl Mapping {
++    /// Length of the owned mapping in bytes (zero: no native mapping).
++    pub fn length(&self) -> usize {
++        0
++    }
+     pub fn new(_bytes: &[u8]) -> Result<Self> {
+         Err(refuse!("UNSUPPORTED native blocks: the freestanding build maps no native code").into())
+     }
+--- a/crates/stela-engine/src/execution/platform/unsupported.rs
++++ b/crates/stela-engine/src/execution/platform/unsupported.rs
+@@ -17,6 +17,10 @@
+ pub struct Mapping;
+ 
+ impl Mapping {
++    /// Length of the owned mapping in bytes (zero: no native mapping).
++    pub fn length(&self) -> usize {
++        0
++    }
+     pub fn new(_bytes: &[u8]) -> Result<Self> {
+         ensure_supported()?;
+         unreachable!()

@@ -65,7 +65,10 @@ bool guest_signals_deliver_stop(ThreadHost* th, int dsig, uint64_t fault_addr, i
 
 namespace {
 FILE* g_diag_file = nullptr;
-FILE* diag() { return g_diag_file ? g_diag_file : stderr; }
+}  // namespace
+extern "C" FILE* idroid_x86_diag() { return g_diag_file ? g_diag_file : stderr; }
+namespace {
+FILE* diag() { return idroid_x86_diag(); }
 }  // namespace
 
 namespace idroid::proc {
@@ -197,6 +200,32 @@ bool guest_signal_for_stop(const IdroidExecStop& stop, const char* err, uint64_t
     default:
       return false;
   }
+}
+
+struct GuestCheckInfo {
+  IdroidExecFaultSite site{};
+  bool found = false;
+};
+
+// Diagnose a host SIGILL inside generated code: the loaded block's recovery
+// row names the guest instruction and whether it is a GuestCheck site.
+GuestCheckInfo diagnose_guest_check(IdroidExecRuntime* rt, uint64_t host_rip) {
+  GuestCheckInfo info;
+  if (rt == nullptr || host_rip == 0) return info;
+  if (idroid_exec_diagnose_host_fault(rt, host_rip, &info.site) != IDROID_EXEC_OK) return info;
+  if (info.site.found == 0) return info;
+  info.found = true;
+  return info;
+}
+
+bool guest_signal_for_host_check(const GuestCheckInfo& info, GuestStopSignal* out) {
+  if (!info.found || info.site.site_kind != 2 /* GuestCheck */) return false;
+  // A guest-check failure is a guest data/alignment condition (SP alignment
+  // or address range), not a translator internal failure: deliver SIGSEGV.
+  out->dsig = SIGSEGV;
+  out->si_code = 1;  // SEGV_MAPERR
+  out->fault_addr = info.site.guest_pc;
+  return true;
 }
 
 bool guest_signal_for_fault(int host_sig, uint64_t guest_pc, uint64_t fault_addr,
@@ -1766,6 +1795,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, bool log_load, 
   sigemptyset(&sa.sa_mask);
   sigaction(SIGSEGV, &sa, nullptr);
   sigaction(SIGBUS, &sa, nullptr);
+  sigaction(SIGILL, &sa, nullptr);
 
   size_t total_blocks = 0, svc_total = 0;
   size_t lazy_regions = 0, lazy_copies = 0;
@@ -1902,6 +1932,9 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, bool log_load, 
     } else {
       uint64_t pc = 0;
       idroid_exec_get_pc(th, &pc);
+      GuestCheckInfo check = (g_fault_signal == SIGILL)
+                                 ? diagnose_guest_check(rt, g_fault_host_rip)
+                                 : GuestCheckInfo{};
       std::fprintf(diag(), "stop=FAULT signal=%d address=0x%llx host_rip=0x%llx guest_pc=0x%llx blocks=%zu "
                   "svcs=%zu error=%s\n",
                   static_cast<int>(g_fault_signal),
@@ -1910,11 +1943,28 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, bool log_load, 
                   static_cast<unsigned long long>(pc), total_blocks, svc_total,
                   idroid_exec_last_error());
       print_nearest_mapping(g_fault_address);
+      if (check.found) {
+        std::fprintf(diag(),
+                     "stop=GUEST_CHECK host_rip=0x%llx block_pc=0x%llx guest_pc=0x%llx word=0x%08x "
+                     "site=%u offset=0x%llx blocks=%zu svcs=%zu\n",
+                     static_cast<unsigned long long>(g_fault_host_rip),
+                     static_cast<unsigned long long>(check.site.block_pc),
+                     static_cast<unsigned long long>(check.site.guest_pc),
+                     check.site.instruction_word, check.site.site_kind,
+                     static_cast<unsigned long long>(check.site.native_offset), total_blocks,
+                     svc_total);
+      }
       std::fflush(diag());
       GuestStopSignal gs{};
-      if (guest_signal_for_fault(static_cast<int>(g_fault_signal), pc, g_fault_address, &gs)) {
+      bool have_signal = guest_signal_for_host_check(check, &gs);
+      if (!have_signal)
+        have_signal = guest_signal_for_fault(static_cast<int>(g_fault_signal), pc,
+                                             g_fault_address, &gs);
+      uint64_t deliver_pc = check.found ? check.site.guest_pc : pc;
+      if (have_signal) {
+        if (check.found) idroid_exec_set_pc(th, check.site.guest_pc);
         idroid_exec_bind_thread(th);
-        idroid::guest_signals_deliver_stop(host_thread, gs.dsig, gs.fault_addr, gs.si_code, pc);
+        idroid::guest_signals_deliver_stop(host_thread, gs.dsig, gs.fault_addr, gs.si_code, deliver_pc);
         idroid_exec_bind_thread(nullptr);
         continue;
       }
@@ -2555,6 +2605,9 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
     if (jumped) {
       uint64_t pc = 0;
       idroid_exec_get_pc(th, &pc);
+      GuestCheckInfo check = (g_fault_signal == SIGILL)
+                                 ? diagnose_guest_check(rt, g_fault_host_rip)
+                                 : GuestCheckInfo{};
       std::fprintf(diag(),
                    "translated_thread stop=FAULT tid=%d signal=%d address=0x%llx host_rip=0x%llx "
                    "guest_pc=0x%llx error=%s\n",
@@ -2563,15 +2616,35 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
                    static_cast<unsigned long long>(g_fault_host_rip),
                    static_cast<unsigned long long>(pc), idroid_exec_last_error());
       print_nearest_mapping(g_fault_address);
+      if (check.found) {
+        std::fprintf(diag(),
+                     "translated_thread stop=GUEST_CHECK tid=%d host_rip=0x%llx "
+                     "block_pc=0x%llx guest_pc=0x%llx word=0x%08x site=%u offset=0x%llx\n",
+                     host_tid, static_cast<unsigned long long>(g_fault_host_rip),
+                     static_cast<unsigned long long>(check.site.block_pc),
+                     static_cast<unsigned long long>(check.site.guest_pc),
+                     check.site.instruction_word, check.site.site_kind,
+                     static_cast<unsigned long long>(check.site.native_offset));
+      }
       std::fflush(diag());
       GuestStopSignal gs{};
-      if (guest_signal_for_fault(static_cast<int>(g_fault_signal), pc, g_fault_address, &gs)) {
+      bool have_signal = guest_signal_for_host_check(check, &gs);
+      if (!have_signal)
+        have_signal = guest_signal_for_fault(static_cast<int>(g_fault_signal), pc,
+                                             g_fault_address, &gs);
+      if (have_signal) {
+        uint64_t deliver_pc = check.found ? check.site.guest_pc : pc;
+        if (check.found) idroid_exec_set_pc(th, check.site.guest_pc);
         idroid_exec_bind_thread(th);
         idroid::guest_signals_deliver_stop(idroid::current_thread(), gs.dsig, gs.fault_addr,
-                                           gs.si_code, pc);
+                                           gs.si_code, deliver_pc);
         idroid_exec_bind_thread(nullptr);
         continue;
       }
+      std::fprintf(diag(), "translated_thread abort: unhandled host signal %d rip=0x%llx\n",
+                   static_cast<int>(g_fault_signal),
+                   static_cast<unsigned long long>(g_fault_host_rip));
+      std::fflush(diag());
       std::abort();
     }
     rc = idroid_exec_run_with_system_and_pauth(rt, th, pauth, 0, 0, remaining, &stop);

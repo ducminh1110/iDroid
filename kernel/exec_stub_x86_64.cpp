@@ -30,11 +30,16 @@
 #include "trap.h"
 #include "vm.h"
 
+extern "C" FILE* idroid_x86_diag();
+#if !defined(IDROID_X86_TRANSLATOR)
+extern "C" FILE* idroid_x86_diag() { return stderr; }
+#endif
+
 namespace {
 
 [[noreturn]] void not_implemented(const char* name) {
-  std::fprintf(stderr, "x86_64 host: %s not implemented\n", name);
-  std::fflush(stderr);
+  std::fprintf(idroid_x86_diag(), "x86_64 host: %s not implemented\n", name);
+  std::fflush(idroid_x86_diag());
   std::abort();
 }
 
@@ -74,8 +79,8 @@ void live_add(ThreadHost* th) {
     ThreadHost* none = nullptr;
     if (slot.compare_exchange_strong(none, th)) return;
   }
-  std::fprintf(stderr, "x86_64 translated guest: more than %d threads\n", kMaxLive);
-  std::fflush(stderr);
+  std::fprintf(idroid_x86_diag(), "x86_64 translated guest: more than %d threads\n", kMaxLive);
+  std::fflush(idroid_x86_diag());
   std::abort();
 }
 
@@ -240,12 +245,12 @@ void log_guest_frames(uint64_t fp) {
   for (int i = 0; i < 32 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
     uint64_t pair[2];
     if (!read_guest_mem(fp, pair, sizeof pair)) break;
-    std::fprintf(stderr, "  frame %2d %#llx\n", i,
+    std::fprintf(idroid_x86_diag(), "  frame %2d %#llx\n", i,
                  (unsigned long long)(pair[1] & 0x0000007FFFFFFFFFull));
     if (pair[0] <= fp) break;
     fp = pair[0];
   }
-  std::fflush(stderr);
+  std::fflush(idroid_x86_diag());
 }
 
 void log_crash_messages() {
@@ -283,14 +288,14 @@ void log_crash_messages() {
             read_guest_cstr(base + info.path_offset, path, sizeof path);
             const char* name = strrchr(path, '/');
             if (text[0])
-              std::fprintf(stderr, "  %s's %s: %s\n", name ? name + 1 : path, kNames[f], text);
+              std::fprintf(idroid_x86_diag(), "  %s's %s: %s\n", name ? name + 1 : path, kNames[f], text);
           }
         }
       }
       at += len;
     }
   }
-  std::fflush(stderr);
+  std::fflush(idroid_x86_diag());
 }
 #else
 void log_guest_frames(uint64_t) { not_implemented("idroid::log_guest_frames"); }
@@ -391,9 +396,42 @@ void idroid_enter_guest_regs(const uint64_t* regs) {
 #endif
 }
 void idroid_fast_svc_entry() { not_implemented("idroid_fast_svc_entry"); }
+#if defined(IDROID_X86_TRANSLATOR)
+// fault-contained guest word accesses for shared callers (entry.S on arm64):
+// guest memory is mapped in-process on the translated backend, so a store is
+// done through process_vm_writev (returns -1 on EFAULT instead of faulting
+// the host) and the compare-exchange as a host atomic on mapped guest memory.
+int idroid_guest_store32(void* addr, uint32_t value) {
+  if (!idroid::vm::range_in_guest(reinterpret_cast<uint64_t>(addr), sizeof value)) return -1;
+  iovec local{&value, sizeof value};
+  iovec remote{addr, sizeof value};
+  return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) ==
+                 static_cast<ssize_t>(sizeof value)
+             ? 0
+             : -1;
+}
+int idroid_guest_cas32(uint32_t* addr, uint32_t* expected, uint32_t desired) {
+  if (!addr || !expected ||
+      !idroid::vm::range_in_guest(reinterpret_cast<uint64_t>(addr), sizeof *addr))
+    return -1;
+  uint32_t current = 0;
+  iovec local{&current, sizeof current};
+  iovec remote{addr, sizeof current};
+  if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) !=
+      static_cast<ssize_t>(sizeof current))
+    return -1;
+  uint32_t seen = *expected;
+  if (__atomic_compare_exchange_n(addr, &seen, desired, false, __ATOMIC_SEQ_CST,
+                                  __ATOMIC_SEQ_CST))
+    return 1;
+  *expected = seen;
+  return 0;
+}
+#else
 int idroid_guest_store32(void*, uint32_t) { not_implemented("idroid_guest_store32"); }
 int idroid_guest_cas32(uint32_t*, uint32_t*, uint32_t) {
   not_implemented("idroid_guest_cas32");
 }
+#endif
 
 }  // extern "C"

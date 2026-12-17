@@ -35,6 +35,8 @@ namespace d = darwin;
 // this host thread while trap::dispatch runs.
 IdroidExecThread* translated_bound_thread();
 
+extern "C" FILE* idroid_x86_diag();
+
 namespace {
 
 // Darwin POSIX signals safe to mirror on the host; same list as
@@ -280,16 +282,16 @@ void mirror_host_disposition(int dsig, const GuestSigAction& act, bool autoreap,
 
 void require_shim(int rc, const char* what) {
   if (rc == IDROID_EXEC_OK) return;
-  std::fprintf(stderr, "x86_64 translated guest: signal %s failed: rc=%d (%s)\n", what, rc,
+  std::fprintf(idroid_x86_diag(), "x86_64 translated guest: signal %s failed: rc=%d (%s)\n", what, rc,
                idroid_exec_last_error());
-  std::fflush(stderr);
+  std::fflush(idroid_x86_diag());
   std::abort();
 }
 
 void require_bound_thread(const char* what) {
   if (translated_bound_thread() == nullptr) {
-    std::fprintf(stderr, "x86_64 translated guest: signal %s with no bound thread\n", what);
-    std::fflush(stderr);
+    std::fprintf(idroid_x86_diag(), "x86_64 translated guest: signal %s with no bound thread\n", what);
+    std::fflush(idroid_x86_diag());
     std::abort();
   }
 }
@@ -807,9 +809,9 @@ void set_dispatchqueue_offset(uint64_t off) {
 }
 
 void translated_signal_stop(const char* kind, int dsig) {
-  std::fprintf(stderr, "stop=SIGNAL_DELIVERY kind=%s signal=%d (guest signal delivery is not implemented on the x86_64 translated backend)\n",
+  std::fprintf(idroid_x86_diag(), "stop=SIGNAL_DELIVERY kind=%s signal=%d (guest signal delivery is not implemented on the x86_64 translated backend)\n",
                kind, dsig);
-  std::fflush(stderr);
+  std::fflush(idroid_x86_diag());
   std::abort();
 }
 
