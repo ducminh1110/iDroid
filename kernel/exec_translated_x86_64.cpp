@@ -5,6 +5,7 @@
 // ikernel itself links and executes translated guest code.
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -14,6 +15,8 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <mutex>
+#include <pthread.h>
 #include <set>
 #include <string>
 #include <vector>
@@ -1108,10 +1111,10 @@ void print_frame_chain(const std::vector<HostMap>& maps, uint64_t fp) {
   std::fprintf(stderr, "\n");
 }
 
-volatile sig_atomic_t g_fault_signal = 0;
-volatile uint64_t g_fault_address = 0;
-volatile uint64_t g_fault_host_rip = 0;
-sigjmp_buf g_fault_jmp;
+thread_local volatile sig_atomic_t g_fault_signal = 0;
+thread_local volatile uint64_t g_fault_address = 0;
+thread_local volatile uint64_t g_fault_host_rip = 0;
+thread_local sigjmp_buf g_fault_jmp;
 
 void dyld_fault_handler(int sig, siginfo_t* si, void* context) {
   g_fault_signal = sig;
@@ -1179,6 +1182,63 @@ void dyld_run_exit_hook(int wait_status) {
 }
 }  // namespace
 
+// ---- shared state between the main run loop and spawned guest threads ----
+
+namespace {
+
+// The code registry shared by every host thread's runtime: a mutex-protected
+// map of every guest code snapshot registered so far (initial image ranges plus
+// pages lazily copied from the guest address space). Each thread's runtime has
+// its own Stela code cache, so a thread registers the shared snapshots into its
+// own runtime at start and replays a range another thread added when its run
+// loop reports UnmappedTarget. Snapshots are kept as bytes (not just ranges) so
+// replay works even if the guest later unmaps the source mapping, and every
+// thread sees the same immutable code the first thread registered.
+std::mutex g_code_registry_mu;
+std::map<uint64_t, std::vector<uint8_t>> g_code_registry;  // lo -> snapshot bytes
+
+void shared_code_add(uint64_t lo, const uint8_t* code, size_t len) {
+  std::vector<uint8_t> copy(code, code + len);
+  std::lock_guard<std::mutex> lk(g_code_registry_mu);
+  g_code_registry[lo] = std::move(copy);
+}
+
+void shared_code_clear() {
+  std::lock_guard<std::mutex> lk(g_code_registry_mu);
+  g_code_registry.clear();
+}
+
+bool shared_code_covering(uint64_t addr, uint64_t* lo, std::vector<uint8_t>* bytes) {
+  std::lock_guard<std::mutex> lk(g_code_registry_mu);
+  auto it = g_code_registry.upper_bound(addr);
+  if (it == g_code_registry.begin()) return false;
+  --it;
+  const uint64_t end = it->first + it->second.size();
+  if (addr < it->first || addr >= end) return false;
+  *lo = it->first;
+  *bytes = it->second;
+  return true;
+}
+
+std::vector<std::pair<uint64_t, std::vector<uint8_t>>> shared_code_snapshot() {
+  std::lock_guard<std::mutex> lk(g_code_registry_mu);
+  std::vector<std::pair<uint64_t, std::vector<uint8_t>>> out;
+  out.reserve(g_code_registry.size());
+  for (const auto& entry : g_code_registry) out.emplace_back(entry.first, entry.second);
+  return out;
+}
+
+// Process-wide translated-backend state established by run_dyld_run before
+// any guest code runs: the software PACGA key, the optional shared block cache
+// directory, and the harness block budget shared across all guest threads.
+uint64_t g_thread_pacga_key[2] = {0, 0};
+bool g_thread_pacga_ready = false;
+std::string g_thread_cache_dir;
+std::atomic<uint64_t> g_shared_blocks{0};
+uint64_t g_shared_budget = 0;
+
+}  // namespace
+
 int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* block_cache_dir,
                  const char* exe_arg, int guest_argc, char** guest_argv) {
   const auto run_start = std::chrono::steady_clock::now();
@@ -1215,6 +1275,13 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
     std::fprintf(stderr, "dyld run: cannot initialize software PACGA key\n");
     return 1;
   }
+  g_thread_cache_dir = block_cache_dir ? block_cache_dir : "";
+  shared_code_clear();
+  g_shared_blocks.store(0);
+  g_shared_budget = budget;
+  g_thread_pacga_key[0] = generic_pacga_key[0];
+  g_thread_pacga_key[1] = generic_pacga_key[1];
+  g_thread_pacga_ready = true;
 
   const char* exe_path = exe_arg;
   if (exe_path == nullptr || exe_path[0] != '/') {
@@ -1403,6 +1470,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
     }
     registered_bytes += r.len;
     registered_ranges[r.lo] = r.lo + r.len;
+    shared_code_add(r.lo, reinterpret_cast<const uint8_t*>(r.lo), static_cast<size_t>(r.len));
   }
   const double reg_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - reg0).count();
@@ -1504,6 +1572,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
     if (pauth != nullptr) { idroid_exec_pauth_context_destroy(pauth); pauth = nullptr; }
     if (rt != nullptr) { idroid_exec_runtime_destroy(rt); rt = nullptr; }
     registered_ranges.clear();
+    shared_code_clear();
 
     rc = idroid_exec_runtime_create_with_features(block_cache_dir, IDROID_EXEC_FEATURE_SYSTEM_MODE, &rt);
     if (rc != IDROID_EXEC_OK || rt == nullptr) {
@@ -1525,6 +1594,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
         return false;
       }
       registered_ranges[r.lo] = r.lo + r.len;
+      shared_code_add(r.lo, reinterpret_cast<const uint8_t*>(r.lo), static_cast<size_t>(r.len));
     }
     rc = idroid_exec_pauth_context_create_disabled_with_generic_key(
         IDROID_EXEC_ADDRESS_SPACE, generic_pacga_key, &pauth);
@@ -1553,7 +1623,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   };
 
   while (!stopped) {
-    if (total_blocks >= budget) {
+    if (g_shared_blocks.load() >= budget) {
       uint64_t pc = 0;
       idroid_exec_get_pc(th, &pc);
       const std::vector<HostMap> maps = read_host_maps();
@@ -1568,7 +1638,8 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
       std::fflush(stderr);
       break;
     }
-    const size_t remaining = budget - total_blocks;
+    const uint64_t used_blocks = g_shared_blocks.load();
+    const size_t remaining = used_blocks < budget ? budget - static_cast<size_t>(used_blocks) : 0;
     IdroidExecStop stop{};
     rc = IDROID_EXEC_OK;
     g_fault_signal = 0;
@@ -1604,6 +1675,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
       break;
     }
     total_blocks += static_cast<size_t>(stop.blocks_executed);
+    g_shared_blocks.fetch_add(stop.blocks_executed);
     if (stop.reason == IDROID_EXEC_STOP_SVC) {
       ++svc_total;
       uint64_t x16 = 0, xv[8] = {};
@@ -1830,6 +1902,33 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
         std::fflush(stderr);
         break;
       }
+      uint64_t shared_lo = 0;
+      std::vector<uint8_t> shared_bytes;
+      if (shared_code_covering(pc, &shared_lo, &shared_bytes)) {
+        // Another thread registered this range lazily in its own runtime;
+        // replay its code snapshot into this runtime's code cache.
+        const auto lazy0 = std::chrono::steady_clock::now();
+        rc = idroid_exec_register_code_runtime(rt, shared_lo, shared_bytes.data(),
+                                               shared_bytes.size());
+        lazy_ms +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lazy0)
+                .count();
+        if (rc != IDROID_EXEC_OK) {
+          std::fprintf(stderr, "stop=ERROR rc=%d pc=0x%llx error=lazy shared register_code at "
+                      "0x%llx+0x%llx failed: %s\n",
+                      rc, static_cast<unsigned long long>(pc),
+                      static_cast<unsigned long long>(shared_lo),
+                      static_cast<unsigned long long>(shared_bytes.size()),
+                      idroid_exec_last_error());
+          std::fflush(stderr);
+          break;
+        }
+        registered_ranges[shared_lo] = shared_lo + shared_bytes.size();
+        ++lazy_regions;
+        ++lazy_copies;
+        lazy_bytes += shared_bytes.size();
+        continue;
+      }
       const std::vector<HostMap> maps = read_host_maps();
       const HostMap* holder = nullptr;
       for (const HostMap& m : maps) {
@@ -1871,6 +1970,8 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
         break;
       }
       registered_ranges[base] = end;
+      shared_code_add(base, reinterpret_cast<const uint8_t*>(base),
+                      static_cast<size_t>(end - base));
       ++lazy_regions;
       ++lazy_copies;
       lazy_bytes += end - base;
@@ -1994,6 +2095,316 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
 }
 
 }  // namespace
+
+namespace {
+
+struct TranslatedThreadResources {
+  IdroidExecRuntime* rt = nullptr;
+  IdroidExecThread* th = nullptr;
+  IdroidExecPauthContext* pauth = nullptr;
+};
+
+void cleanup_translated_thread(void* arg) {
+  auto* res = static_cast<TranslatedThreadResources*>(arg);
+  if (res->th != nullptr) { idroid_exec_thread_destroy(res->th); res->th = nullptr; }
+  if (res->pauth != nullptr) { idroid_exec_pauth_context_destroy(res->pauth); res->pauth = nullptr; }
+  if (res->rt != nullptr) { idroid_exec_runtime_destroy(res->rt); res->rt = nullptr; }
+}
+
+const char* classify_svc(const uint64_t xv[4], uint64_t x16, const char* kind, long long* number) {
+  *number = 0;
+  const char* name = "?";
+  if (x16 == 0x80000000ull) {
+    kind = "platform";
+    name = "platform";
+    *number = static_cast<long long>(static_cast<int32_t>(xv[3]));
+  } else if (static_cast<int32_t>(x16) == -3 || static_cast<int32_t>(x16) == -4) {
+    kind = "arm_time";
+    *number = static_cast<long long>(static_cast<int32_t>(x16));
+    name = *number == -3 ? "MACH_ARM_TRAP_ABSTIME" : "MACH_ARM_TRAP_CONTTIME";
+  } else if (static_cast<int64_t>(x16) < 0) {
+    kind = "mach";
+    *number = -static_cast<long long>(static_cast<int64_t>(x16));
+    name = idroid::trap::mach_name(static_cast<int>(*number));
+  } else if (x16 == 0) {
+    kind = "bsd_indirect";
+    *number = static_cast<long long>(xv[0]);
+    name = idroid::trap::bsd_name(static_cast<int>(*number));
+  } else {
+    kind = "bsd";
+    *number = static_cast<long long>(x16);
+    name = idroid::trap::bsd_name(static_cast<int>(*number));
+  }
+  (void)kind;
+  return name;
+}
+
+void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResources* res) {
+  const int host_tid = static_cast<int>(gettid());
+  if (idroid::current_thread() == nullptr) idroid::thread_prepare();
+  if (!g_thread_pacga_ready) {
+    std::fprintf(stderr, "translated_thread: stopped: software PACGA key is not initialized\n");
+    std::fflush(stderr);
+    std::abort();
+  }
+  IdroidExecRuntime* rt = nullptr;
+  int rc = idroid_exec_runtime_create_with_features(
+      g_thread_cache_dir.empty() ? nullptr : g_thread_cache_dir.c_str(),
+      IDROID_EXEC_FEATURE_SYSTEM_MODE, &rt);
+  if (rc != IDROID_EXEC_OK || rt == nullptr) {
+    std::fprintf(stderr, "translated_thread: runtime create failed: rc=%d (%s)\n", rc,
+                 idroid_exec_last_error());
+    std::fflush(stderr);
+    std::abort();
+  }
+  res->rt = rt;
+
+  std::map<uint64_t, uint64_t> own;
+  {
+    const auto ranges = shared_code_snapshot();
+    for (const auto& range : ranges) {
+      rc = idroid_exec_register_code_runtime(rt, range.first, range.second.data(),
+                                             range.second.size());
+      if (rc != IDROID_EXEC_OK) {
+        std::fprintf(stderr,
+                     "translated_thread: register_code at 0x%llx+0x%llx failed: rc=%d (%s)\n",
+                     static_cast<unsigned long long>(range.first),
+                     static_cast<unsigned long long>(range.second.size()), rc,
+                     idroid_exec_last_error());
+        std::fflush(stderr);
+        std::abort();
+      }
+      own[range.first] = range.first + range.second.size();
+    }
+  }
+  auto is_registered = [&own](uint64_t addr) {
+    auto it = own.upper_bound(addr);
+    if (it == own.begin()) return false;
+    --it;
+    return addr >= it->first && addr < it->second;
+  };
+
+  IdroidExecPauthContext* pauth = nullptr;
+  rc = idroid_exec_pauth_context_create_disabled_with_generic_key(
+      IDROID_EXEC_ADDRESS_SPACE, g_thread_pacga_key, &pauth);
+  if (rc != IDROID_EXEC_OK || pauth == nullptr) {
+    std::fprintf(stderr, "translated_thread: PA context create failed: rc=%d (%s)\n", rc,
+                 idroid_exec_last_error());
+    std::fflush(stderr);
+    std::abort();
+  }
+  res->pauth = pauth;
+
+  IdroidExecThread* th = nullptr;
+  rc = idroid_exec_thread_create(&th);
+  if (rc != IDROID_EXEC_OK || th == nullptr) {
+    std::fprintf(stderr, "translated_thread: thread create failed: rc=%d (%s)\n", rc,
+                 idroid_exec_last_error());
+    std::fflush(stderr);
+    std::abort();
+  }
+  res->th = th;
+
+  // entry.S idroid_enter_guest_regs: regs[0..7] = x0..x7, regs[8] = sp,
+  // regs[9] = pc, regs[10] = x18; x8..x17 and x19..x30 start at zero.
+  for (int r = 0; r < 8; ++r) idroid_exec_set_x(th, static_cast<uint32_t>(r), regs[r]);
+  for (int r = 8; r < 31; ++r)
+    if (r != 18) idroid_exec_set_x(th, static_cast<uint32_t>(r), 0);
+  idroid_exec_set_x(th, 18, regs[10]);
+  idroid_exec_set_sp(th, regs[8]);
+  idroid_exec_set_pc(th, regs[9]);
+  std::fprintf(stderr,
+               "translated_thread: tid=%d pc=0x%llx sp=0x%llx x18=0x%llx ranges=%zu\n", host_tid,
+               static_cast<unsigned long long>(regs[9]),
+               static_cast<unsigned long long>(regs[8]),
+               static_cast<unsigned long long>(regs[10]), own.size());
+  std::fflush(stderr);
+
+  auto abort_thread_stop = [host_tid](const char* what, uint64_t pc, const IdroidExecStop& stop) {
+    std::fprintf(stderr,
+                 "translated_thread stop=%s tid=%d pc=0x%llx trapping_pc=0x%llx blocks=%llu "
+                 "error=%s\n",
+                 what, host_tid, static_cast<unsigned long long>(pc),
+                 static_cast<unsigned long long>(stop.trapping_pc),
+                 static_cast<unsigned long long>(stop.blocks_executed),
+                 idroid_exec_last_error());
+    std::fflush(stderr);
+    std::abort();
+  };
+
+  for (;;) {
+    const uint64_t used = g_shared_blocks.load();
+    if (used >= g_shared_budget) {
+      std::fprintf(stderr, "translated_thread stop=BUDGET tid=%d blocks_used=%llu\n", host_tid,
+                   static_cast<unsigned long long>(used));
+      std::fflush(stderr);
+      break;
+    }
+    const uint64_t remaining = g_shared_budget - used;
+    IdroidExecStop stop{};
+    rc = IDROID_EXEC_OK;
+    g_fault_signal = 0;
+    const bool jumped = sigsetjmp(g_fault_jmp, 1) != 0;
+    if (jumped) {
+      uint64_t pc = 0;
+      idroid_exec_get_pc(th, &pc);
+      std::fprintf(stderr,
+                   "translated_thread stop=FAULT tid=%d signal=%d address=0x%llx host_rip=0x%llx "
+                   "guest_pc=0x%llx error=%s\n",
+                   host_tid, static_cast<int>(g_fault_signal),
+                   static_cast<unsigned long long>(g_fault_address),
+                   static_cast<unsigned long long>(g_fault_host_rip),
+                   static_cast<unsigned long long>(pc), idroid_exec_last_error());
+      print_nearest_mapping(g_fault_address);
+      std::fflush(stderr);
+      std::abort();
+    }
+    rc = idroid_exec_run_with_system_and_pauth(rt, th, pauth, 0, 0, remaining, &stop);
+    g_shared_blocks.fetch_add(stop.blocks_executed);
+    if (rc != IDROID_EXEC_OK) {
+      uint64_t pc = 0;
+      idroid_exec_get_pc(th, &pc);
+      abort_thread_stop("ERROR", pc, stop);
+    }
+    if (stop.reason == IDROID_EXEC_STOP_SVC) {
+      uint64_t x16 = 0, xv[4] = {};
+      idroid_exec_get_x(th, 16, &x16);
+      for (int r = 0; r < 4; ++r) idroid_exec_get_x(th, static_cast<uint32_t>(r), &xv[r]);
+      const char* kind = "?";
+      long long number = 0;
+      const char* name = classify_svc(xv, x16, kind, &number);
+      std::fprintf(stderr,
+                   "translated_thread svc: tid=%d x16=0x%llx number=%lld name=%s pc=0x%llx "
+                   "blocks=%llu\n",
+                   host_tid, static_cast<unsigned long long>(x16), number, name,
+                   static_cast<unsigned long long>(stop.trapping_pc),
+                   static_cast<unsigned long long>(stop.blocks_executed));
+      std::fflush(stderr);
+      idroid_exec_set_pc(th, stop.exception_return_pc);
+      idroid_exec_bind_thread(th);
+      ucontext_t uc{};
+      g_fault_signal = 0;
+      const bool trap_jumped = sigsetjmp(g_fault_jmp, 1) != 0;
+      if (!trap_jumped) {
+        idroid::trap::dispatch(&uc);
+        idroid_exec_bind_thread(nullptr);
+        std::fflush(stderr);
+      } else {
+        idroid_exec_bind_thread(nullptr);
+        uint64_t pc = 0;
+        idroid_exec_get_pc(th, &pc);
+        std::fprintf(stderr,
+                     "translated_thread stop=FAULT_IN_TRAP tid=%d signal=%d address=0x%llx "
+                     "host_rip=0x%llx guest_pc=0x%llx error=%s\n",
+                     host_tid, static_cast<int>(g_fault_signal),
+                     static_cast<unsigned long long>(g_fault_address),
+                     static_cast<unsigned long long>(g_fault_host_rip),
+                     static_cast<unsigned long long>(pc), idroid_exec_last_error());
+        print_nearest_mapping(g_fault_address);
+        std::fflush(stderr);
+        std::abort();
+      }
+      uint64_t exec_entry = 0, exec_sp = 0, exec_exe_mh = 0, exec_dyld_mh = 0;
+      if (idroid::proc::translated_exec_take(&exec_entry, &exec_sp, &exec_exe_mh, &exec_dyld_mh)) {
+        std::fprintf(stderr,
+                     "translated_thread stop=ERROR tid=%d error=execve on a secondary translated "
+                     "thread is not implemented\n",
+                     host_tid);
+        std::fflush(stderr);
+        std::abort();
+      }
+      continue;
+    }
+    if (stop.reason == IDROID_EXEC_STOP_UNMAPPED) {
+      uint64_t pc = 0;
+      idroid_exec_get_pc(th, &pc);
+      if (is_registered(pc)) {
+        std::fprintf(stderr,
+                     "translated_thread stop=ERROR tid=%d pc=0x%llx error=pc already inside a "
+                     "registered range but runtime reported UnmappedTarget\n",
+                     host_tid, static_cast<unsigned long long>(pc));
+        std::fflush(stderr);
+        std::abort();
+      }
+      uint64_t shared_lo = 0;
+      std::vector<uint8_t> shared_bytes;
+      if (shared_code_covering(pc, &shared_lo, &shared_bytes)) {
+        rc = idroid_exec_register_code_runtime(rt, shared_lo, shared_bytes.data(),
+                                               shared_bytes.size());
+        if (rc != IDROID_EXEC_OK) {
+          std::fprintf(stderr,
+                       "translated_thread stop=ERROR tid=%d rc=%d pc=0x%llx error=lazy shared "
+                       "register_code at 0x%llx+0x%llx failed: %s\n",
+                       host_tid, rc, static_cast<unsigned long long>(pc),
+                       static_cast<unsigned long long>(shared_lo),
+                       static_cast<unsigned long long>(shared_bytes.size()),
+                       idroid_exec_last_error());
+          std::fflush(stderr);
+          std::abort();
+        }
+        own[shared_lo] = shared_lo + shared_bytes.size();
+        continue;
+      }
+      const std::vector<HostMap> maps = read_host_maps();
+      const HostMap* holder = nullptr;
+      for (const HostMap& m : maps) {
+        if (pc >= m.lo && pc < m.hi) {
+          holder = &m;
+          break;
+        }
+      }
+      if (holder == nullptr || holder->perms[0] != 'r' || pc + 4 > holder->hi) {
+        std::fprintf(stderr,
+                     "translated_thread stop=UNMAPPED tid=%d reason=%u pc=0x%llx error=guest pc "
+                     "is not in a readable host mapping\n",
+                     host_tid, IDROID_EXEC_STOP_UNMAPPED, static_cast<unsigned long long>(pc));
+        std::fflush(stderr);
+        std::abort();
+      }
+      const uint64_t page_base = idroid::vm::round_down(pc);
+      uint64_t base = std::max(page_base, holder->lo) & ~3ull;
+      const uint64_t end = std::min(page_base + idroid::vm::kPage, holder->hi);
+      if (base > pc || end < pc + 4 || end - base < 4) {
+        std::fprintf(stderr,
+                     "translated_thread stop=UNMAPPED tid=%d reason=%u pc=0x%llx error=cannot form "
+                     "a readable window [0x%llx,0x%llx)\n",
+                     host_tid, IDROID_EXEC_STOP_UNMAPPED, static_cast<unsigned long long>(pc),
+                     static_cast<unsigned long long>(base), static_cast<unsigned long long>(end));
+        std::fflush(stderr);
+        std::abort();
+      }
+      rc = idroid_exec_register_code_runtime(rt, base, reinterpret_cast<const uint8_t*>(base),
+                                             static_cast<size_t>(end - base));
+      if (rc != IDROID_EXEC_OK) {
+        std::fprintf(stderr,
+                     "translated_thread stop=ERROR tid=%d rc=%d pc=0x%llx error=lazy "
+                     "register_code at 0x%llx+0x%llx failed: %s\n",
+                     host_tid, rc, static_cast<unsigned long long>(pc),
+                     static_cast<unsigned long long>(base),
+                     static_cast<unsigned long long>(end - base), idroid_exec_last_error());
+        std::fflush(stderr);
+        std::abort();
+      }
+      own[base] = end;
+      shared_code_add(base, reinterpret_cast<const uint8_t*>(base),
+                      static_cast<size_t>(end - base));
+      continue;
+    }
+    uint64_t pc = 0;
+    idroid_exec_get_pc(th, &pc);
+    abort_thread_stop(stop_reason_name(stop.reason), pc, stop);
+  }
+}
+
+}  // namespace
+
+extern "C" void idroid_translated_guest_thread_enter(const uint64_t* regs) {
+  TranslatedThreadResources res{};
+  pthread_cleanup_push(cleanup_translated_thread, &res);
+  translated_guest_thread_body(regs, &res);
+  pthread_cleanup_pop(1);
+  pthread_exit(nullptr);
+}
 
 int idroid_exec_selftest_main(int argc, char** argv) {
   bool requested = false;

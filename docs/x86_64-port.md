@@ -365,6 +365,26 @@ notice.
    translation (runtime, as now, or ahead of time) for the arm64e-only programs. The translated
    backend stays the main path; steps for thread creation and signal delivery come first.
    Estimates for a native backend (4-6 engineer-months to run a shell) are an agent's, unmeasured.
+3u. **Guest threads on the translated backend (reproduced):** `create_host_thread` is now a real
+   `pthread_create` (with the same blocked signal set as the native one). The translator's block
+   runtime is not `Send`/`Sync`, so every guest thread builds its own runtime, thread context and
+   pointer-authentication context on its own host thread; guest memory is the same address space,
+   so only the translated code caches differ. The code ranges a thread may run are kept in one
+   mutex-protected registry that each new thread replays into its runtime; the fault and
+   `sigsetjmp` state is per thread, and the block budget of `--budget` is shared. Reproduced:
+   `id` prints its `uid=0(root) gid=0(wheel) groups=...` line, `sw_vers` prints
+   `ProductName: macOS`, `ProductVersion: 27.2.1`, `BuildVersion: 26B131`, `plutil -p` of the
+   system version plist prints it, all with `guest_exit: status=0`; the earlier programs, the
+   self-test (CASE 1-10 PASS, CASE 11 AUTH_FAILED) and the probe (4963/37) are unchanged. The audit
+   found that the option-OFF x86_64 build stopped linking (`threads_retired_reset` had lost its
+   stub there); fixed, both build modes link. Still missing: delivery of caught signals,
+   `ruby -e` (passes thread creation, did not finish in 16M blocks), `sysctl` oids, Mach
+   messaging between processes, `launchd`.
+3v. **The Rosetta cryptex is in the same IPSW (metadata checked):** the central directory of
+   `UniversalMac_27.2.1_26B131_Restore.ipsw` (1602 entries) lists `141-12278-177.dmg`, 6484393984
+   bytes (5603116640 deflated); the build manifest of an agent names it as `Cryptex1,RosettaOS`.
+   `fwprep` reads only the OS and App cryptex today. Nobody has downloaded or opened it yet, so
+   whether it holds an x86_64 shared cache is unverified.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

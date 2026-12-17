@@ -6,11 +6,13 @@
 // references, so the tree can compile, link and report its CLI errors.
 // Each stub prints "x86_64 host: <name> not implemented" and aborts.
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/types.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -18,6 +20,7 @@
 #include "avc.h"
 #include "guest_ctx.h"
 #include "isa_compat.h"
+#include "proc.h"
 #include "signals.h"
 #include "trap.h"
 
@@ -48,25 +51,67 @@ void set_sp(ucontext_t&, uint64_t) { not_implemented("idroid::guest::set_sp"); }
 uint32_t g_probe_after = 2000;
 
 #if defined(IDROID_X86_TRANSLATOR)
-// The translated backend has one guest thread per host thread; run_dyld_run
-// creates the main thread's real ThreadHost state (thread port, TSD, tid) here
-// instead of leaving current_thread() null, so the portable Mach/BSD traps see
-// the same per-thread fields the native backend sets up in thread_prepare().
+// The translated backend has one guest thread per host thread. Each host thread
+// that runs guest code gets its own thread_local ThreadHost; kernel-internal
+// host threads (kevent's epoll/timer/proc threads) never call thread_prepare,
+// so current_thread() returns nullptr on them as on the native backend.
 namespace {
-ThreadHost g_translated_main_thread{};
-bool g_translated_main_thread_ready = false;
+thread_local ThreadHost g_translated_thread{};
+thread_local bool g_translated_thread_ready = false;
+// Live registered guest threads (mirrors signals.cpp's g_live table so
+// thread_registered()/thread_retire() are honest for PTHREAD_START_SUSPENDED).
+constexpr int kMaxLive = 1024;
+std::atomic<ThreadHost*> g_live[kMaxLive];
+
+void live_add(ThreadHost* th) {
+  for (auto& slot : g_live) {
+    ThreadHost* none = nullptr;
+    if (slot.compare_exchange_strong(none, th)) return;
+  }
+  std::fprintf(stderr, "x86_64 translated guest: more than %d threads\n", kMaxLive);
+  std::fflush(stderr);
+  std::abort();
 }
+
+void live_remove(ThreadHost* th) {
+  for (auto& slot : g_live) {
+    ThreadHost* was = th;
+    if (slot.compare_exchange_strong(was, nullptr)) return;
+  }
+}
+}  // namespace
+
 ThreadHost* current_thread() {
-  return g_translated_main_thread_ready ? &g_translated_main_thread : nullptr;
+  return g_translated_thread_ready ? &g_translated_thread : nullptr;
 }
-ThreadHost* thread_prepare_translated_main() {
-  ThreadHost* th = &g_translated_main_thread;
+ThreadHost* thread_prepare() {
+  ThreadHost* th = &g_translated_thread;
   std::memset(th, 0, sizeof *th);
   th->magic = ThreadHost::kMagic;
   th->host_tid = static_cast<int32_t>(gettid());
   th->altstack_flags = 0x0004;  // Darwin SS_DISABLE, as thread_prepare sets
-  g_translated_main_thread_ready = true;
+  g_translated_thread_ready = true;
+  live_add(th);
   return th;
+}
+ThreadHost* thread_prepare_translated_main() { return thread_prepare(); }
+bool thread_registered(const ThreadHost* th) {
+  for (auto& slot : g_live)
+    if (slot.load(std::memory_order_acquire) == th) return true;
+  return false;
+}
+void thread_retire() {
+  ThreadHost* th = current_thread();
+  if (!th) return;
+  live_remove(th);
+  g_translated_thread_ready = false;
+}
+void threads_retired_reset() {
+  ThreadHost* self = current_thread();
+  for (auto& slot : g_live) {
+    ThreadHost* p = slot.load(std::memory_order_acquire);
+    if (p && p != self) slot.store(nullptr);
+  }
 }
 void probe_tick() {}
 #else
@@ -75,15 +120,15 @@ bool guest_sigreturn(ThreadHost*, ucontext_t*, uint64_t, int, int*) {
 }
 ThreadHost* current_thread() { not_implemented("idroid::current_thread"); }
 #endif
+#if !defined(IDROID_X86_TRANSLATOR)
 ThreadHost* thread_prepare() { not_implemented("idroid::thread_prepare"); }
 bool thread_registered(const ThreadHost*) { not_implemented("idroid::thread_registered"); }
 void thread_retire() { not_implemented("idroid::thread_retire"); }
-#if defined(IDROID_X86_TRANSLATOR)
-// The translated backend has no native signals.cpp retired-stack list; the
-// single translated main thread has no retired ThreadHost blocks to release.
-void threads_retired_reset() {}
-#else
 void threads_retired_reset() { not_implemented("idroid::threads_retired_reset"); }
+#endif
+#if defined(IDROID_X86_TRANSLATOR)
+// The translated backend has no native signals.cpp retired-stack list;
+// threads_retired_reset() above keeps only the surviving thread in g_live.
 #endif
 int thread_suspend_port(uint32_t) { not_implemented("idroid::thread_suspend_port"); }
 int thread_resume_port(uint32_t) { not_implemented("idroid::thread_resume_port"); }
@@ -117,9 +162,44 @@ void guest_signals_on_exec(ThreadHost*) { not_implemented("idroid::guest_signals
 // absent on the translated backend; those stop honestly at the aborting stubs.
 int guest_sigsuspend(ThreadHost*, uint32_t) { not_implemented("idroid::guest_sigsuspend"); }
 
+#if defined(IDROID_X86_TRANSLATOR)
+// Same as signals.cpp:86-99: block internal and deliverable guest signals in
+// the new host thread. The translated backend has no host signal delivery, but
+// blocking the same set keeps guest-targeted signals from killing kernel threads.
+// On x86_64 translated code and trap dispatch run on this host pthread stack with
+// guest sp held only in the translated register state, so a caller-requested
+// native arm64 guest stack size (64 KiB in kernel/threads.cpp) is too small for a
+// host stack; raise it to 2 MiB for the host thread (guest stack memory unchanged).
+int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
+  static constexpr int kDeliverableDarwinSigs[] = {
+      1, 2, 3, 6, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30, 31};
+  sigset_t set, old;
+  sigemptyset(&set);
+  sigaddset(&set, kDumpSignal);
+  sigaddset(&set, kSuspendSignal);
+  for (int dsig : kDeliverableDarwinSigs) {
+    int lsig = proc::darwin_signal_to_linux(dsig);
+    if (lsig > 0) sigaddset(&set, lsig);
+  }
+  pthread_attr_t host_attr;
+  bool use_host_attr = false;
+  if (attr != nullptr) {
+    host_attr = *attr;
+    size_t ss = 0;
+    if (pthread_attr_getstacksize(&host_attr, &ss) == 0 && ss < (2u << 20)) {
+      if (pthread_attr_setstacksize(&host_attr, 2u << 20) == 0) use_host_attr = true;
+    }
+  }
+  pthread_sigmask(SIG_BLOCK, &set, &old);
+  int r = pthread_create(t, use_host_attr ? &host_attr : attr, main, arg);
+  pthread_sigmask(SIG_SETMASK, &old, nullptr);
+  return r;
+}
+#else
 int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) {
   not_implemented("idroid::create_host_thread");
 }
+#endif
 
 void install_signal_handlers() { not_implemented("idroid::install_signal_handlers"); }
 void install_seccomp() { not_implemented("idroid::install_seccomp"); }
@@ -207,9 +287,17 @@ int mac_create_session(void*, void*, void*, void*, void*, void*, void*) {
 }  // namespace idroid::avc
 
 extern "C" {
+#if defined(IDROID_X86_TRANSLATOR)
+extern void idroid_translated_guest_thread_enter(const uint64_t* regs);
+#endif
 
-void idroid_enter_guest_regs(const uint64_t*) {
+void idroid_enter_guest_regs(const uint64_t* regs) {
+#if defined(IDROID_X86_TRANSLATOR)
+  idroid_translated_guest_thread_enter(regs);
+  __builtin_unreachable();
+#else
   not_implemented("idroid_enter_guest_regs");
+#endif
 }
 void idroid_fast_svc_entry() { not_implemented("idroid_fast_svc_entry"); }
 int idroid_guest_store32(void*, uint32_t) { not_implemented("idroid_guest_store32"); }
