@@ -1,0 +1,151 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+--- a/crates/stela-compiler/src/block.rs
++++ b/crates/stela-compiler/src/block.rs
+@@ -507,6 +507,11 @@
+         self.options.profile()
+     }
+ 
++    /// The memory checks this plan was compiled with.
++    pub fn memory_checks(&self) -> crate::x86_64::MemoryChecks {
++        self.options.memory_checks()
++    }
++
+     #[cfg(test)]
+     fn parsed(&self) -> &ParsedBlock {
+         match &self.stage {
+--- a/crates/stela-engine/src/artifact.rs
++++ b/crates/stela-engine/src/artifact.rs
+@@ -5,6 +5,7 @@
+ use alloc::{string::String, vec::Vec};
+ use serde::{Deserialize, Serialize};
+ use stela_compiler::GuestAddress;
++use stela_compiler::x86_64::TopByte;
+ use stela_contracts::{Refusal, refuse};
+ 
+ #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+@@ -19,6 +20,14 @@
+     /// their serialized cache key unchanged.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub memory_specialization_sha256: Option<String>,
++    /// Top-byte rule of the generated memory checks; absent means Kept, so
++    /// untagged translation identities are unchanged.
++    #[serde(default, skip_serializing_if = "is_kept_top_byte")]
++    pub top_byte: TopByte,
++}
++
++fn is_kept_top_byte(top_byte: &TopByte) -> bool {
++    *top_byte == TopByte::Kept
+ }
+ 
+ #[derive(Serialize, Deserialize, Debug, Clone)]
+--- a/crates/stela-engine/src/artifact/prepare.rs
++++ b/crates/stela-engine/src/artifact/prepare.rs
+@@ -157,6 +157,7 @@
+             abi: "context block ABI".into(),
+             target_cpu: "x86 baseline".into(),
+             memory_specialization_sha256: None,
++            top_byte: stela_compiler::x86_64::TopByte::Kept,
+         };
+         // These bytes are never mapped or executed.
+         let native = b"immutable original native snapshot";
+--- a/crates/stela-engine/src/blocks.rs
++++ b/crates/stela-engine/src/blocks.rs
+@@ -33,6 +33,7 @@
+ };
+ #[cfg(feature = "std")]
+ use std::path::PathBuf;
++use stela_compiler::x86_64::TopByte;
+ use stela_compiler::{
+     CompileError, GuestAddress,
+     block::{
+@@ -89,6 +90,7 @@
+     address_space: u64,
+     profile: BlockProfile,
+     target: stela_compiler::TargetCpu,
++    top_byte: TopByte,
+     preparation: ArtifactPreparation,
+     next_generation: u64,
+     regions: BTreeMap<u64, CodeRegion>,
+@@ -144,6 +146,25 @@
+         self.profile
+     }
+ 
++    /// The top-byte rule of the generated memory range checks.
++    pub fn top_byte(&self) -> TopByte {
++        self.top_byte
++    }
++
++    /// Select the top-byte rule of the generated memory range checks
++    /// (default [`TopByte::Kept`]). The translated guest runs with the
++    /// equivalent of TCR_EL1.TBI0 for EL0 addresses.
++    pub fn with_top_byte(mut self, top_byte: TopByte) -> Self {
++        self.top_byte = top_byte;
++        self
++    }
++
++    /// Compiler options with this runtime's memory checks.
++    pub(crate) fn options(&self) -> stela_compiler::Options {
++        let options = stela_compiler::Options::new(self.profile, self.target);
++        options.with_memory_checks(options.memory_checks().with_top_byte(self.top_byte))
++    }
++
+     /// A permission service must not bypass immutable-source visibility or
+     /// invalidation by presenting registered code as an ordinary data mapping.
+     pub fn source_overlaps(&self, address: u64, bytes: u64) -> bool {
+@@ -892,7 +913,7 @@
+         let offset = (block_pc - base) as usize;
+         let available = ((region.source.len() - offset) / 4).min(MAX_BLOCK_INSTRUCTIONS) * 4;
+         let window = &region.source[offset..offset + available];
+-        let options = stela_compiler::Options::new(self.profile, self.target);
++        let options = self.options();
+         let planned = if self.profile.has(Features::LEAF) {
+             analyze_with_profile(window, GuestAddress(block_pc), self.profile).map(|analysis| {
+                 (
+--- a/crates/stela-engine/src/blocks/aot.rs
++++ b/crates/stela-engine/src/blocks/aot.rs
+@@ -81,6 +81,7 @@
+             address_space,
+             profile,
+             target,
++            top_byte: TopByte::Kept,
+             preparation,
+             next_generation: 0,
+             regions: BTreeMap::new(),
+@@ -149,7 +150,7 @@
+         let plan = CompilationPlan::new(
+             window,
+             pc,
+-            &stela_compiler::Options::new(self.profile, self.target),
++            &self.options(),
+         )?
+         .with_resident_loops();
+         let profile = plan.profile();
+--- a/crates/stela-engine/src/blocks/discovery.rs
++++ b/crates/stela-engine/src/blocks/discovery.rs
+@@ -113,7 +113,7 @@
+         let available = ((region.source.len() - offset) / 4).min(MAX_BLOCK_INSTRUCTIONS) * 4;
+         let generation = region.generation;
+         let window = &region.source[offset..offset + available];
+-        let options = stela_compiler::Options::new(self.profile, self.target);
++        let options = self.options();
+         // A leaf plan uses a different parser and consumes the entire window.
+         let planned = if self.profile.has(Features::LEAF) {
+             analyze_with_profile(window, pc, self.profile)
+--- a/crates/stela-engine/src/lib.rs
++++ b/crates/stela-engine/src/lib.rs
+@@ -166,6 +166,7 @@
+         abi: profile.abi(),
+         target_cpu: target.id(),
+         memory_specialization_sha256: None,
++        top_byte: stela_compiler::x86_64::TopByte::Kept,
+     };
+     prepare(identity, root, None, profile, || {
+         stela_compiler::compile(source, base, &stela_compiler::Options::new(profile, target))
+@@ -267,6 +268,7 @@
+             profile,
+             plan.memory_requirements(),
+         )?,
++        top_byte: plan.memory_checks().top_byte,
+     })
+ }
+ 

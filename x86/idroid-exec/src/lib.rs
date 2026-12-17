@@ -27,6 +27,7 @@ use stela_compiler::block::{
 use stela_compiler::{
     CompileErrorKind, GuestAddress, GuestState, Options, UnsupportedReason,
 };
+use stela_compiler::x86_64::TopByte;
 use stela_engine::blocks::{BlockRuntime, StopReason, ThreadState};
 use stela_engine::pauth::{Context as PauthContext, Keys as PauthKeys};
 use stela_engine::memory::{MemoryRegionSpec, OwnedMemory};
@@ -662,7 +663,12 @@ fn runtime_create_impl(
         return engine_error(format_args!("create cache directory {:?}: {error}", path));
     }
 
-    let runtime = BlockRuntime::new_with_profile(1, path.clone(), profile);
+    let mut runtime = BlockRuntime::new_with_profile(1, path.clone(), profile);
+    if profile == BlockProfile::new(Features::SYSTEM_MODE) {
+        // The translated guest is EL0 code running with TBI0 on: generated
+        // memory checks ignore the top byte of lower-range addresses.
+        runtime = runtime.with_top_byte(TopByte::Lower);
+    }
     let handle = Box::new(IdroidExecRuntime {
         runtime,
         memory: Vec::new(),
@@ -1737,7 +1743,9 @@ pub extern "C" fn idroid_exec_translate_block(
         }
         let available = ((bytes.len() - offset) / 4).min(MAX_BLOCK_INSTRUCTIONS) * 4;
         let window = &bytes[offset..offset + available];
-        let options = Options::new(rt.runtime.profile(), rt.runtime.target_cpu());
+        let base_options = Options::new(rt.runtime.profile(), rt.runtime.target_cpu());
+        let options = base_options
+            .with_memory_checks(base_options.memory_checks().with_top_byte(rt.runtime.top_byte()));
         let (analysis, plan_result) = match analyze_and_plan(window, GuestAddress(pc), &options) {
             Ok(parsed) => parsed,
             Err(error) => {

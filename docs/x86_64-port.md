@@ -558,6 +558,27 @@ notice.
    `0x180430540` ended `centaurid`, `logind` (three times), `smd`, `configd`, `tccd`, `XProtect`,
    `auearlyboot` and `aidearlyboot` with signal 11, so one library routine and one cause stop
    many daemons. Next: make the block runtime strip the top byte.
+3ah. **Top-byte-ignore in the block runtime (audited; WindowServer is started for the first
+   time):** Stela patch 0007 gives `BlockRuntime` a top-byte setting (it was always "kept"), makes
+   every place that builds block options use it (block discovery, ahead-of-time preparation, the
+   fault diagnosis of 3ag) and binds it into the translation-cache identity; the shim selects
+   `TopByte::Lower` (the equivalent of the top-byte-ignore bit for low addresses) for the system
+   mode runtime. `CASE 11` (a classic poisoned pointer with a non-zero top byte) still ends as an
+   authentication failure, which was the risk of this change. In my audit `centaurid` ends with
+   exit 0 (three further runs: exit 0 each), and in the agent's runs `logind` passes the old
+   guest pc `0x180430540` and later ends at a `brk #1` (signal 5), and `centaurid`, `XProtect`,
+   `auearlyboot` and `aidearlyboot` end cleanly. In a 19-minute launchd run (killed, budget not
+   reached) the agent saw `WindowServer` exec'd and these still dying with signal 11: at guest pc
+   `0x1858de3c4` (`sub sp, sp, #32`; `backgroundtaskmanagementd` 14 times, `iconservicesd`,
+   `XProtectPluginService`, `WindowServer` 4 times, `runningboardd`, `nehelper`, `lsd`) and at
+   `0x185555f04` (`ldr x6, [x1], #8`), the fault addresses lying in a guest reservation with no
+   access rights (the agent could not tell a real guest access from a translator gap); one
+   `invalid block native source map offset` stop in `tccd`. In one of my audit runs of
+   `centaurid` a host fault appeared once: `stop=FAULT_IN_TRAP signal=11 address=0x0` with the
+   host address inside `idroid::shm::Lock::lock()` (shared code, a null dereference) after a
+   `mach_msg2_trap`; three reruns did not repeat it, so it is intermittent and open. Tagged
+   pointers are still not untagged in shared syscall code (`gp<>`, `range_in_guest`); none was seen
+   in the logged arguments of `centaurid` and `logind`.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
