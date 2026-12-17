@@ -600,6 +600,31 @@ notice.
    `0x180547c20`, about 10 million blocks), without changing the exit status; not understood. A
    `logd` stop at a `wfe` instruction (`0xd503205f`, reported as signal 4) is open too. Neither
    450-million-block launchd run reached the budget.
+3aj. **Second route: an Intel guest that runs natively on an x86_64 host (facts, audited).** The
+   macOS 27.2.1 guest of this project is arm64, so on x86_64 every guest instruction has to be
+   translated (steps 3a-3ai) and that costs speed. Another route runs a macOS built for Intel
+   directly on the host CPU, with `ikernel` standing in for the kernel as on arm64. Apple's
+   recovery service still serves an Intel macOS 26 to `macrecovery.py` (Acidanthera, MIT): the
+   `Mac-27AD2F918AE68F61` board returned macOS **26.6.2, build 25G83** (not 27; `boards.json`
+   lists 26.7.1 as that board's newest), a 960 MB `BaseSystem.dmg` whose chunklist verified. `7z`
+   extracts its HFS+ volume (35 absolute symlinks need recreating): 50,364 files, 2.3 GB, with
+   `/usr/lib/dyld`, `/sbin/launchd`, `/bin/sh`, `/usr/libexec/xpcproxy`, `WindowServer` and
+   `dyld_shared_cache_x86_64` (+`.01`) as x86_64 Mach-O. I checked on the x86 machine: file types,
+   version, 168 `syscall` instructions in dyld, file count and size. The tree is Apple data, kept
+   only on that machine, never committed. What an agent read from it (mnemonics and numbers only):
+   guest system calls are the `syscall` instruction with the class in `eax` (`0x01` Mach traps,
+   `0x02` BSD, `0x03` machine; `sysenter` and `int 0x80` do not occur in dyld or libsystem_kernel),
+   the fourth argument moved from `rcx` to `r10`, errors flagged in the carry flag; the commpage is
+   addressed as `0x7fffffe00000` + small offsets (`0x10`, `0x1e`, `0x44`, `0x50`, `0xc0`, `0x100`
+   in dyld); the thread base is set by machine call `0x3000003` (`__thread_set_tsd_base`) and
+   dyld reads `%gs:`; `__bsdthread_register` is BSD call `0x16e`; dyld is a static non-PIE
+   `DYLINKER` with `__TEXT` at `0x0`, started by `LC_UNIXTHREAD` (`rip 0x4e50`), while launchd and
+   the apps are PIE with `LC_MAIN` and `__TEXT` at `0x100000000`; the cache maps at
+   `0x7ff800000000` and `0x7ff900000000`. Linux `mmap_min_addr` is 65536, so dyld cannot sit at
+   `0x0` without a slide. Not known yet: whether a native run reaches a desktop at all (the
+   Metal path of this project is built for the arm64 guest), what an Intel guest needs from a GPU
+   device, and the cached libsystem_kernel versus the standalone copy. This is a different guest
+   (26.6.2 Intel, not 27.2.1), so it complements the translated route and does not replace it.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
