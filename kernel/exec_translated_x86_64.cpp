@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <dirent.h>
 #include <fcntl.h>
 #include <limits>
 #include <map>
@@ -58,6 +59,8 @@
 namespace idroid {
 extern char g_exe_path[1024];
 ThreadHost* thread_prepare_translated_main();
+bool guest_signals_deliver_stop(ThreadHost* th, int dsig, uint64_t fault_addr, int si_code,
+                                uint64_t pc);
 }  // namespace idroid
 
 namespace {
@@ -139,6 +142,71 @@ const char* stop_reason_name(uint32_t reason) {
     case IDROID_EXEC_STOP_UNMAPPED: return "UNMAPPED";
     default: return "UNKNOWN";
   }
+}
+
+// Guest-caused translator stops are delivered as Darwin signals on the
+// translated backend, matching the native backend's signals.cpp crash path.
+// Stop reasons that are harness/translator failures (ERROR rc, unresolved
+// UNMAPPED, ADDRESS/stop-pc sentinel, budget, SVC) are not guest signals.
+struct GuestStopSignal {
+  int dsig = 0;       // Darwin signal number (same numeric value as Linux here)
+  int si_code = 0;
+  uint64_t fault_addr = 0;
+};
+
+bool guest_signal_for_stop(const IdroidExecStop& stop, const char* err, uint64_t pc,
+                           GuestStopSignal* out) {
+  out->fault_addr = pc;
+  switch (stop.reason) {
+    case IDROID_EXEC_STOP_BRK:  // Stela SynchronousTrap SoftwareBreakpoint
+      out->dsig = SIGTRAP;
+      out->si_code = 1;  // TRAP_BRKPT
+      return true;
+    case IDROID_EXEC_STOP_UNSUPPORTED:  // Stela Unsupported instruction
+    case IDROID_EXEC_STOP_PAUTH_REQUIRED:
+      out->dsig = SIGILL;
+      out->si_code = 1;  // ILL_ILLOPC
+      return true;
+    case IDROID_EXEC_STOP_SYSTEM:
+      // HostSystemDispatcher reports BRK/HLT/undefined/unknown system
+      // instructions as SystemFailure; SoftwareBreakpoint is brk #imm
+      // (SIGTRAP), every other system failure is an illegal instruction.
+      if (stop.trap_kind == IDROID_EXEC_TRAP_BRK ||
+          (err && std::strstr(err, "SoftwareBreakpoint") != nullptr)) {
+        out->dsig = SIGTRAP;
+        out->si_code = 1;
+      } else {
+        out->dsig = SIGILL;
+        out->si_code = 1;
+      }
+      return true;
+    case IDROID_EXEC_STOP_OTHER:
+      if (err && std::strstr(err, "FloatingPoint") != nullptr) {
+        out->dsig = SIGFPE;
+        out->si_code = 1;
+      } else if (err && (std::strstr(err, "poisoned") != nullptr ||
+                         std::strstr(err, "Noncanonical") != nullptr ||
+                         std::strstr(err, "Unaligned") != nullptr)) {
+        out->dsig = SIGSEGV;
+        out->si_code = 1;
+      } else {
+        out->dsig = SIGILL;
+        out->si_code = 1;
+      }
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool guest_signal_for_fault(int host_sig, uint64_t guest_pc, uint64_t fault_addr,
+                            GuestStopSignal* out) {
+  if (host_sig != SIGSEGV && host_sig != SIGBUS) return false;
+  if (!idroid::vm::in_guest(guest_pc)) return false;
+  out->dsig = host_sig == SIGBUS ? SIGBUS : SIGSEGV;
+  out->si_code = host_sig == SIGBUS ? 2 : 1;  // BUS_ADRERR / SEGV_MAPERR
+  out->fault_addr = fault_addr;
+  return true;
 }
 
 // Fixed caller-supplied test keys, not host randomness: IA, IB, DA, DB words.
@@ -1259,11 +1327,14 @@ bool g_thread_pacga_ready = false;
 std::string g_thread_cache_dir;
 std::atomic<uint64_t> g_shared_blocks{0};
 uint64_t g_shared_budget = 0;
+volatile sig_atomic_t g_budget_root_requested = 0;
+int g_harness_budget_signal = 0;
 
-// Stop the whole harness cleanly when the global translated-block budget is
-// exhausted: kill remaining guest host processes and leave with status 3
-// instead of letting a secondary thread's budget stop become a host abort.
-[[noreturn]] void harness_budget_exit(int host_tid) {
+void harness_budget_root_signal(int) {
+  g_budget_root_requested = 1;
+}
+
+[[noreturn]] void harness_budget_root_exit(int host_tid) {
   std::fprintf(diag(), "dyld_run_summary: blocks=%llu (block budget exhausted in thread %d)\n",
                static_cast<unsigned long long>(g_shared_blocks.load()), host_tid);
   std::fprintf(diag(), "harness: block budget exhausted\n");
@@ -1273,6 +1344,27 @@ uint64_t g_shared_budget = 0;
   for (int i = 0; i < n; ++i)
     if (pids[i] > 0 && pids[i] != getpid()) kill(pids[i], SIGKILL);
   _exit(3);
+}
+
+// Stop the whole harness cleanly when the global translated-block budget is
+// exhausted: kill remaining guest host processes and leave with status 3
+// instead of letting a secondary thread's budget stop become a host abort.
+// A forked guest process that hits the budget first only signals the root
+// harness process (pid 1's host process), which does the kill and exits 3.
+[[noreturn]] void harness_budget_exit(int host_tid) {
+  const pid_t root = g_dyld_run_root_host_pid;
+  if (root > 0 && getpid() != root) {
+    std::fprintf(diag(),
+                 "dyld_run_summary: blocks=%llu (block budget exhausted in thread %d of child %d)\n",
+                 static_cast<unsigned long long>(g_shared_blocks.load()), host_tid,
+                 static_cast<int>(getpid()));
+    std::fprintf(diag(), "harness: block budget exhausted in child, signalling root harness %d\n",
+                 static_cast<int>(root));
+    std::fflush(diag());
+    if (g_harness_budget_signal > 0) kill(root, g_harness_budget_signal);
+    for (;;) pause();
+  }
+  harness_budget_root_exit(host_tid);
 }
 }  // namespace
 
@@ -1302,6 +1394,18 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, bool log_load, 
   }
   g_dyld_run_hook_active = true;
   g_dyld_run_root_host_pid = getpid();
+  g_harness_budget_signal = SIGRTMIN;
+  {
+    struct sigaction bsa {};
+    bsa.sa_handler = harness_budget_root_signal;
+    sigemptyset(&bsa.sa_mask);
+    bsa.sa_flags = 0;
+    sigaction(g_harness_budget_signal, &bsa, nullptr);
+    sigset_t bs;
+    sigemptyset(&bs);
+    sigaddset(&bs, g_harness_budget_signal);
+    pthread_sigmask(SIG_UNBLOCK, &bs, nullptr);
+  }
   idroid::proc::set_exit_log_hook(dyld_run_exit_hook);
   if (log_trap) {
     // Like main's --log parser for trap, plus entry lines so each svc's name is logged
@@ -1311,6 +1415,22 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, bool log_load, 
   }
   if (log_load) idroid::g_log_mask |= static_cast<uint32_t>(idroid::Log::kLoad);
   idroid::path::set_root(root);
+  {
+    // A boot starts with no POSIX shared memory objects (kernel/main.cpp:264-277).
+    // The harness must do the same: an object left over from a previous run (for
+    // example com.apple.featureflags.shm) makes the guest's O_CREAT|O_EXCL
+    // shm_open fail with EEXIST instead of creating a fresh object.
+    const char* cmd = idroid::path::shm_dir();
+    if (DIR* d = opendir(cmd)) {
+      while (dirent* e = readdir(d)) {
+        if (e->d_name[0] == '.') continue;
+        char f[idroid::path::kMax + 300];
+        std::snprintf(f, sizeof f, "%s/%s", cmd, e->d_name);
+        unlink(f);
+      }
+      closedir(d);
+    }
+  }
   // The portable kernel state that main.cpp initialises before proc::exec_image
   // (kernel/main.cpp:278-310), without the parts that spawn host threads.
   // --init-devices adds the device/registry initialisation native main() does
@@ -1748,6 +1868,8 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, bool log_load, 
   };
 
   while (!stopped) {
+    if (g_budget_root_requested)
+      harness_budget_root_exit(static_cast<int>(gettid()));
     if (g_shared_blocks.load() >= budget) {
       uint64_t pc = 0;
       idroid_exec_get_pc(th, &pc);
@@ -1789,6 +1911,13 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, bool log_load, 
                   idroid_exec_last_error());
       print_nearest_mapping(g_fault_address);
       std::fflush(diag());
+      GuestStopSignal gs{};
+      if (guest_signal_for_fault(static_cast<int>(g_fault_signal), pc, g_fault_address, &gs)) {
+        idroid_exec_bind_thread(th);
+        idroid::guest_signals_deliver_stop(host_thread, gs.dsig, gs.fault_addr, gs.si_code, pc);
+        idroid_exec_bind_thread(nullptr);
+        continue;
+      }
       break;
     }
     if (stop.reason == IDROID_EXEC_STOP_BUDGET) budget_stopped = true;
@@ -2234,6 +2363,14 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, bool log_load, 
       }
     }
     std::fflush(diag());
+    GuestStopSignal gs{};
+    if (guest_signal_for_stop(stop, idroid_exec_last_error(), pc, &gs)) {
+      if (stop.trapping_pc != 0) idroid_exec_set_pc(th, stop.trapping_pc);
+      idroid_exec_bind_thread(th);
+      idroid::guest_signals_deliver_stop(host_thread, gs.dsig, gs.fault_addr, gs.si_code, pc);
+      idroid_exec_bind_thread(nullptr);
+      continue;
+    }
     break;
   }
 
@@ -2380,7 +2517,7 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
                static_cast<unsigned long long>(regs[10]), own.size());
   std::fflush(diag());
 
-  auto abort_thread_stop = [host_tid](const char* what, uint64_t pc, const IdroidExecStop& stop) {
+  auto report_thread_stop = [host_tid](const char* what, uint64_t pc, const IdroidExecStop& stop) {
     std::fprintf(diag(),
                  "translated_thread stop=%s tid=%d pc=0x%llx trapping_pc=0x%llx blocks=%llu "
                  "error=%s\n",
@@ -2389,10 +2526,15 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
                  static_cast<unsigned long long>(stop.blocks_executed),
                  idroid_exec_last_error());
     std::fflush(diag());
+  };
+  auto abort_thread_stop = [&](const char* what, uint64_t pc, const IdroidExecStop& stop) {
+    report_thread_stop(what, pc, stop);
     std::abort();
   };
 
   for (;;) {
+    if (g_budget_root_requested)
+      harness_budget_root_exit(host_tid);
     const uint64_t used = g_shared_blocks.load();
     if (used >= g_shared_budget) {
       std::fprintf(diag(), "translated_thread stop=BUDGET tid=%d blocks_used=%llu\n", host_tid,
@@ -2422,6 +2564,14 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
                    static_cast<unsigned long long>(pc), idroid_exec_last_error());
       print_nearest_mapping(g_fault_address);
       std::fflush(diag());
+      GuestStopSignal gs{};
+      if (guest_signal_for_fault(static_cast<int>(g_fault_signal), pc, g_fault_address, &gs)) {
+        idroid_exec_bind_thread(th);
+        idroid::guest_signals_deliver_stop(idroid::current_thread(), gs.dsig, gs.fault_addr,
+                                           gs.si_code, pc);
+        idroid_exec_bind_thread(nullptr);
+        continue;
+      }
       std::abort();
     }
     rc = idroid_exec_run_with_system_and_pauth(rt, th, pauth, 0, 0, remaining, &stop);
@@ -2450,6 +2600,20 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
                    host_tid, static_cast<unsigned long long>(x16), number, name,
                    static_cast<unsigned long long>(stop.trapping_pc),
                    static_cast<unsigned long long>(stop.blocks_executed));
+      const bool log_shm = std::strcmp(name, "shm_open") == 0 ||
+                           std::strcmp(name, "shm_unlink") == 0 ||
+                           std::strcmp(name, "sem_open") == 0 ||
+                           std::strcmp(name, "sem_unlink") == 0;
+      if (log_shm) {
+        const std::vector<HostMap> maps = read_host_maps();
+        char nm[512];
+        if (guest_cstr(maps, xv[0], nm, sizeof nm))
+          std::fprintf(diag(),
+                       "translated_thread svc args: tid=%d name=%s path=\"%s\" flags=0x%llx "
+                       "mode=0x%llx\n",
+                       host_tid, name, nm, static_cast<unsigned long long>(xv[1]),
+                       static_cast<unsigned long long>(xv[2]));
+      }
       if (std::strcmp(name, "posix_spawn") == 0) {
         const std::vector<HostMap> maps = read_host_maps();
         uint64_t x1 = 0;
@@ -2473,6 +2637,17 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
       const bool trap_jumped = sigsetjmp(g_fault_jmp, 1) != 0;
       if (!trap_jumped) {
         idroid::trap::dispatch(&uc);
+        if (log_shm) {
+          uint64_t rx0 = 0;
+          uint32_t nzcv = 0;
+          idroid_exec_get_x(th, 0, &rx0);
+          idroid_exec_get_nzcv(th, &nzcv);
+          std::fprintf(diag(),
+                       "translated_thread svc result: tid=%d name=%s x0=0x%llx carry=%u\n",
+                       host_tid, name, static_cast<unsigned long long>(rx0),
+                       static_cast<unsigned>((nzcv >> 29) & 1u));
+          std::fflush(diag());
+        }
         idroid_exec_bind_thread(nullptr);
         std::fflush(diag());
       } else {
@@ -2684,7 +2859,17 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
     }
     uint64_t pc = 0;
     idroid_exec_get_pc(th, &pc);
-    abort_thread_stop(stop_reason_name(stop.reason), pc, stop);
+    report_thread_stop(stop_reason_name(stop.reason), pc, stop);
+    GuestStopSignal gs{};
+    if (guest_signal_for_stop(stop, idroid_exec_last_error(), pc, &gs)) {
+      if (stop.trapping_pc != 0) idroid_exec_set_pc(th, stop.trapping_pc);
+      idroid_exec_bind_thread(th);
+      idroid::guest_signals_deliver_stop(idroid::current_thread(), gs.dsig, gs.fault_addr,
+                                         gs.si_code, pc);
+      idroid_exec_bind_thread(nullptr);
+      continue;
+    }
+    std::abort();
   }
 }
 

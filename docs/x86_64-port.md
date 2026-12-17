@@ -504,6 +504,24 @@ notice.
    reason not found; when a forked child reaches the block budget first, the harness kills the
    others and the run exits with 137 instead of 3. Mach service names are not visible in the
    logs.
+3ae. **Guest crashes become guest signals; stale shared memory; deterministic budget exit
+   (audited, first two partly reproduced):** the translated backend no longer calls
+   `std::abort()` when the guest causes a stop. A `brk` (the translator reports it as a system
+   failure with a software breakpoint) becomes SIGTRAP, other unsupported system instructions and
+   unsupported or pointer-authentication stops become SIGILL, floating-point exceptions SIGFPE,
+   poisoned, unaligned or non-canonical accesses and host SIGSEGV/SIGBUS at a guest pc become
+   SIGSEGV/SIGBUS. A handler gets the Darwin arm64 frame (step 3w); without a handler the process
+   ends with that signal through the usual exit path like `trap::guest_crashed`, so its parent
+   sees it signalled. `abort()` stays for translator and harness failures. The `brk #1` of
+   `init_featureflags` ended as `signal=5` in the agent's run (agent report, not reproduced here).
+   The `shm_open ... failed: 17` that led to it was a leftover object in the host shared-memory
+   directory of the root: the native boot empties it (`kernel/main.cpp`), the x86 harness did not;
+   it now does, and in my reruns of 60 million blocks (twice) there was no `shm_open failed`.
+   The budget exit is deterministic: a forked child that reaches the budget signals the root
+   harness process (SIGRTMIN), which kills the other guest processes and exits 3; my two reruns
+   exited 3 with no orphan host processes (before: 137 once). The exit 134 of step 3ad is
+   explained by the `abort()` on that `brk` (agent's reading; a 400-million-block rerun was not
+   done). Only x86-only files changed; arm64 preprocessed output is identical for the other 47.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

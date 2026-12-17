@@ -24,6 +24,7 @@
 
 #include "darwin.h"
 #include "idroid_exec.h"
+#include "log.h"
 #include "proc.h"
 #include "vm.h"
 
@@ -296,7 +297,8 @@ void require_bound_thread(const char* what) {
 // signals.cpp:364-449, reading/writing the translated thread's registers instead
 // of an arm64 ucontext_t. It builds the same DarwinSigFrame on the guest stack.
 bool deliver_guest_signal_frame(ThreadHost* th, int dsig, const GuestSigAction& act,
-                                const siginfo_t* lsi, int32_t sender_pid, uint32_t saved_dmask) {
+                                const siginfo_t* lsi, int32_t sender_pid, uint32_t saved_dmask,
+                                uint64_t fault_addr = 0, uint32_t darwin_exception = 0) {
   if (act.handler <= 1 || !act.tramp || !vm::in_guest(act.tramp)) return false;
   require_bound_thread("frame write");
   IdroidExecThread* t = translated_bound_thread();
@@ -330,6 +332,7 @@ bool deliver_guest_signal_frame(ThreadHost* th, int dsig, const GuestSigAction& 
     frame.si.uid = lsi->si_uid;
     frame.si.status = lsi->si_status;
   }
+  frame.si.addr = fault_addr;
   frame.uc.uc_onstack = (th && th->on_altstack) ? 1 : 0;
   frame.uc.uc_sigmask = saved_dmask;
   if (th) {
@@ -348,6 +351,8 @@ bool deliver_guest_signal_frame(ThreadHost* th, int dsig, const GuestSigAction& 
   frame.mc.ss.sp = sp;
   frame.mc.ss.pc = pc;
   frame.mc.ss.cpsr = nzcv;
+  frame.mc.es.far = fault_addr;
+  frame.mc.es.exception = darwin_exception;
 
   for (uint32_t v = 0; v < 32; ++v) {
     uint64_t lo = 0, hi = 0;
@@ -452,6 +457,37 @@ void guest_signals_deliver_pending(ThreadHost* th) {
     }
   }
   if (from_sigsuspend) th->has_sigsuspend_restore = 0;
+}
+
+bool guest_signals_deliver_stop(ThreadHost* th, int dsig, uint64_t fault_addr, int si_code,
+                                uint64_t pc) {
+  if (dsig < 1 || dsig > 31) return false;
+  GuestSigAction act{};
+  {
+    SigActHold h;
+    act = g_guest_actions[dsig];
+  }
+  const bool caught = act.handler > 1 && act.tramp && vm::in_guest(act.tramp);
+  if (caught) {
+    siginfo_t si{};
+    si.si_signo = proc::darwin_signal_to_linux(dsig);
+    si.si_code = si_code;
+    si.si_pid = 0;
+    si.si_uid = 0;
+    const uint32_t mask = th ? th->guest_sigmask : 0;
+    const uint32_t exc = dsig == 5 ? 6u : (dsig == 4 ? 2u : 1u);
+    if (deliver_guest_signal_frame(th, dsig, act, &si, 0, mask, fault_addr, exc)) return true;
+  }
+  // No caught guest handler (or the Darwin frame could not be built): the guest
+  // process ends with the signal, as the native backend's trap::guest_crashed does.
+  int lsig = proc::darwin_signal_to_linux(dsig);
+  if (lsig <= 0) lsig = dsig;
+  logf("ikernel: guest process ends on signal %d (pc %#llx fault %#llx)", dsig,
+       static_cast<unsigned long long>(pc), static_cast<unsigned long long>(fault_addr));
+  proc::on_exit(dsig);
+  signal(lsig, SIG_DFL);
+  raise(lsig);
+  _exit(128 + lsig);
 }
 
 int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
