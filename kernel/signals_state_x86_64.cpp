@@ -53,6 +53,8 @@ constexpr int kDarwinSaNocldstop = 0x0008;
 constexpr int kDarwinSaNocldwait = 0x0020;
 constexpr int kDarwinSsOnstack = 0x0001;
 constexpr int kDarwinSsDisable = 0x0004;
+constexpr uint32_t kUcSetAltStack = 0x40000000u;
+constexpr uint32_t kUcResetAltStack = 0x80000000u;
 
 // signals.cpp:292-298
 struct GuestSigAction {
@@ -321,6 +323,28 @@ void guest_signals_on_exec(ThreadHost* th) {
     th->altstack_flags = kDarwinSsDisable;
     th->thread_port_key = 0;
   }
+}
+
+bool guest_sigreturn(ThreadHost* th, ucontext_t* uc, uint64_t uctx_addr, int infostyle,
+                     int* err_out) {
+  // Mirrors the non-frame path of signals.cpp:1722-1731: libc calls
+  // sigreturn(NULL, UC_SET_ALT_STACK/UC_RESET_ALT_STACK) to mark the
+  // alternate-signal-stack state; trap.cpp answers as a successful syscall.
+  (void)uc;
+  *err_out = 0;
+  if (uctx_addr == 0) {
+    uint32_t style = static_cast<uint32_t>(infostyle);
+    if (th) {
+      if (style == kUcSetAltStack) th->on_altstack = 1;
+      else if (style == kUcResetAltStack) th->on_altstack = 0;
+    }
+    return false;
+  }
+  // A real signal frame only exists after guest signal delivery, which is not
+  // implemented on this backend; stop honestly instead of faking a restore.
+  std::fprintf(stderr, "x86_64 host: idroid::guest_sigreturn frame restore not implemented\n");
+  std::fflush(stderr);
+  std::abort();
 }
 
 void set_dispatchqueue_offset(uint64_t off) {

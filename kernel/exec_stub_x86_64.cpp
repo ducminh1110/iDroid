@@ -69,10 +69,10 @@ ThreadHost* thread_prepare_translated_main() {
   return th;
 }
 void probe_tick() {}
+#else
 bool guest_sigreturn(ThreadHost*, ucontext_t*, uint64_t, int, int*) {
   not_implemented("idroid::guest_sigreturn");
 }
-#else
 ThreadHost* current_thread() { not_implemented("idroid::current_thread"); }
 #endif
 ThreadHost* thread_prepare() { not_implemented("idroid::thread_prepare"); }
@@ -141,8 +141,17 @@ bool probes_configured() { return false; }
 #else
 bool probes_configured() { not_implemented("idroid::probes_configured"); }
 #endif
+#if defined(IDROID_X86_TRANSLATOR)
+// Probes cannot be configured on the translated backend (probe_add/poke_add
+// abort), so probes_configured() is false and there is no host probe state to
+// quiesce across fork(2). The host fork runs with only this one thread, and the
+// translated runtime needs no probe reset in the parent or the child.
+void probes_before_fork() {}
+void probes_after_fork() {}
+#else
 void probes_before_fork() { not_implemented("idroid::probes_before_fork"); }
 void probes_after_fork() { not_implemented("idroid::probes_after_fork"); }
+#endif
 
 namespace isa_compat {
 

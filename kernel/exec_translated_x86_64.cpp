@@ -5,6 +5,7 @@
 // ikernel itself links and executes translated guest code.
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +22,7 @@
 #include <unistd.h>
 #include <ucontext.h>
 #include <sys/ucontext.h>
+#include <sys/wait.h>
 
 #include "commpage.h"
 #include "idroid_exec.h"
@@ -1154,8 +1156,23 @@ void print_nearest_mapping(uint64_t addr) {
 
 namespace {
 bool g_dyld_run_hook_active = false;
+pid_t g_dyld_run_root_host_pid = 0;
 void dyld_run_exit_hook(int wait_status) {
   if (!g_dyld_run_hook_active) return;
+  // Only the root guest process prints the harness's guest_exit line: forked
+  // guest children are separate host processes with their own exit status,
+  // reported to their guest parent by wait4 like the native backend.
+  if (getpid() != g_dyld_run_root_host_pid) return;
+  // Do not let the harness exit before host children forked from this root
+  // process have ended and flushed their output. A shell normally wait4s its
+  // children before exiting; this covers a root that exits first.
+  for (;;) {
+    int st = 0;
+    pid_t r = waitpid(-1, &st, 0);
+    if (r > 0) continue;
+    if (r < 0 && errno == EINTR) continue;
+    break;
+  }
   std::fprintf(stderr, "guest_exit: status=%d\n", wait_status >> 8);
   std::fflush(stderr);
 }
@@ -1166,6 +1183,7 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   const auto run_start = std::chrono::steady_clock::now();
   idroid::log_init();
   g_dyld_run_hook_active = true;
+  g_dyld_run_root_host_pid = getpid();
   idroid::proc::set_exit_log_hook(dyld_run_exit_hook);
   if (log_trap) {
     // Like main's --log parser for trap, plus entry lines so each svc's name is logged

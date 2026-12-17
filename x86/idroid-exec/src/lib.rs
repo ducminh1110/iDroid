@@ -154,6 +154,11 @@ pub struct IdroidExecRuntime {
     memory: Vec<OwnedMemory>,
     cache_dir: PathBuf,
     cache_owned: bool,
+    /// Host pid that created this runtime. The translation cache directory of
+    /// an owned cache is shared by host fork(2) copies (guest processes); only
+    /// the process that created it removes it on destroy, so a child that
+    /// execs does not delete the parent's still-in-use cache.
+    owner_pid: u32,
     /// Source snapshots registered through `idroid_exec_register_code`, kept so the
     /// translation probe can ask the compiler about a block without executing it.
     codes: Vec<(u64, Vec<u8>)>,
@@ -650,6 +655,7 @@ fn runtime_create_impl(
         memory: Vec::new(),
         cache_dir: path,
         cache_owned: owned,
+        owner_pid: std::process::id(),
         codes: Vec::new(),
     });
     // SAFETY: handle is a fresh heap allocation whose ownership moves to the caller.
@@ -683,7 +689,7 @@ pub extern "C" fn idroid_exec_runtime_destroy(runtime: *mut IdroidExecRuntime) {
         // SAFETY: runtime came from Box::into_raw in idroid_exec_runtime_create and
         // is destroyed exactly once by its owner.
         let handle = unsafe { Box::from_raw(runtime) };
-        if handle.cache_owned {
+        if handle.cache_owned && handle.owner_pid == std::process::id() {
             let _ = std::fs::remove_dir_all(&handle.cache_dir);
         }
     }));

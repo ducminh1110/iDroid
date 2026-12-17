@@ -320,6 +320,22 @@ notice.
    `/bin/sh`, `zsh -c 'echo $ZSH_VERSION'` prints `5.9`, all with `guest_exit: status=0` (about
    600 to 1000 system calls, 2 to 2.8 million blocks each). Next: `fork` and `wait4`, then
    threads and Mach messaging, then delivery of caught signals.
+3r. **fork, wait4, pipes (reproduced):** a host `fork(2)` of the (single-threaded) translated
+   ikernel is enough for guest `fork`: guest memory, translated code, the runtime object, the
+   pointer-authentication context and the run loop are all ordinary process memory, copied on
+   write; no Rust frame is live across the fork because system calls are answered in C++ after the
+   runtime call returns. `probes_before_fork`/`probes_after_fork` are honest no-ops here (no
+   probes can be configured); the shim now remembers the process that created a runtime so a
+   forked child that execs does not delete its parent's cache directory; the harness prints
+   `guest_exit: status=N` only in the root process, which first waits for its children; and
+   `sigreturn(NULL, UC_RESET_ALT_STACK)` (used by libc on exit) is handled as state. Reproduced:
+   `sh -c 'ls /Users; echo done'`, `sh -c 'echo a | cat'` (pipe and two forks),
+   `sh -c '(echo sub; exit 3); echo status=$?'` (prints `status=3`),
+   `zsh -c 'echo hi; /bin/echo from-child'` and `sh -c 'sleep 1; echo slept'` print the expected
+   text with `guest_exit: status=0`. `zsh -c 'echo one | /bin/cat | /usr/bin/tr a-z A-Z'`
+   prints `ONE` from its children and then the shell aborts in `guest_sigsuspend`: zsh installs a
+   caught SIGCHLD handler and waits for it, so delivery of caught signals is the first missing
+   subsystem on this path.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
