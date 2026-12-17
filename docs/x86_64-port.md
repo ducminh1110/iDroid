@@ -304,6 +304,22 @@ notice.
    `guest_sigaction`: the signal subsystem is the first one missing on this backend. Also done:
    FPCR and FPSR reads and writes in the shim's system-register dispatcher, and no-op
    `threads_retired_reset` and `probes_enable` in the translated build.
+3q. **Signal state and execve; sh and zsh run (reproduced):** `kernel/signals_state_x86_64.cpp`
+   (x86-only, compiled with `IDROID_X86_TRANSLATOR`) implements the signal stubs as plain state
+   with the semantics and data layouts of `signals.cpp` (`sigaction`, `sigprocmask`,
+   `sigaltstack`, the caught/pending queries, `set_mask`, `reset_default`, `on_fork`, `on_exec`;
+   caught handlers are not installed on the host because nothing is delivered). Delivery is not
+   implemented: `guest_sigsuspend` and `guest_sigreturn` still abort, and a `kill()` of a caught,
+   SIGKILL or SIGSTOP self signal stops with `stop=SIGNAL_DELIVERY kind=... signal=N` instead of
+   faking it (`proc.cpp`, guarded). `execve` re-enters: under `IDROID_X86_TRANSLATOR`
+   `proc::exec_image` does the native image, stack, thread and signal setup and hands the new
+   dyld entry, stack pointer and headers to the run loop, which restores dyld's `svc` sites,
+   destroys the old runtime, creates a fresh one, registers the new image's code ranges and
+   continues. Reproduced on the translated backend: `/bin/sh -c 'echo from sh'` prints `from sh`,
+   `/bin/zsh -c 'echo from zsh'` prints `from zsh`, `sh -c 'pwd; echo $0'` prints `/` and
+   `/bin/sh`, `zsh -c 'echo $ZSH_VERSION'` prints `5.9`, all with `guest_exit: status=0` (about
+   600 to 1000 system calls, 2 to 2.8 million blocks each). Next: `fork` and `wait4`, then
+   threads and Mach messaging, then delivery of caught signals.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

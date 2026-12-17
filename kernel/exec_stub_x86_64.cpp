@@ -93,26 +93,13 @@ int thread_get_state_port(uint32_t, uint32_t, uint32_t*, uint32_t*) {
 int thread_info_port(uint32_t, int32_t, uint32_t*, uint32_t*) {
   not_implemented("idroid::thread_info_port");
 }
-#if defined(IDROID_X86_TRANSLATOR)
-// Store the offset bsdthread_register recorded (bsd.cpp:2379). On the native
-// backend signals.cpp reads it in thread_info_port (signals.cpp:749); that
-// per-thread interface is not part of this backend, so keeping the value is
-// enough for bsdthread_register to complete.
-namespace {
-std::atomic<uint64_t> g_translated_dispatchqueue_offset{0};
-}
-void set_dispatchqueue_offset(uint64_t off) {
-  g_translated_dispatchqueue_offset.store(off, std::memory_order_relaxed);
-}
-#else
+#if !defined(IDROID_X86_TRANSLATOR)
 void set_dispatchqueue_offset(uint64_t) { not_implemented("idroid::set_dispatchqueue_offset"); }
-#endif
 
 int guest_sigaction(int, uint64_t, uint64_t) { not_implemented("idroid::guest_sigaction"); }
 int guest_sigprocmask(ThreadHost*, int, uint64_t, uint64_t) {
   not_implemented("idroid::guest_sigprocmask");
 }
-int guest_sigsuspend(ThreadHost*, uint32_t) { not_implemented("idroid::guest_sigsuspend"); }
 int guest_sigaltstack(ThreadHost*, uint64_t, uint64_t) {
   not_implemented("idroid::guest_sigaltstack");
 }
@@ -125,6 +112,10 @@ void guest_signals_set_mask(ThreadHost*, uint32_t) {
 void guest_signals_reset_default(uint32_t) { not_implemented("idroid::guest_signals_reset_default"); }
 void guest_signals_on_fork(ThreadHost*) { not_implemented("idroid::guest_signals_on_fork"); }
 void guest_signals_on_exec(ThreadHost*) { not_implemented("idroid::guest_signals_on_exec"); }
+#endif
+// Guest signal delivery (handler invocation, sigsuspend, sigreturn) is still
+// absent on the translated backend; those stop honestly at the aborting stubs.
+int guest_sigsuspend(ThreadHost*, uint32_t) { not_implemented("idroid::guest_sigsuspend"); }
 
 int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) {
   not_implemented("idroid::create_host_thread");

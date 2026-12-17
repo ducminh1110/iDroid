@@ -33,7 +33,16 @@ void record_exec_image(const char* guest_path, char* canonical_out, size_t canon
 // Replaces this process's guest image with `path` and enters it (dyld). The strings are
 // copied before the old image goes. Used by the first process, posix_spawn's child and
 // execve.
+#if defined(IDROID_X86_TRANSLATOR)
+// On the translated x86_64 backend exec_image hands the new dyld entry to the
+// run loop (translated_exec_begin) and returns instead of entering guest code.
+void exec_image(const char* path, const char* const* argv, const char* const* envp);
+// Run loop side: hand the new image over to run_dyld_run.
+void translated_exec_begin(uint64_t entry, uint64_t sp, uint64_t exe_mh, uint64_t dyld_mh);
+bool translated_exec_take(uint64_t* entry, uint64_t* sp, uint64_t* exe_mh, uint64_t* dyld_mh);
+#else
 [[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp);
+#endif
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
 void on_exit(int status);

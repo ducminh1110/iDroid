@@ -132,6 +132,11 @@ void guest_signals_set_mask(ThreadHost* th, uint32_t dmask);
 void guest_signals_reset_default(uint32_t dmask);
 void guest_signals_on_fork(ThreadHost* th);
 void guest_signals_on_exec(ThreadHost* th);
+#if defined(IDROID_X86_TRANSLATOR)
+// Stop with a clear message when a guest signal would need delivery, which the
+// x86_64 translated backend does not implement (signals_state_x86_64.cpp).
+[[noreturn]] void translated_signal_stop(const char* kind, int dsig);
+#endif
 
 // pthread_create for every thread of the kernel's: it starts with kDumpSignal blocked (a
 // thread that will run guest code takes it in thread_prepare).

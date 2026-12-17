@@ -82,6 +82,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     list(APPEND IDROID_SOURCES
       kernel/exec_translated_x86_64.cpp
       kernel/exec_translated_ctx_x86_64.cpp
+      kernel/signals_state_x86_64.cpp
       kernel/trap.cpp)
   endif()
 endif()

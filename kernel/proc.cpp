@@ -514,10 +514,18 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
 
   ILOG(kLoad, "exec %s: dyld %#llx sp %#llx", resolved, (unsigned long long)dyld.entry,
        (unsigned long long)sp);
+#if defined(IDROID_X86_TRANSLATOR)
+  // The translated backend cannot enter arm64 dyld natively. Record the new
+  // image and thread entry; proc::execve returns through trap::dispatch and the
+  // x86_64 run loop replaces the translator runtime and continues.
+  translated_exec_begin(dyld.entry, sp, exe.mh, dyld.mh);
+  return;
+#else
   threads::GuestRegs r{};
   r.pc = dyld.entry;
   r.sp = sp;
   idroid_enter_guest_regs(&r.x[0]);
+#endif
 }
 
 // The host thread that ends this process, 0 while it lives. What on_exit() takes apart, the other
@@ -1242,6 +1250,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (setexec) note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
   exec_image(gpath, argv, envp);
+#if defined(IDROID_X86_TRANSLATOR)
+  return trap::Sys::ok();
+#endif
 }
 
 // fork(): the child is a copy of this process (the host's fork) with only the calling
@@ -1348,6 +1359,9 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
   exec_image(canonical, argv, envp);
+#if defined(IDROID_X86_TRANSLATOR)
+  return trap::Sys::ok();
+#endif
 }
 
 // The identity the calling thread has assumed (settid), if any: that of the process whose
@@ -1991,6 +2005,18 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     ILOG(kMissing, "kill(self, %d): guest signal has no handler", static_cast<int>(a[1]));
     return trap::Sys::ok();
   }
+#if defined(IDROID_X86_TRANSLATOR)
+  // Guest signal delivery does not exist on the translated backend: a signal
+  // that would invoke a guest handler (or kill/stop this process) stops with
+  // the signal number instead of letting a host signal terminate the harness
+  // as if it were the guest.
+  if (gpid == self().pid && sig != SIGCONT) {
+    if (guest_signal_is_caught(static_cast<int>(a[1])))
+      translated_signal_stop("caught", static_cast<int>(a[1]));
+    if (sig == SIGKILL || sig == SIGSTOP)
+      translated_signal_stop(sig == SIGKILL ? "kill" : "stop", static_cast<int>(a[1]));
+  }
+#endif
   if (::kill(hpid, sig) != 0) return trap::Sys::fail(d::err(errno));
   if (sig == SIGKILL) {
     // Its parent looks for dead children when the process events change: tell it once

@@ -42,6 +42,34 @@ extern char g_exe_path[1024];
 ThreadHost* thread_prepare_translated_main();
 }  // namespace idroid
 
+namespace idroid::proc {
+namespace {
+bool g_translated_exec_pending = false;
+uint64_t g_translated_exec_entry = 0;
+uint64_t g_translated_exec_sp = 0;
+uint64_t g_translated_exec_exe_mh = 0;
+uint64_t g_translated_exec_dyld_mh = 0;
+}  // namespace
+
+void translated_exec_begin(uint64_t entry, uint64_t sp, uint64_t exe_mh, uint64_t dyld_mh) {
+  g_translated_exec_entry = entry;
+  g_translated_exec_sp = sp;
+  g_translated_exec_exe_mh = exe_mh;
+  g_translated_exec_dyld_mh = dyld_mh;
+  g_translated_exec_pending = true;
+}
+
+bool translated_exec_take(uint64_t* entry, uint64_t* sp, uint64_t* exe_mh, uint64_t* dyld_mh) {
+  if (!g_translated_exec_pending) return false;
+  g_translated_exec_pending = false;
+  *entry = g_translated_exec_entry;
+  *sp = g_translated_exec_sp;
+  *exe_mh = g_translated_exec_exe_mh;
+  *dyld_mh = g_translated_exec_dyld_mh;
+  return true;
+}
+}  // namespace idroid::proc
+
 namespace {
 
 void le_words(const uint32_t* words, size_t count, uint8_t* out) {
@@ -649,6 +677,53 @@ bool parse_dyld_segments(const idroid::loader::Image& img, std::vector<DyldSegme
   return true;
 }
 
+// Restore dyld's svc #0x80 sites that loader::map_dylinker rewrote into branches
+// to the arm64 fast-svc trampoline page (kernel/loader.cpp:1064-1077): the
+// translated backend routes SVC through trap::dispatch instead.
+size_t restore_dyld_svc_sites(const std::vector<DyldSegment>& dyld_seg, uint64_t dyld_tramp) {
+  if (dyld_tramp == 0) return 0;
+  size_t restored = 0;
+  constexpr uint32_t kSvcInsn = 0xd4001001u;
+  for (const DyldSegment& s : dyld_seg) {
+    if (!(s.initprot & 4) || !s.filesize) continue;
+    auto* w = reinterpret_cast<const uint32_t*>(s.vmaddr);
+    const uint64_t nw = s.filesize / 4;
+    for (uint64_t k = 0; k < nw; ++k) {
+      const uint32_t word = w[k];
+      if ((word & 0xfc000000u) != 0x14000000u) continue;
+      const int32_t imm26 = static_cast<int32_t>((word & 0x03ffffffu) << 6) >> 6;
+      const uint64_t insn = s.vmaddr + k * 4;
+      const uint64_t target = insn + static_cast<uint64_t>(static_cast<int64_t>(imm26) * 4);
+      if (target < dyld_tramp + 0x20 || target >= dyld_tramp + idroid::vm::kPage) continue;
+      if ((target - (dyld_tramp + 0x20)) % 16 != 0) continue;
+      if (!idroid::vm::write_code(insn, &kSvcInsn, sizeof kSvcInsn)) {
+        std::fprintf(stderr, "dyld run: restore svc at 0x%llx failed\n",
+                     static_cast<unsigned long long>(insn));
+        continue;
+      }
+      ++restored;
+    }
+  }
+  return restored;
+}
+
+size_t count_tramp_refs_in(const std::vector<DyldSegment>& dyld_seg, uint64_t dyld_tramp) {
+  size_t refs = 0;
+  for (const DyldSegment& s : dyld_seg) {
+    if (!(s.initprot & 4) || !s.filesize) continue;
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(s.vmaddr);
+    for (uint64_t off = 0; off + 4 <= s.filesize; off += 4) {
+      const uint32_t word = probe_read32(bytes + off);
+      if ((word & 0xfc000000u) != 0x14000000u) continue;
+      const int32_t imm26 = static_cast<int32_t>((word & 0x03ffffffu) << 6) >> 6;
+      const uint64_t target =
+          s.vmaddr + off + static_cast<uint64_t>(static_cast<int64_t>(imm26) * 4);
+      if (target >= dyld_tramp && target < dyld_tramp + idroid::vm::kPage) ++refs;
+    }
+  }
+  return refs;
+}
+
 bool parse_budget(const char* text, size_t* out) {
   if (text == nullptr || *text == '\0') return false;
   size_t value = 0;
@@ -1214,45 +1289,12 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   // native ThreadHost pointer and branch to arm64 entry.S idroid_fast_svc_entry
   // (kernel/loader.cpp:457-465), which cannot run through the translator. Put
   // the original svc #0x80 word back so SVC reaches trap::dispatch.
-  size_t restored_svc = 0;
+  size_t restored_svc = restore_dyld_svc_sites(dyld_seg, dyld_tramp);
   if (dyld_tramp != 0) {
-    constexpr uint32_t kSvcInsn = 0xd4001001u;
-    for (const DyldSegment& s : dyld_seg) {
-      if (!(s.initprot & 4) || !s.filesize) continue;
-      auto* w = reinterpret_cast<const uint32_t*>(s.vmaddr);
-      const uint64_t nw = s.filesize / 4;
-      for (uint64_t k = 0; k < nw; ++k) {
-        const uint32_t word = w[k];
-        if ((word & 0xfc000000u) != 0x14000000u) continue;
-        const int32_t imm26 = static_cast<int32_t>((word & 0x03ffffffu) << 6) >> 6;
-        const uint64_t insn = s.vmaddr + k * 4;
-        const uint64_t target = insn + static_cast<uint64_t>(static_cast<int64_t>(imm26) * 4);
-        if (target < dyld_tramp + 0x20 || target >= dyld_tramp + idroid::vm::kPage) continue;
-        if ((target - (dyld_tramp + 0x20)) % 16 != 0) continue;
-        if (!idroid::vm::write_code(insn, &kSvcInsn, sizeof kSvcInsn)) {
-          std::fprintf(stderr, "dyld run: restore svc at 0x%llx failed\n",
-                       static_cast<unsigned long long>(insn));
-          return 1;
-        }
-        ++restored_svc;
-      }
-    }
     std::fprintf(stderr, "dyld_fast_svc_restored: sites=%zu\n", restored_svc);
     std::fflush(stderr);
   }
-  size_t tramp_refs = 0;
-  for (const DyldSegment& s : dyld_seg) {
-    if (!(s.initprot & 4) || !s.filesize) continue;
-    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(s.vmaddr);
-    for (uint64_t off = 0; off + 4 <= s.filesize; off += 4) {
-      const uint32_t word = probe_read32(bytes + off);
-      if ((word & 0xfc000000u) != 0x14000000u) continue;
-      const int32_t imm26 = static_cast<int32_t>((word & 0x03ffffffu) << 6) >> 6;
-      const uint64_t target =
-          s.vmaddr + off + static_cast<uint64_t>(static_cast<int64_t>(imm26) * 4);
-      if (target >= dyld_tramp && target < dyld_tramp + idroid::vm::kPage) ++tramp_refs;
-    }
-  }
+  size_t tramp_refs = count_tramp_refs_in(dyld_seg, dyld_tramp);
   std::fprintf(stderr, "dyld_trampoline: base=0x%llx size=0x%llx branch_targets=%zu\n",
               static_cast<unsigned long long>(dyld_tramp),
               static_cast<unsigned long long>(idroid::vm::kPage), tramp_refs);
@@ -1386,6 +1428,97 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   uint64_t lazy_bytes = 0;
   double lazy_ms = 0;
   bool stopped = false;
+
+  // Execve on the translated backend: proc::exec_image has mapped the new
+  // executable and dyld, rebuilt the stack, updated the process/thread state
+  // and called guest_signals_on_exec, then proc::execve returned through
+  // trap::dispatch. Replace the translator runtime, thread context and code
+  // registration (the old image's ranges are gone) and continue at the new
+  // dyld entry, as native exec_image re-enters with a fresh register frame.
+  auto restart_after_exec = [&](uint64_t entry, uint64_t new_sp, uint64_t exe_mh,
+                                uint64_t dyld_mh) -> bool {
+    std::fprintf(stderr,
+                 "translated_exec: new image entry=0x%llx sp=0x%llx exe_mh=0x%llx dyld_mh=0x%llx\n",
+                 static_cast<unsigned long long>(entry), static_cast<unsigned long long>(new_sp),
+                 static_cast<unsigned long long>(exe_mh), static_cast<unsigned long long>(dyld_mh));
+    std::fflush(stderr);
+    idroid::loader::Image new_exe, new_dyld;
+    new_exe.mh = exe_mh;
+    new_dyld.mh = dyld_mh;
+    std::vector<DyldSegment> new_dyld_seg, new_exe_seg;
+    uint64_t new_dyld_slide = 0, new_dyld_tramp = 0, new_exe_slide = 0, new_exe_tramp = 0;
+    if (!parse_dyld_segments(new_dyld, &new_dyld_seg, &new_dyld_slide, &new_dyld_tramp) ||
+        !parse_dyld_segments(new_exe, &new_exe_seg, &new_exe_slide, &new_exe_tramp)) {
+      std::fprintf(stderr, "stop=ERROR error=cannot parse new image segments after exec\n");
+      std::fflush(stderr);
+      return false;
+    }
+    size_t new_restored = restore_dyld_svc_sites(new_dyld_seg, new_dyld_tramp);
+    size_t new_tramp_refs = count_tramp_refs_in(new_dyld_seg, new_dyld_tramp);
+    std::vector<GuestCodeRange> new_ranges;
+    for (const DyldSegment& seg : new_dyld_seg)
+      if ((seg.initprot & 4) && seg.filesize) new_ranges.push_back({seg.vmaddr, seg.filesize, "dyld"});
+    for (const DyldSegment& seg : new_exe_seg)
+      if ((seg.initprot & 4) && seg.filesize) new_ranges.push_back({seg.vmaddr, seg.filesize, "executable"});
+    if (new_tramp_refs != 0)
+      new_ranges.push_back({new_dyld_tramp, idroid::vm::kPage, "trampoline"});
+    std::fprintf(stderr,
+                 "translated_exec: ranges=%zu restored_svc=%zu tramp_refs=%zu trampoline=0x%llx\n",
+                 new_ranges.size(), new_restored, new_tramp_refs,
+                 static_cast<unsigned long long>(new_dyld_tramp));
+    std::fflush(stderr);
+
+    if (th != nullptr) { idroid_exec_thread_destroy(th); th = nullptr; }
+    if (pauth != nullptr) { idroid_exec_pauth_context_destroy(pauth); pauth = nullptr; }
+    if (rt != nullptr) { idroid_exec_runtime_destroy(rt); rt = nullptr; }
+    registered_ranges.clear();
+
+    rc = idroid_exec_runtime_create_with_features(block_cache_dir, IDROID_EXEC_FEATURE_SYSTEM_MODE, &rt);
+    if (rc != IDROID_EXEC_OK || rt == nullptr) {
+      std::fprintf(stderr, "stop=ERROR rc=%d error=exec runtime create failed: %s\n", rc,
+                   idroid_exec_last_error());
+      std::fflush(stderr);
+      rt = nullptr;
+      return false;
+    }
+    for (const GuestCodeRange& r : new_ranges) {
+      rc = idroid_exec_register_code_runtime(rt, r.lo, reinterpret_cast<const uint8_t*>(r.lo),
+                                             static_cast<size_t>(r.len));
+      if (rc != IDROID_EXEC_OK) {
+        std::fprintf(stderr,
+                     "stop=ERROR rc=%d error=exec register_code %s at 0x%llx+0x%llx failed: %s\n",
+                     rc, r.kind, static_cast<unsigned long long>(r.lo),
+                     static_cast<unsigned long long>(r.len), idroid_exec_last_error());
+        std::fflush(stderr);
+        return false;
+      }
+      registered_ranges[r.lo] = r.lo + r.len;
+    }
+    rc = idroid_exec_pauth_context_create_disabled(IDROID_EXEC_ADDRESS_SPACE, &pauth);
+    if (rc != IDROID_EXEC_OK || pauth == nullptr) {
+      std::fprintf(stderr, "stop=ERROR rc=%d error=exec pauth context create failed: %s\n", rc,
+                   idroid_exec_last_error());
+      std::fflush(stderr);
+      pauth = nullptr;
+      return false;
+    }
+    rc = idroid_exec_thread_create(&th);
+    if (rc != IDROID_EXEC_OK || th == nullptr) {
+      std::fprintf(stderr, "stop=ERROR rc=%d error=exec thread create failed: %s\n", rc,
+                   idroid_exec_last_error());
+      std::fflush(stderr);
+      th = nullptr;
+      return false;
+    }
+    idroid_exec_set_x(th, 30, 0);
+    idroid_exec_set_sp(th, new_sp);
+    idroid_exec_set_pc(th, entry);
+    std::fprintf(stderr, "translated_exec: resumed with fresh thread pc=0x%llx sp=0x%llx x30=0\n",
+                 static_cast<unsigned long long>(entry), static_cast<unsigned long long>(new_sp));
+    std::fflush(stderr);
+    return true;
+  };
+
   while (!stopped) {
     if (total_blocks >= budget) {
       uint64_t pc = 0;
@@ -1645,6 +1778,10 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
         std::fflush(stderr);
         break;
       }
+      uint64_t exec_entry = 0, exec_sp = 0, exec_exe_mh = 0, exec_dyld_mh = 0;
+      if (idroid::proc::translated_exec_take(&exec_entry, &exec_sp, &exec_exe_mh, &exec_dyld_mh)) {
+        if (!restart_after_exec(exec_entry, exec_sp, exec_exe_mh, exec_dyld_mh)) break;
+      }
       continue;
     }
     if (stop.reason == IDROID_EXEC_STOP_UNMAPPED) {
@@ -1817,9 +1954,9 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   std::fprintf(stderr, "dyld_run_summary: blocks=%zu svcs=%zu elapsed_ms=%.3f\n", total_blocks, svc_total,
               run_ms);
   std::fflush(stderr);
-  idroid_exec_thread_destroy(th);
-  idroid_exec_pauth_context_destroy(pauth);
-  idroid_exec_runtime_destroy(rt);
+  if (th != nullptr) idroid_exec_thread_destroy(th);
+  if (pauth != nullptr) idroid_exec_pauth_context_destroy(pauth);
+  if (rt != nullptr) idroid_exec_runtime_destroy(rt);
   return 0;
 }
 
