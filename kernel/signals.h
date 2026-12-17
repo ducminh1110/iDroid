@@ -136,6 +136,13 @@ void guest_signals_on_exec(ThreadHost* th);
 // Stop with a clear message when a guest signal would need delivery, which the
 // x86_64 translated backend does not implement (signals_state_x86_64.cpp).
 [[noreturn]] void translated_signal_stop(const char* kind, int dsig);
+// Mark a guest signal pending on this thread (self-directed kill of a caught
+// signal, delivered at the next syscall boundary).
+void guest_signal_mark_pending(ThreadHost* th, int dsig, int32_t sender_pid);
+// Deliver one pending-and-unblocked caught guest signal by building the Darwin
+// arm64 signal frame on the translated thread's guest stack (called at a syscall
+// boundary with the translated thread bound).
+void guest_signals_deliver_pending(ThreadHost* th);
 #endif
 
 // pthread_create for every thread of the kernel's: it starts with kDumpSignal blocked (a

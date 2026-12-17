@@ -1090,6 +1090,60 @@ pub extern "C" fn idroid_exec_get_nzcv(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn idroid_exec_set_fpsr(thread: *mut IdroidExecThread, value: u32) -> i32 {
+    ffi(|| {
+        if thread.is_null() {
+            return invalid("thread is null");
+        }
+        // SAFETY: thread is live and exclusively borrowed for this call.
+        unsafe { &mut *thread }.state.registers.fpsr = value;
+        IDROID_EXEC_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn idroid_exec_get_fpsr(
+    thread: *const IdroidExecThread,
+    out_value: *mut u32,
+) -> i32 {
+    ffi(|| {
+        if thread.is_null() || out_value.is_null() {
+            return invalid("thread or out_value is null");
+        }
+        // SAFETY: thread is live and out_value was checked non-null.
+        unsafe { *out_value = (&*thread).state.registers.fpsr };
+        IDROID_EXEC_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn idroid_exec_set_fpcr(thread: *mut IdroidExecThread, value: u32) -> i32 {
+    ffi(|| {
+        if thread.is_null() {
+            return invalid("thread is null");
+        }
+        // SAFETY: thread is live and exclusively borrowed for this call.
+        unsafe { &mut *thread }.state.registers.fpcr = value;
+        IDROID_EXEC_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn idroid_exec_get_fpcr(
+    thread: *const IdroidExecThread,
+    out_value: *mut u32,
+) -> i32 {
+    ffi(|| {
+        if thread.is_null() || out_value.is_null() {
+            return invalid("thread or out_value is null");
+        }
+        // SAFETY: thread is live and out_value was checked non-null.
+        unsafe { *out_value = (&*thread).state.registers.fpcr };
+        IDROID_EXEC_OK
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn idroid_exec_set_v(
     thread: *mut IdroidExecThread,
     reg: u32,

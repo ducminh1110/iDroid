@@ -40,6 +40,12 @@ void check(int rc, const char* what) {
 }  // namespace
 
 extern "C" void idroid_exec_bind_thread(IdroidExecThread* thread) { g_thread = thread; }
+namespace idroid {
+// The IdroidExecThread bound to this host thread while trap::dispatch runs; the
+// translated signal-frame save/restore (signals_state_x86_64.cpp) reads and
+// writes the guest registers through it.
+IdroidExecThread* translated_bound_thread() { return g_thread; }
+}  // namespace idroid
 
 namespace idroid::guest {
 

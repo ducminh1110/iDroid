@@ -126,6 +126,13 @@ int idroid_exec_get_nzcv(const IdroidExecThread* thread, uint32_t* out_value);
 int idroid_exec_set_v(IdroidExecThread* thread, uint32_t reg, uint64_t low, uint64_t high);
 int idroid_exec_get_v(const IdroidExecThread* thread, uint32_t reg,
                       uint64_t* out_low, uint64_t* out_high);
+#if defined(__x86_64__)
+// Floating-point status and control registers (FPSR/FPCR) of the translated thread.
+int idroid_exec_set_fpsr(IdroidExecThread* thread, uint32_t value);
+int idroid_exec_get_fpsr(const IdroidExecThread* thread, uint32_t* out_value);
+int idroid_exec_set_fpcr(IdroidExecThread* thread, uint32_t value);
+int idroid_exec_get_fpcr(const IdroidExecThread* thread, uint32_t* out_value);
+#endif
 
 // Run translated code until stop_pc (when has_stop_pc is nonzero), a
 // synchronous trap (svc/brk), the block budget or another runtime stop.

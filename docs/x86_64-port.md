@@ -385,6 +385,20 @@ notice.
    bytes (5603116640 deflated); the build manifest of an agent names it as `Cryptex1,RosettaOS`.
    `fwprep` reads only the OS and App cryptex today. Nobody has downloaded or opened it yet, so
    whether it holds an x86_64 shared cache is unverified.
+3w. **Caught signals on the translated backend (reproduced):** host signals only mark a signal
+   pending; the translated run loop delivers it at a system-call boundary (and when
+   `sigsuspend` wakes) by building the Darwin arm64 signal frame on the guest stack with the same
+   layout as the native code, and `sigreturn` restores a real frame: x0..x28, fp, lr, sp, pc, the
+   condition flags, v0..v31, FPSR/FPCR, the signal mask and the alternate-stack flag (two small
+   register accessors were added to the shim). A self-directed `kill` of a caught signal is
+   queued instead of stopping. Reproduced: `zsh -c 'echo one | /bin/cat | /usr/bin/tr a-z A-Z'`
+   prints `ONE`; `sh -c 'trap "echo got" USR1; kill -USR1 $$; echo after'` prints `got` then
+   `after`; `sleep 1; echo slept`, the zsh child, `id`, `sw_vers` and the pipe still print the
+   expected text, all with `guest_exit: status=0`; both x86_64 build modes link; the self-test
+   (CASE 1-10 PASS, CASE 11 AUTH_FAILED) and the probe (4963/37) are unchanged; on arm64
+   `ikernel` links and the preprocessed output of the portable files is identical. Asynchronous
+   delivery in the middle of translated code is not done (delivery happens at the next system
+   call). A parent-only SIGSTOP/SIGKILL of a caught-signal self-kill still stops honestly.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

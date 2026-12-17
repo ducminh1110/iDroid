@@ -1638,6 +1638,11 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
       std::fflush(stderr);
       break;
     }
+    {
+      idroid_exec_bind_thread(th);
+      idroid::guest_signals_deliver_pending(host_thread);
+      idroid_exec_bind_thread(nullptr);
+    }
     const uint64_t used_blocks = g_shared_blocks.load();
     const size_t remaining = used_blocks < budget ? budget - static_cast<size_t>(used_blocks) : 0;
     IdroidExecStop stop{};
@@ -2239,6 +2244,11 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
                    static_cast<unsigned long long>(used));
       std::fflush(stderr);
       break;
+    }
+    {
+      idroid_exec_bind_thread(th);
+      idroid::guest_signals_deliver_pending(idroid::current_thread());
+      idroid_exec_bind_thread(nullptr);
     }
     const uint64_t remaining = g_shared_budget - used;
     IdroidExecStop stop{};

@@ -2006,13 +2006,15 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     return trap::Sys::ok();
   }
 #if defined(IDROID_X86_TRANSLATOR)
-  // Guest signal delivery does not exist on the translated backend: a signal
-  // that would invoke a guest handler (or kill/stop this process) stops with
-  // the signal number instead of letting a host signal terminate the harness
-  // as if it were the guest.
+  // On the translated backend a self-directed kill of a caught signal is queued
+  // on this thread and delivered at the next syscall boundary; SIGKILL/SIGSTOP
+  // still stop with the signal number instead of killing the harness as if it
+  // were the guest.
   if (gpid == self().pid && sig != SIGCONT) {
-    if (guest_signal_is_caught(static_cast<int>(a[1])))
-      translated_signal_stop("caught", static_cast<int>(a[1]));
+    if (guest_signal_is_caught(static_cast<int>(a[1]))) {
+      guest_signal_mark_pending(c.th, static_cast<int>(a[1]), self().pid);
+      return trap::Sys::ok();
+    }
     if (sig == SIGKILL || sig == SIGSTOP)
       translated_signal_stop(sig == SIGKILL ? "kill" : "stop", static_cast<int>(a[1]));
   }

@@ -92,6 +92,7 @@ ThreadHost* thread_prepare() {
   th->altstack_flags = 0x0004;  // Darwin SS_DISABLE, as thread_prepare sets
   g_translated_thread_ready = true;
   live_add(th);
+  guest_signals_set_mask(th, th->guest_sigmask);
   return th;
 }
 ThreadHost* thread_prepare_translated_main() { return thread_prepare(); }
@@ -158,9 +159,9 @@ void guest_signals_reset_default(uint32_t) { not_implemented("idroid::guest_sign
 void guest_signals_on_fork(ThreadHost*) { not_implemented("idroid::guest_signals_on_fork"); }
 void guest_signals_on_exec(ThreadHost*) { not_implemented("idroid::guest_signals_on_exec"); }
 #endif
-// Guest signal delivery (handler invocation, sigsuspend, sigreturn) is still
-// absent on the translated backend; those stop honestly at the aborting stubs.
+#if !defined(IDROID_X86_TRANSLATOR)
 int guest_sigsuspend(ThreadHost*, uint32_t) { not_implemented("idroid::guest_sigsuspend"); }
+#endif
 
 #if defined(IDROID_X86_TRANSLATOR)
 // Same as signals.cpp:86-99: block internal and deliverable guest signals in
