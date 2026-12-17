@@ -903,6 +903,40 @@ pub extern "C" fn idroid_exec_pauth_context_create_disabled(
     })
 }
 
+/// Create a PA context with the four address-authentication keys disabled but
+/// an explicit software PACGA (generic) key from two caller-supplied u64 words
+/// (`KeyLo`, `KeyHi`), matching the native backend's random generic key in
+/// `kernel/isa_compat.cpp`. PACGA instructions then compute their opaque code
+/// with the supplied key; address PAC/AUT/XPAC stay no-ops.
+#[unsafe(no_mangle)]
+pub extern "C" fn idroid_exec_pauth_context_create_disabled_with_generic_key(
+    address_space: u64,
+    generic_key_words: *const u64,
+    out_context: *mut *mut IdroidExecPauthContext,
+) -> i32 {
+    ffi(|| {
+        if out_context.is_null() {
+            return invalid("out_context is null");
+        }
+        // SAFETY: out_context was checked non-null and points to caller storage.
+        unsafe { *out_context = ptr::null_mut() };
+        if generic_key_words.is_null() {
+            return invalid("generic_key_words is null");
+        }
+        // SAFETY: generic_key_words is non-null and the API contract requires 2 readable u64s.
+        let words = unsafe { slice::from_raw_parts(generic_key_words, 2) };
+        let context = PauthContext::new(
+            address_space,
+            PauthKeys::disabled().with_generic_words([words[0], words[1]]),
+        )
+        .with_address_keys_disabled();
+        let handle = Box::new(IdroidExecPauthContext { context });
+        // SAFETY: handle is a fresh heap allocation whose ownership moves to the caller.
+        unsafe { *out_context = Box::into_raw(handle) };
+        IDROID_EXEC_OK
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn idroid_exec_pauth_context_destroy(context: *mut IdroidExecPauthContext) {
     let _ = catch_unwind(AssertUnwindSafe(|| {

@@ -336,6 +336,19 @@ notice.
    prints `ONE` from its children and then the shell aborts in `guest_sigsuspend`: zsh installs a
    caught SIGCHLD handler and waits for it, so delivery of caught signals is the first missing
    subsystem on this path.
+3s. **Survey of 30 root programs and a generic pointer-authentication key (reproduced):** of 30
+   programs run with `--dyld-run` (budget 16000000), 21 reach their own exit status (including
+   `uname -a`, `whoami`, `stat`, `wc`, `head`, `sort`, `grep`, `awk`, `sed`, `env`, `hexdump`,
+   `perl`, `test`; `false`, `xargs --version` and `ps` exit 1 by their own behaviour), 1 stops in the
+   stub `create_host_thread` (`id`), 2 `sysctl -n` queries exit 1 (`couldn't find format of oid`),
+   and 6 stopped in the translator with `PointerAuthenticationGenericKeyUnavailable` at a `pacga`.
+   The last group is fixed: the translated pointer-authentication context now gets a host-random
+   generic (PACGA) key from `getrandom`, as the native backend does in `isa_compat.cpp`, through
+   Stela's existing `Keys::with_generic_words`; address keys stay disabled. After the fix
+   `sw_vers` and `ruby` and `plutil` advance and stop at thread creation (`create_host_thread`),
+   `python3` (the xcode-select stub) and `defaults` and `launchctl` run to their own exit. Thread
+   creation is now the first missing subsystem for the most programs (`id`, `sw_vers`, `ruby`,
+   `plutil`); `sysctl` oids (`hw.ncpu`, `kern.osversion`) are the next data gap.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

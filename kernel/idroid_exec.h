@@ -153,6 +153,15 @@ int idroid_exec_pauth_context_create(uint64_t address_space, const uint64_t* key
 // are no-ops; authenticated branches, returns and loads are plain forms).
 int idroid_exec_pauth_context_create_disabled(uint64_t address_space,
                                               IdroidExecPauthContext** out_context);
+#if defined(__x86_64__)
+// Same as idroid_exec_pauth_context_create_disabled, but also supplies the
+// software PACGA (generic) key from two caller-supplied u64 words (KeyLo,
+// KeyHi). The shim does not invent the key; the caller chooses it as the
+// native backend generates its own generic key in kernel/isa_compat.cpp.
+int idroid_exec_pauth_context_create_disabled_with_generic_key(
+    uint64_t address_space, const uint64_t* generic_key_words,
+    IdroidExecPauthContext** out_context);
+#endif
 void idroid_exec_pauth_context_destroy(IdroidExecPauthContext* context);
 
 // Same run contract as idroid_exec_run_with_system, but also supplies the

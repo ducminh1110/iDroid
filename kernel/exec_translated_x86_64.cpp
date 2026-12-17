@@ -23,6 +23,7 @@
 #include <ucontext.h>
 #include <sys/ucontext.h>
 #include <sys/wait.h>
+#include <sys/random.h>
 
 #include "commpage.h"
 #include "idroid_exec.h"
@@ -1203,6 +1204,18 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   idroid::iosurface::init();
   idroid::vm::reserve_all();
 
+  // The native backend gives the guest's PACGA (generic key) instructions a
+  // random per-process software key (kernel/isa_compat.cpp:373); the guest
+  // only ever sees the opaque 32-bit codes it computes, never the key. Model
+  // the same with a host-random generic key supplied to the translated
+  // software PA context (address keys stay disabled, as on native).
+  uint64_t generic_pacga_key[2] = {0, 0};
+  if (getrandom(generic_pacga_key, sizeof generic_pacga_key, 0) !=
+      static_cast<ssize_t>(sizeof generic_pacga_key)) {
+    std::fprintf(stderr, "dyld run: cannot initialize software PACGA key\n");
+    return 1;
+  }
+
   const char* exe_path = exe_arg;
   if (exe_path == nullptr || exe_path[0] != '/') {
     std::fprintf(stderr, "dyld run: --exe needs an absolute path inside the root\n");
@@ -1409,7 +1422,8 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
   // Model the same keys-off regime for translated code; the fixed test keys
   // are still used by --exec-selftest's PA check cases.
   IdroidExecPauthContext* pauth = nullptr;
-  rc = idroid_exec_pauth_context_create_disabled(IDROID_EXEC_ADDRESS_SPACE, &pauth);
+  rc = idroid_exec_pauth_context_create_disabled_with_generic_key(
+      IDROID_EXEC_ADDRESS_SPACE, generic_pacga_key, &pauth);
   if (rc != IDROID_EXEC_OK || pauth == nullptr) {
     std::fprintf(stderr, "dyld run: disabled PA context create failed: rc=%d (%s)\n", rc,
                  idroid_exec_last_error());
@@ -1512,7 +1526,8 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, const char* blo
       }
       registered_ranges[r.lo] = r.lo + r.len;
     }
-    rc = idroid_exec_pauth_context_create_disabled(IDROID_EXEC_ADDRESS_SPACE, &pauth);
+    rc = idroid_exec_pauth_context_create_disabled_with_generic_key(
+        IDROID_EXEC_ADDRESS_SPACE, generic_pacga_key, &pauth);
     if (rc != IDROID_EXEC_OK || pauth == nullptr) {
       std::fprintf(stderr, "stop=ERROR rc=%d error=exec pauth context create failed: %s\n", rc,
                    idroid_exec_last_error());
