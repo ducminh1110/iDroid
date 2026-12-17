@@ -349,6 +349,22 @@ notice.
    `python3` (the xcode-select stub) and `defaults` and `launchctl` run to their own exit. Thread
    creation is now the first missing subsystem for the most programs (`id`, `sw_vers`, `ruby`,
    `plutil`); `sysctl` oids (`hw.ncpu`, `kern.osversion`) are the next data gap.
+3t. **Decision record: native x86_64 backend versus the translated one (research, no code).**
+   A header scan of the macOS 27.2.1 root (cpu types only, no content) found 4302 Mach-O files with
+   an x86_64 slice (4243 universal, 59 thin), among them `/bin/echo`, `/bin/sh`, `/bin/ls`,
+   `/usr/lib/dyld`, `/usr/bin/id`, `/usr/bin/sw_vers` and `rosetta/oahd` (checked again by hand on
+   eight of them), but `/sbin/launchd` and the `WindowServer` binary have no x86_64 slice. The root
+   holds only `dyld_shared_cache_arm64e*`: there is no x86_64 shared cache and the Rosetta
+   cryptex that would hold one is not in the tree `fwprep` extracts, so an x86_64 slice cannot run
+   there without a library cache that is not at hand. Apple's public `index-27` update catalog lists
+   macOS 27.0-27.3 and the metadata read lists Apple-silicon models only. The other projects
+   (hao, anathema, liberator) put macOS 27 on Intel by translating arm64e programs, and anathema
+   also reuses the Rosetta cryptex's x86_64 shared cache and an ahead-of-time recompiler for 1010
+   programs. Conclusion: a native-only x86_64 backend cannot start macOS (no x86_64 `launchd`);
+   at most a hybrid, native for the x86_64-slice subset once a Rosetta cache is obtained, plus
+   translation (runtime, as now, or ahead of time) for the arm64e-only programs. The translated
+   backend stays the main path; steps for thread creation and signal delivery come first.
+   Estimates for a native backend (4-6 engineer-months to run a shell) are an agent's, unmeasured.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
