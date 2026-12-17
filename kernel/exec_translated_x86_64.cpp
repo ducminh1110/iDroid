@@ -1231,14 +1231,25 @@ thread_local volatile uint64_t g_fault_host_rip = 0;
 thread_local sigjmp_buf g_fault_jmp;
 
 void dyld_fault_handler(int sig, siginfo_t* si, void* context) {
-  g_fault_signal = sig;
-  g_fault_address = reinterpret_cast<uint64_t>(si->si_addr);
   auto* uc = static_cast<ucontext_t*>(context);
 #if defined(__x86_64__)
-  g_fault_host_rip = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RIP]);
+  const uint64_t host_rip = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RIP]);
 #else
-  g_fault_host_rip = 0;
+  const uint64_t host_rip = 0;
 #endif
+  const uint64_t fault_address = reinterpret_cast<uint64_t>(si->si_addr);
+  // Mirror the on-demand guest-memory hooks of the native host fault handler
+  // (kernel/signals.cpp:1357-1362): these make lazily accessible guest pages
+  // (cross-task remote maps, CoW snapshots, ranges held by make_shareable)
+  // accessible and let the faulting guest instruction retry. Returning from
+  // the handler resumes the translated x86_64 instruction unchanged.
+  if (sig == SIGSEGV && idroid::vm::write_held(fault_address)) return;
+  if (sig == SIGSEGV && idroid::memobj::on_remote_fault(fault_address)) return;
+  if (sig == SIGSEGV &&
+      idroid::memobj::handle_write_fault(sig, si->si_code, host_rip, fault_address)) return;
+  g_fault_signal = sig;
+  g_fault_address = fault_address;
+  g_fault_host_rip = host_rip;
   siglongjmp(g_fault_jmp, 1);
 }
 
@@ -1932,9 +1943,10 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, bool log_load, 
     } else {
       uint64_t pc = 0;
       idroid_exec_get_pc(th, &pc);
-      GuestCheckInfo check = (g_fault_signal == SIGILL)
-                                 ? diagnose_guest_check(rt, g_fault_host_rip)
-                                 : GuestCheckInfo{};
+      GuestCheckInfo check = diagnose_guest_check(rt, g_fault_host_rip);
+      uint64_t sp = 0, fxv[4] = {};
+      idroid_exec_get_sp(th, &sp);
+      for (int r = 0; r < 4; ++r) idroid_exec_get_x(th, static_cast<uint32_t>(r), &fxv[r]);
       std::fprintf(diag(), "stop=FAULT signal=%d address=0x%llx host_rip=0x%llx guest_pc=0x%llx blocks=%zu "
                   "svcs=%zu error=%s\n",
                   static_cast<int>(g_fault_signal),
@@ -1942,8 +1954,21 @@ int run_dyld_run(const char* root, size_t budget, bool log_trap, bool log_load, 
                   static_cast<unsigned long long>(g_fault_host_rip),
                   static_cast<unsigned long long>(pc), total_blocks, svc_total,
                   idroid_exec_last_error());
+      std::fprintf(diag(), "stop=FAULT regs: sp=0x%llx x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
+                   static_cast<unsigned long long>(sp),
+                   static_cast<unsigned long long>(fxv[0]),
+                   static_cast<unsigned long long>(fxv[1]),
+                   static_cast<unsigned long long>(fxv[2]),
+                   static_cast<unsigned long long>(fxv[3]));
+      if (check.found && check.site.site_kind != 2)
+        std::fprintf(diag(),
+                     "stop=FAULT site: block_pc=0x%llx guest_pc=0x%llx word=0x%08x site=%u offset=0x%llx\n",
+                     static_cast<unsigned long long>(check.site.block_pc),
+                     static_cast<unsigned long long>(check.site.guest_pc),
+                     check.site.instruction_word, check.site.site_kind,
+                     static_cast<unsigned long long>(check.site.native_offset));
       print_nearest_mapping(g_fault_address);
-      if (check.found) {
+      if (check.found && check.site.site_kind == 2) {
         std::fprintf(diag(),
                      "stop=GUEST_CHECK host_rip=0x%llx block_pc=0x%llx guest_pc=0x%llx word=0x%08x "
                      "site=%u offset=0x%llx blocks=%zu svcs=%zu\n",
@@ -2605,9 +2630,10 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
     if (jumped) {
       uint64_t pc = 0;
       idroid_exec_get_pc(th, &pc);
-      GuestCheckInfo check = (g_fault_signal == SIGILL)
-                                 ? diagnose_guest_check(rt, g_fault_host_rip)
-                                 : GuestCheckInfo{};
+      GuestCheckInfo check = diagnose_guest_check(rt, g_fault_host_rip);
+      uint64_t sp = 0, fxv[4] = {};
+      idroid_exec_get_sp(th, &sp);
+      for (int r = 0; r < 4; ++r) idroid_exec_get_x(th, static_cast<uint32_t>(r), &fxv[r]);
       std::fprintf(diag(),
                    "translated_thread stop=FAULT tid=%d signal=%d address=0x%llx host_rip=0x%llx "
                    "guest_pc=0x%llx error=%s\n",
@@ -2615,8 +2641,22 @@ void translated_guest_thread_body(const uint64_t* regs, TranslatedThreadResource
                    static_cast<unsigned long long>(g_fault_address),
                    static_cast<unsigned long long>(g_fault_host_rip),
                    static_cast<unsigned long long>(pc), idroid_exec_last_error());
+      std::fprintf(diag(),
+                   "translated_thread stop=FAULT regs: tid=%d sp=0x%llx x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
+                   host_tid, static_cast<unsigned long long>(sp),
+                   static_cast<unsigned long long>(fxv[0]),
+                   static_cast<unsigned long long>(fxv[1]),
+                   static_cast<unsigned long long>(fxv[2]),
+                   static_cast<unsigned long long>(fxv[3]));
+      if (check.found && check.site.site_kind != 2)
+        std::fprintf(diag(),
+                     "translated_thread stop=FAULT site: tid=%d block_pc=0x%llx guest_pc=0x%llx word=0x%08x site=%u offset=0x%llx\n",
+                     host_tid, static_cast<unsigned long long>(check.site.block_pc),
+                     static_cast<unsigned long long>(check.site.guest_pc),
+                     check.site.instruction_word, check.site.site_kind,
+                     static_cast<unsigned long long>(check.site.native_offset));
       print_nearest_mapping(g_fault_address);
-      if (check.found) {
+      if (check.found && check.site.site_kind == 2) {
         std::fprintf(diag(),
                      "translated_thread stop=GUEST_CHECK tid=%d host_rip=0x%llx "
                      "block_pc=0x%llx guest_pc=0x%llx word=0x%08x site=%u offset=0x%llx\n",

@@ -1,0 +1,50 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+--- a/crates/stela-compiler/src/x86_64.rs
++++ b/crates/stela-compiler/src/x86_64.rs
+@@ -1352,6 +1352,23 @@
+     target: crate::TargetCpu,
+     checks: MemoryChecks,
+ ) {
++    let start = code.len();
++    emit_instruction_raw(code, instruction, fixups, target, checks);
++    // Every guest instruction needs a non-empty native range for its source
++    // map row: an identity move (for example `mov x19, x19`) lowers to no
++    // bytes otherwise and two source-map rows would share an offset.
++    if code.len() == start {
++        code.asm().nop();
++    }
++}
++
++fn emit_instruction_raw(
++    code: &mut Code,
++    instruction: &Instruction,
++    fixups: &mut Vec<(GuestAddress, GuestAddress, usize)>,
++    target: crate::TargetCpu,
++    checks: MemoryChecks,
++) {
+     use asm::{
+         Alu,
+         Gpr::{Rax, Rcx},
+--- a/crates/stela-engine/src/artifact.rs
++++ b/crates/stela-engine/src/artifact.rs
+@@ -111,7 +111,19 @@
+         if native >= native_bytes
+             || !prior.is_none_or(|old| native > old)
+             || (index == 0 && native != first_native_offset)
+-        return Err(refuse!("invalid block native source map offset"));
++        {
++            let prior_value = prior.map(|p| p as u64).unwrap_or(u64::MAX);
++            return Err(refuse!(
++                "invalid block native source map offset",
++                index = index,
++                guest = guest,
++                native = native,
++                prior = prior_value,
++                native_bytes = native_bytes,
++                first_native_offset = first_native_offset,
++                entries = source_bytes / 4,
++            ));
++        }
+         prior = Some(native);
+     }
+     Ok(())

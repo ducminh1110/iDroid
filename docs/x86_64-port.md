@@ -579,6 +579,27 @@ notice.
    `mach_msg2_trap`; three reruns did not repeat it, so it is intermittent and open. Tagged
    pointers are still not untagged in shared syscall code (`gp<>`, `range_in_guest`); none was seen
    in the logged arguments of `centaurid` and `logind`.
+3ai. **The signal-11 daemons were a harness bug; zero-length instructions (audited, partly
+   reproduced):** the host fault handler of the x86 harness jumped out on every SIGSEGV, while the
+   native handler (`kernel/signals.cpp`) first tries three hooks that make guest memory accessible
+   on demand: `vm::write_held`, `memobj::on_remote_fault` and `memobj::handle_write_fault`. The
+   two fault addresses seen before (`0x410000030`, inside the remote-map window, and
+   `0x50115432c`, in a copy-on-write snapshot page) belong to those mechanisms, so the daemons
+   were killed for first-touch faults the native backend serves. The harness now calls the hooks
+   first and resumes the instruction when one handles the fault, and the `stop=FAULT` line also
+   prints the guest sp and x0..x3. Agent report: `lsd` ran its 40 million blocks with no stop,
+   and a launchd run showed no `stop=FAULT` in 303,000 lines. Second, Stela patch 0008: an
+   instruction that emits no native bytes (`mov x19, x19` on the pinned register) gave two source
+   map rows the same native offset and the check "invalid block native source map offset" refused
+   the block (`tccd`); the patch emits a one-byte nop for it, and `tccd` passed that point in a
+   90-second standalone run (agent report). My audit runs: `centaurid` exits 0 again; one run of
+   `lsd` ended with signal 5 at the `brk #1` at guest pc `0x180620544` (the same pc as the
+   `init_featureflags` trap of step 3ae), while the agent's 40-million-block run of `lsd` did not,
+   so that is not deterministic and is open; the intermittent `stop=FAULT_IN_TRAP address=0x0`
+   inside `idroid::shm::Lock::lock()` appeared in two of six `centaurid` runs (same guest pc
+   `0x180547c20`, about 10 million blocks), without changing the exit status; not understood. A
+   `logd` stop at a `wfe` instruction (`0xd503205f`, reported as signal 4) is open too. Neither
+   450-million-block launchd run reached the budget.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
