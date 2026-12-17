@@ -276,6 +276,20 @@ notice.
    `0x185552cbc`): a deliberate crash of the guest, not a translator failure. Next: find which
    libsystem/dyld check that is and which of its inputs came from a kernel answer that differs
    from the native run (compare the trap log with a native arm64 run of the same root).
+3o. **The abort was the harness, and the guest now exits (reproduced):** the `brk #0xb001` was a
+   lock-owner assertion in the shared cache: it compares the lock word with the thread's port
+   name (`x18+24`, the thread pointer the kernel hands out) and the harness had passed a dummy
+   port, `0x1234`, whose low bit is clear; real Mach port names of `kobject_port` end in `3`
+   (`kernel/ipc.cpp:320`), so a real one passes the same check. No syscall answer was wrong. The
+   x86-only harness now does what `exec_image` does for state: real `record_exec_image`,
+   `g_exe_path`, the dyld image-info record, a real `ThreadHost` and a real IPC thread port
+   (`exec_stub_x86_64.cpp` returns the main `ThreadHost` from `current_thread()`). With that,
+   `--dyld-run` on `/usr/bin/true` runs about 590000 translated blocks and 458 system calls
+   (3 s, 103 MB resident) and ends with the guest's own `exit(0)` system call, answered by
+   `trap::dispatch`: `stat64` x131, `_kernelrpc_mach_vm_protect_trap` x86, `gettimeofday`,
+   `sysctl`, `mach_msg2_trap` x12, `access`, `open`, `mprotect` and others. That the program's
+   own code ran to its exit, not just dyld failing with status 0, is not yet shown; the next
+   step runs a program whose output can be seen.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

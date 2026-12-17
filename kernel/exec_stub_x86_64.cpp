@@ -9,9 +9,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <pthread.h>
 #include <sys/types.h>
 #include <ucontext.h>
+#include <unistd.h>
 
 #include "avc.h"
 #include "guest_ctx.h"
@@ -46,11 +48,26 @@ void set_sp(ucontext_t&, uint64_t) { not_implemented("idroid::guest::set_sp"); }
 uint32_t g_probe_after = 2000;
 
 #if defined(IDROID_X86_TRANSLATOR)
-// The translated x86_64 backend has no ThreadHost yet: trap.cpp treats a null
-// ThreadHost as "no per-thread kernel bookkeeping" (it skips the quiescent tick
-// and syscall restart fields). Probes are not implemented on the translated
-// backend (probe_add/probes_enable still abort), so probe_tick has nothing to do.
-ThreadHost* current_thread() { return nullptr; }
+// The translated backend has one guest thread per host thread; run_dyld_run
+// creates the main thread's real ThreadHost state (thread port, TSD, tid) here
+// instead of leaving current_thread() null, so the portable Mach/BSD traps see
+// the same per-thread fields the native backend sets up in thread_prepare().
+namespace {
+ThreadHost g_translated_main_thread{};
+bool g_translated_main_thread_ready = false;
+}
+ThreadHost* current_thread() {
+  return g_translated_main_thread_ready ? &g_translated_main_thread : nullptr;
+}
+ThreadHost* thread_prepare_translated_main() {
+  ThreadHost* th = &g_translated_main_thread;
+  std::memset(th, 0, sizeof *th);
+  th->magic = ThreadHost::kMagic;
+  th->host_tid = static_cast<int32_t>(gettid());
+  th->altstack_flags = 0x0004;  // Darwin SS_DISABLE, as thread_prepare sets
+  g_translated_main_thread_ready = true;
+  return th;
+}
 void probe_tick() {}
 bool guest_sigreturn(ThreadHost*, ucontext_t*, uint64_t, int, int*) {
   not_implemented("idroid::guest_sigreturn");
