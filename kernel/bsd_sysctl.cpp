@@ -607,6 +607,45 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     else oid[0] = kSyntheticBase + static_cast<int>(e - kEntries);
     return reply_oid(oid, on * sizeof(int));
   }
+  if (n >= 2 && name[0] == 0 && name[1] == 4) {
+    // sysctl.oidfmt (BSD sysctl(3) ABI): name[2..] is an OID; oldp receives a
+    // native-endian u_int kind (CTLTYPE_* | CTLFLAG_RD) followed by a
+    // NUL-terminated format string.
+    const Entry* e = by_oid(name + 2, n - 2);
+    if (!e) {
+      ILOG(kMissing, "sysctl oidfmt %d.%d (%u)", n > 2 ? name[2] : -1, n > 3 ? name[3] : -1,
+           n - 2);
+      return Sys::fail(d::ENOENT_);
+    }
+    constexpr uint32_t kCtlFlagRd = 0x80000000u;
+    uint32_t kind = 0;
+    const char* fmt = nullptr;
+    switch (e->get().type) {
+      case T::kStr: kind = 3 | kCtlFlagRd; fmt = "A"; break;     // CTLTYPE_STRING
+      case T::kI32: kind = 2 | kCtlFlagRd; fmt = "I"; break;     // CTLTYPE_INT
+      case T::kI64: kind = 4 | kCtlFlagRd; fmt = "Q"; break;     // CTLTYPE_QUAD
+      case T::kOpaque: kind = 5 | kCtlFlagRd; fmt = "S"; break;  // CTLTYPE_OPAQUE
+    }
+    if (!fmt) return Sys::fail(d::ENOENT_);
+    char reply[4 + 2] = {};
+    memcpy(reply, &kind, sizeof kind);
+    memcpy(reply + 4, fmt, strlen(fmt) + 1);
+    int err = sysctl_detail::write_oid_reply(a[2], a[3], reply, 4 + strlen(fmt) + 1, copy_in,
+                                             copy_out);
+    return err ? Sys::fail(err) : Sys::ok();
+  }
+  if (n >= 2 && name[0] == 0 && name[1] == 1) {
+    // sysctl.name (BSD sysctl(3) ABI): name[2..] is an OID; oldp receives its
+    // NUL-terminated name. The guest's sysctl calls this after oidfmt.
+    const Entry* e = by_oid(name + 2, n - 2);
+    if (!e) {
+      ILOG(kMissing, "sysctl name %d.%d (%u)", n > 2 ? name[2] : -1, n > 3 ? name[3] : -1, n - 2);
+      return Sys::fail(d::ENOENT_);
+    }
+    int err = sysctl_detail::write_oid_reply(a[2], a[3], e->name, strlen(e->name) + 1, copy_in,
+                                             copy_out);
+    return err ? Sys::fail(err) : Sys::ok();
+  }
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
   if ((n == 1 || n == 2) && name[0] == kProcCpuType)
     return read_proc_cputype(n == 2 ? name[1] : proc::self_pid(), a[2], a[3], a[4]);

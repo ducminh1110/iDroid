@@ -399,6 +399,18 @@ notice.
    `ikernel` links and the preprocessed output of the portable files is identical. Asynchronous
    delivery in the middle of translated code is not done (delivery happens at the next system
    call). A parent-only SIGSTOP/SIGKILL of a caught-signal self-kill still stops honestly.
+3x. **sysctl oid format and name (reproduced on the translated backend, shared code):** the
+   `sysctl` tool failed with `couldn't find format of oid` because `kernel/bsd_sysctl.cpp` answered
+   only `sysctl.name2oid` (mib 0,3); the `sysctl.oidfmt` (0,4) and `sysctl.name` (0,1) requests got
+   ENOENT. This is not specific to the translated backend: the same code serves the native arm64
+   backend, which was NOT run for this change (it builds, and the only preprocessed difference on
+   arm64 is this file). The two new branches reply from the existing OID table (kind
+   `CTLTYPE_* | CTLFLAG_RD` plus a one-letter format `I`, `Q`, `A` or `S` taken from the entry's
+   value type; the name of the entry), and unknown oids still return ENOENT. Reproduced:
+   `sysctl -n hw.ncpu` prints `8`, `-n kern.osversion` prints `26B131`, `kern.hostname` prints
+   `kern.hostname: Mac`, an unknown oid exits 1; `ps` still prints only its header (the process
+   list oid is empty, not changed). Self-test, probe, `id`, the pipe and both build modes
+   unchanged.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
