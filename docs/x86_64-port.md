@@ -474,6 +474,20 @@ notice.
    `task_get_special_port(TASK_BOOTSTRAP_PORT)` returns the null port name and no bootstrap
    check-in answer from launchd was seen, so no Mach service of macOS can be looked up yet.
    Next: find out why the bootstrap port is null in the translated processes.
+3ac. **Bootstrap port of the helper processes (analysis, no code change):** in the launchd run
+   every early-boot helper reads `task_get_special_port(TASK_BOOTSTRAP_PORT)` as the null port.
+   Source reading (agent L5b; not measured on native): the Mach state is in a shared arena, a
+   spawned child copies its parent's special ports, and the port-action block of `posix_spawn`
+   is applied before the child runs, so the translated backend does this the same way as the
+   native one. launchd itself clears its own task bootstrap port, registers a receive port as
+   host special port 22, and spawns all observed helpers without port actions, and
+   `kernel/ipc.cpp` (shared with arm64) has no fallback from a null task bootstrap port to host
+   special port 22. So the null value is not x86-specific, and it is not shown to matter yet:
+   the helpers seen so far (`mount`, `init_data_protection`, `dirhelper`, `tzinit`, ...) are
+   early-boot tools that may not need a bootstrap port, and launchd had not started its job
+   daemons within 120 million blocks (about two minutes). Not changed: a fallback in shared
+   code would alter native behaviour and was not tried. Next: a much longer run to see which
+   processes launchd starts after its early-boot stage and what they ask for.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
