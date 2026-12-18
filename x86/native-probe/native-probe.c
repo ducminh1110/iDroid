@@ -417,8 +417,17 @@ static uint64_t g_shared_base;
 static uint64_t g_gs_base;
 
 static int g_logfd = 2;
+static int g_reporting = 1; /* 0 in forked guest children (they exit silently) */
 static char g_root[1024];
 static int g_root_len;
+static char g_dyld_path_buf[1024];
+static uint64_t g_dyld_slide = 0x7ff600000000ULL;
+static int g_apply_rebase = 0;
+static int g_limit_value = 400;
+static char g_exec_arg_store[64][4096];
+static char g_exec_env_store[64][4096];
+static char g_exec_envopt[64][8208];
+static char g_exec_opt[8][96];
 
 static void glog(const char *fmt, ...) {
     char b[1024];
@@ -426,7 +435,7 @@ static void glog(const char *fmt, ...) {
     va_start(ap, fmt);
     int n = vsnprintf(b, sizeof(b), fmt, ap);
     va_end(ap);
-    if (n > 0) {
+    if (n > 0 && g_logfd >= 0) {
         size_t len = (size_t)n;
         if (len >= sizeof(b)) len = sizeof(b) - 1;
         syscall(SYS_write, g_logfd, b, len);
@@ -874,6 +883,30 @@ static int apply_cache_slide(uint64_t saddr, uint64_t ssize, uint64_t map_addr,
     return 0;
 }
 
+static int guest_read_mem(uint64_t addr, void *out, size_t len) {
+    if (!addr || !len) return 0;
+    const struct range *r = find_range(addr);
+    if (!r || !(r->prot & PROT_READ) || addr + len > r->end) return 0;
+    struct iovec li = { out, len }, ri = { (void *)(uintptr_t)addr, len };
+    ssize_t got = syscall(SYS_process_vm_readv, (long)syscall(SYS_getpid), &li, 1, &ri, 1, 0);
+    return got == (ssize_t)len;
+}
+
+static int guest_read_cstr(uint64_t addr, char *out, size_t cap) {
+    if (!addr || cap < 2) return 0;
+    const struct range *r = find_range(addr);
+    if (!r || !(r->prot & PROT_READ)) return 0;
+    size_t maxlen = (size_t)(r->end - addr);
+    if (maxlen > cap - 1) maxlen = cap - 1;
+    if (!maxlen) return 0;
+    struct iovec li = { out, maxlen }, ri = { (void *)(uintptr_t)addr, maxlen };
+    ssize_t got = syscall(SYS_process_vm_readv, (long)syscall(SYS_getpid), &li, 1, &ri, 1, 0);
+    if (got <= 0) return 0;
+    for (ssize_t i = 0; i < got; i++) if (out[i] == 0) return 1;
+    out[got < (ssize_t)cap ? got : (ssize_t)cap - 1] = 0;
+    return 0;
+}
+
 static void sys_handler(int sig, siginfo_t *si, void *uctx) {
     (void)sig;
     ucontext_t *uc = (ucontext_t *)uctx;
@@ -1174,11 +1207,119 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
         }
     } else if (cls == 2) {
         switch (num) {
-        case 1: /* exit */
+        case 0x3b: { /* execve(path, argv, envp): re-exec the probe on the new guest program */
+            char pbuf[256], full[1024];
+            if (!safe_string(a0, pbuf, sizeof(pbuf))) { ret_err(g, EFAULT); break; }
+            int rr = resolve_guest_path(pbuf, full, sizeof(full));
+            if (rr == -2) { glog("[G] execve path=\"%s\" REFUSED (escapes ROOT)\n", pbuf); ret_err(g, EACCES); break; }
+            if (rr != 0) { glog("[G] execve path=\"%s\" REFUSED (invalid path)\n", pbuf); ret_err(g, ENOENT); break; }
+            long ax = syscall(SYS_faccessat, AT_FDCWD, full, X_OK, 0);
+            if (ax < 0) { glog("[G] execve path=\"%s\" resolved=\"%s\" -> %s\n", pbuf, full, strerror(errno)); ret_err(g, errno); break; }
+            struct stat est;
+            if (syscall(SYS_newfstatat, AT_FDCWD, full, &est, 0) != 0 ||
+                !S_ISREG(est.st_mode)) { ret_err(g, EACCES); break; }
+            if (!a1) { ret_err(g, EFAULT); break; }
+            int argc_g = 0;
+            for (; argc_g < 63; argc_g++) {
+                uint64_t sp = 0;
+                if (!guest_read_mem(a1 + (uint64_t)argc_g * 8, &sp, 8)) { ret_err(g, EFAULT); argc_g = -1; break; }
+                if (!sp) break;
+                if (!guest_read_cstr(sp, g_exec_arg_store[argc_g], sizeof(g_exec_arg_store[0]))) {
+                    ret_err(g, EFAULT); argc_g = -1; break;
+                }
+            }
+            if (argc_g < 0) break;
+            if (argc_g == 0) { ret_err(g, EFAULT); break; }
+            int envc_g = 0;
+            if (a2) {
+                for (; envc_g < 63; envc_g++) {
+                    uint64_t sp = 0;
+                    if (!guest_read_mem(a2 + (uint64_t)envc_g * 8, &sp, 8)) { ret_err(g, EFAULT); envc_g = -1; break; }
+                    if (!sp) break;
+                    if (!guest_read_cstr(sp, g_exec_env_store[envc_g], sizeof(g_exec_env_store[0]))) {
+                        ret_err(g, EFAULT); envc_g = -1; break;
+                    }
+                }
+            }
+            if (envc_g < 0) break;
+            static char *na[300];
+            int n = 0;
+            na[n++] = "/proc/self/exe";
+            na[n++] = g_dyld_path_buf;
+            na[n++] = full;
+            snprintf(g_exec_opt[0], sizeof(g_exec_opt[0]), "--slide=0x%llx",
+                     (unsigned long long)g_dyld_slide);
+            na[n++] = g_exec_opt[0];
+            if (g_apply_rebase) na[n++] = "--rebase";
+            snprintf(g_exec_opt[1], sizeof(g_exec_opt[1]), "--limit=%d", g_limit_value);
+            na[n++] = g_exec_opt[1];
+            if (!g_reporting) na[n++] = "--no-report";
+            na[n++] = "--no-default-env";
+            na[n++] = "--full-argv";
+            for (int i = 0; i < envc_g; i++) {
+                char *dst = g_exec_envopt[i];
+                memcpy(dst, "--env=", 6);
+                size_t l = strlen(g_exec_env_store[i]);
+                static const char hx[] = "0123456789abcdef";
+                for (size_t j = 0; j < l; j++) {
+                    unsigned char c = (unsigned char)g_exec_env_store[i][j];
+                    dst[6 + 2*j] = hx[c >> 4];
+                    dst[6 + 2*j + 1] = hx[c & 15];
+                }
+                dst[6 + 2*l] = 0;
+                na[n++] = dst;
+            }
+            na[n++] = "--";
+            for (int i = 0; i < argc_g; i++) na[n++] = g_exec_arg_store[i];
+            na[n] = NULL;
+            glog("[G] execve path=\"%s\" resolved=\"%s\" argv0=\"%s\" argc=%d envc=%d -> re-exec probe\n",
+                 pbuf, full, g_exec_arg_store[0], argc_g, envc_g);
+            static char *host_env[] = { "PATH=/usr/bin:/bin", NULL };
+            /* We are inside the SIGSYS handler; execve preserves the signal mask,
+               so clear it or the new image starts with SIGSYS blocked. */
+            uint64_t zero_mask = 0;
+            syscall(SYS_rt_sigprocmask, SIG_SETMASK, &zero_mask, NULL, 8);
+            syscall(SYS_execve, "/proc/self/exe", na, host_env);
+            glog("[G] execve self re-exec failed: %s\n", strerror(errno));
+            ret_err(g, errno);
+            break;
+        }
+        case 1: /* exit (and _exit, same BSD syscall) */
             exit_status = a0;
             stop_reason = 2;
             siglongjmp(stop_jmp, 2);
             break;
+        case 2: { /* fork: parent gets child pid + rdx=0; child gets parent pid + rdx=1 */
+            long self_pid = syscall(SYS_getpid);
+            long cr = syscall(SYS_fork);
+            if (cr < 0) { ret_err(g, errno); break; }
+            if (cr == 0) {
+                g_reporting = 0;
+                g_logfd = -1;
+                nlogs = 0;
+                syscall(SYS_alarm, 4);
+                g[REG_RAX] = (greg_t)self_pid;
+                g[REG_RDX] = 1;
+                g[REG_EFL] = (greg_t)((uint64_t)g[REG_EFL] & ~1ULL);
+            } else {
+                glog("[G] fork -> child pid %ld\n", cr);
+                g[REG_RAX] = (greg_t)cr;
+                g[REG_RDX] = 0;
+                g[REG_EFL] = (greg_t)((uint64_t)g[REG_EFL] & ~1ULL);
+            }
+            break;
+        }
+        case 7: { /* wait4(pid, status*, options, rusage*) */
+            int wstatus = 0;
+            long r = syscall(SYS_wait4, (pid_t)(int)a0, &wstatus, (int)a2, NULL);
+            if (r < 0) { ret_err(g, errno); break; }
+            if (a1) *(int32_t *)(uintptr_t)a1 = (int32_t)wstatus;
+            if (a3) memset((void *)(uintptr_t)a3, 0, 144); /* Darwin rusage is 144 bytes */
+            glog("[G] wait4 pid=%d opts=0x%llx -> %ld status=0x%x\n", (int)a0,
+                 (unsigned long long)a2, r, (unsigned)wstatus);
+            ret_ok(g, (uint64_t)r);
+            break;
+        }
         case 3: { /* read */
             long r = syscall(SYS_read, (int)a0, (void *)(uintptr_t)a1, (size_t)a2);
             if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
@@ -1212,6 +1353,30 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             char pbuf[256];
             if (!safe_string(a1, pbuf, sizeof(pbuf))) { ret_err(g, EFAULT); break; }
             guest_open_at(g, (int)a0, pbuf, a2, a3);
+            break;
+        }
+        case 0x3a: case 0x1d9: { /* readlink / readlinkat(dirfd, path, buf, bufsiz) */
+            char pbuf[256], full[1024], tgt[4096];
+            uint64_t pathp = (num == 0x3a) ? a0 : a1;
+            uint64_t bufp = (num == 0x3a) ? a1 : a2;
+            uint64_t bufsz = (num == 0x3a) ? a2 : a3;
+            int dirfd = (num == 0x3a) ? -2 : (int)a0;
+            if (!safe_string(pathp, pbuf, sizeof(pbuf))) { ret_err(g, EFAULT); break; }
+            int rr = resolve_guest_at(dirfd, pbuf, full, sizeof(full));
+            if (rr == -2) { glog("[G] readlink path=\"%s\" REFUSED (escapes ROOT)\n", pbuf); ret_err(g, EACCES); break; }
+            if (rr != 0) { glog("[G] readlink path=\"%s\" REFUSED (invalid path)\n", pbuf); ret_err(g, ENOENT); break; }
+            long r = syscall(SYS_readlinkat, AT_FDCWD, full, tgt, sizeof(tgt) - 1);
+            if (r < 0) {
+                glog("[G] readlink path=\"%s\" resolved=\"%s\" -> %s\n", pbuf, full, strerror(errno));
+                ret_err(g, errno);
+                break;
+            }
+            if (bufsz > (uint64_t)r) bufsz = (uint64_t)r;
+            if (bufsz && bufp) memcpy((void *)(uintptr_t)bufp, tgt, (size_t)bufsz);
+            tgt[r] = 0;
+            glog("[G] readlink path=\"%s\" resolved=\"%s\" -> \"%s\" (%ld of %llu)\n",
+                 pbuf, full, tgt, r, (unsigned long long)bufsz);
+            ret_ok(g, (uint64_t)r);
             break;
         }
         case 6: case 0x18f: { /* close / close_nocancel */
@@ -1290,6 +1455,26 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
             break;
         }
+        case 0x27: { /* getppid */
+            long r = syscall(SYS_getppid);
+            if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
+            break;
+        }
+        case 0x2b: { /* getegid */
+            long r = syscall(SYS_getegid);
+            if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
+            break;
+        }
+        case 0x2f: { /* getgid */
+            long r = syscall(SYS_getgid);
+            if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
+            break;
+        }
+        case 0x51: { /* getpgrp */
+            long r = syscall(SYS_getpgrp);
+            if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
+            break;
+        }
         case 0x18: { /* getuid */
             long r = syscall(SYS_getuid);
             if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
@@ -1302,6 +1487,20 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
         }
         case 0x29: { /* dup */
             long r = syscall(SYS_dup, (int)a0);
+            if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
+            break;
+        }
+        case 0x2a: { /* pipe: kernel returns two fds in rax/rdx, libc wrapper stores them */
+            int p[2];
+            long r = syscall(SYS_pipe, p);
+            if (r < 0) { ret_err(g, errno); break; }
+            glog("[G] pipe -> %d %d\n", p[0], p[1]);
+            ret_ok(g, (uint64_t)p[0]);
+            g[REG_RDX] = (greg_t)p[1];
+            break;
+        }
+        case 0x5a: { /* dup2(from, to) */
+            long r = syscall(SYS_dup2, (int)a0, (int)a1);
             if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
             break;
         }
@@ -1819,6 +2018,10 @@ static void install_handlers(void) {
     sigemptyset(&aa.sa_mask);
     aa.sa_flags = SA_ONSTACK;
     sigaction(SIGALRM, &aa, NULL);
+    /* proc execve from inside a trapped-syscall handler can inherit a blocked
+       SIGSYS; clear the signal mask so trapped guest syscalls are delivered. */
+    uint64_t zero_mask = 0;
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &zero_mask, NULL, 8);
 }
 
 extern char __executable_start[];
@@ -2100,6 +2303,9 @@ int main(int argc, char **argv) {
     char **guest_args = NULL;
     int n_guest_args = 0;
     int guest_arg_cap = 0;
+    int full_argv = 0, no_default_env = 0;
+    static char init_env_store[64][4096];
+    int n_init_env = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--")) {
             n_guest_args = argc - i - 1;
@@ -2112,6 +2318,27 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--no-rebase")) apply_rebase = 0;
         else if (!strcmp(argv[i], "--rebase")) apply_rebase = 1;
         else if (!strncmp(argv[i], "--limit=", 8)) limit_n = (int)strtol(argv[i] + 8, NULL, 0);
+        else if (!strcmp(argv[i], "--full-argv")) full_argv = 1;
+        else if (!strcmp(argv[i], "--no-default-env")) no_default_env = 1;
+        else if (!strcmp(argv[i], "--no-report")) g_reporting = 0;
+        else if (!strncmp(argv[i], "--env=", 6)) {
+            if (n_init_env >= 64) { fprintf(stderr, "too many --env options\n"); return 2; }
+            const char *h = argv[i] + 6;
+            size_t hl = strlen(h), o = 0;
+            if (hl & 1) { fprintf(stderr, "odd-length --env hex\n"); return 2; }
+            for (size_t k = 0; k < hl && o < sizeof(init_env_store[0]) - 1; k += 2) {
+                int hi = (h[k] >= '0' && h[k] <= '9') ? h[k] - '0' :
+                         (h[k] >= 'a' && h[k] <= 'f') ? h[k] - 'a' + 10 :
+                         (h[k] >= 'A' && h[k] <= 'F') ? h[k] - 'A' + 10 : -1;
+                int lo = (h[k+1] >= '0' && h[k+1] <= '9') ? h[k+1] - '0' :
+                         (h[k+1] >= 'a' && h[k+1] <= 'f') ? h[k+1] - 'a' + 10 :
+                         (h[k+1] >= 'A' && h[k+1] <= 'F') ? h[k+1] - 'A' + 10 : -1;
+                if (hi < 0 || lo < 0) { fprintf(stderr, "bad --env hex\n"); return 2; }
+                init_env_store[n_init_env][o++] = (char)((hi << 4) | lo);
+            }
+            init_env_store[n_init_env][o] = 0;
+            n_init_env++;
+        }
         else if (!dyld_path) dyld_path = argv[i];
         else if (!echo_path) echo_path = argv[i];
     }
@@ -2121,6 +2348,22 @@ int main(int argc, char **argv) {
         fprintf(stderr, "       %s --selftest\n", argv[0]);
         return 2;
     }
+    int saved_stdout = -1;
+    if (!g_reporting) {
+        /* Child processes created by guest fork/exec must keep their stdout clean
+           for the guest, without probe banners.  Redirect probe setup output to
+           /dev/null and restore the real fd 1 just before entering the guest. */
+        saved_stdout = fcntl(1, F_DUPFD_CLOEXEC, 200);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            if (dup2(dn, 1) < 0) { /* keep going; only suppresses probe banners */ }
+            close(dn);
+        }
+        g_logfd = -1;
+    }
+    g_dyld_slide = dyld_slide;
+    g_apply_rebase = apply_rebase;
+    g_limit_value = (int)limit_n;
     {
         const char *suf = "/usr/lib/dyld";
         size_t dl = strlen(dyld_path), sl = strlen(suf);
@@ -2134,8 +2377,17 @@ int main(int argc, char **argv) {
             fprintf(stderr, "cannot derive ROOT from dyld path (expected .../usr/lib/dyld)\n");
             return 2;
         }
-        int lfd = fcntl(2, F_DUPFD, 100);
-        if (lfd >= 0) g_logfd = lfd;
+        size_t dpl = strlen(dyld_path);
+        if (dpl >= sizeof(g_dyld_path_buf)) dpl = sizeof(g_dyld_path_buf) - 1;
+        memcpy(g_dyld_path_buf, dyld_path, dpl);
+        g_dyld_path_buf[dpl] = 0;
+        if (g_reporting) {
+            int lfd = fcntl(2, F_DUPFD, 100);
+            if (lfd >= 0) {
+                g_logfd = lfd;
+                fcntl(lfd, F_SETFD, FD_CLOEXEC);
+            }
+        }
         printf("[G] ROOT=%s (guest path resolution base)\n", g_root);
     }
     uint8_t *dbuf = NULL; size_t dlen = 0;
@@ -2219,18 +2471,34 @@ int main(int argc, char **argv) {
         }
     }
     char *gargv_store[64];
-    for (int i = 0; i < n_guest_args && i < 63; i++) gargv_store[i + 1] = guest_args[i];
-    if (n_guest_args == 0 && !strcmp(guest_prog, "/bin/echo"))
-        gargv_store[1] = "hello";
-    if (n_guest_args == 0 && strcmp(guest_prog, "/bin/echo"))
-        n_guest_args = 0;
-    int g_argc = 1 + (n_guest_args > 0 ? n_guest_args :
+    int g_argc = 0;
+    if (full_argv) {
+        if (n_guest_args < 1) { fprintf(stderr, "--full-argv needs argv[0] after --\n"); return 2; }
+        g_argc = n_guest_args > 64 ? 64 : n_guest_args;
+        for (int i = 0; i < g_argc; i++) gargv_store[i] = guest_args[i];
+    } else {
+        for (int i = 0; i < n_guest_args && i < 63; i++) gargv_store[i + 1] = guest_args[i];
+        if (n_guest_args == 0 && !strcmp(guest_prog, "/bin/echo"))
+            gargv_store[1] = "hello";
+        if (n_guest_args == 0 && strcmp(guest_prog, "/bin/echo"))
+            n_guest_args = 0;
+        g_argc = 1 + (n_guest_args > 0 ? n_guest_args :
                       (!strcmp(guest_prog, "/bin/echo") ? 1 : 0));
-    if (g_argc > 64) g_argc = 64;
-    gargv_store[0] = guest_prog;
+        if (g_argc > 64) g_argc = 64;
+        gargv_store[0] = guest_prog;
+    }
     char *gargv[64];
     for (int i = 0; i < g_argc; i++) gargv[i] = gargv_store[i];
-    char *genvp[] = { "PATH=/usr/bin:/bin", "HOME=/" };
+    char *genvp[64];
+    int n_genv = 0;
+    if (n_init_env > 0) {
+        n_genv = n_init_env;
+        for (int i = 0; i < n_genv; i++) genvp[i] = init_env_store[i];
+    } else if (!no_default_env) {
+        genvp[0] = "PATH=/usr/bin:/bin";
+        genvp[1] = "HOME=/";
+        n_genv = 2;
+    }
     uint64_t munge = 0;
     if (syscall(SYS_getrandom, &munge, sizeof(munge), 0) != (long)sizeof(munge) || !munge)
         munge = 0x9e3779b97f4a7c15ULL;
@@ -2240,7 +2508,7 @@ int main(int argc, char **argv) {
     snprintf(apple_exec, sizeof(apple_exec), "executable_path=%s", guest_prog);
     char *gapple[] = { apple_exec, apple_munge };
     uint64_t sp = 0;
-    if (make_stack(echo_base, gargv, g_argc, genvp, 2, gapple, 2, &sp) != 0) return 1;
+    if (make_stack(echo_base, gargv, g_argc, genvp, n_genv, gapple, 2, &sp) != 0) return 1;
 
     add_range("probe.text", (uint64_t)(uintptr_t)__executable_start,
               (uint64_t)(uintptr_t)etext, PROT_READ | PROT_EXEC);
@@ -2256,11 +2524,22 @@ int main(int argc, char **argv) {
            (unsigned long long)g_guest_entry, (unsigned long long)dyld_slide,
            (unsigned long long)dyld.entry, (unsigned long long)sp);
     fflush(stdout);
+    if (!g_reporting && saved_stdout >= 0) {
+        if (dup2(saved_stdout, 1) < 0) { /* restore guest fd 1 */ }
+        close(saved_stdout);
+    }
     alarm(4);
     if (sigsetjmp(stop_jmp, 1) == 0) {
         enter_guest();
     }
     alarm(0);
+    if (!g_reporting) {
+        if (stop_reason == 2) _exit((int)(exit_status & 0xff));
+        if (stop_reason == 3) _exit(128 + (int)(stop_sig & 0x7f));
+        if (stop_reason == 4) _exit(124);
+        _exit(125);
+    }
     print_results();
+    if (stop_reason == 2) return (int)(exit_status & 0xff);
     return 0;
 }

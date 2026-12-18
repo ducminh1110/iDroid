@@ -745,6 +745,21 @@ notice.
    this root and `zsh` is missing. The self test and the default `echo` run still pass. Still
    missing for the native route: threads, signals, `fork` and `execve`, the move into
    `ikernel`'s shared dispatch, and any graphical program.
+3as. **Native probe, seventh round: the Intel shell runs commands and pipelines (audited).**
+   The probe now answers `readlink`/`readlinkat` (confined to the root), `pipe`, `dup2`, `wait4`,
+   `getppid`, `getgid`, `getegid`, `getpgrp`, `fork` (a host `fork` of the probe, which is the
+   guest's own process, so the seccomp filter and the memory carry over), and `execve`, done by
+   the probe re-executing itself on the new program with the new arguments and environment while
+   keeping the descriptors that are not close-on-exec (the README gives the reason: the probe
+   cannot replace the guest's mapping in place). The guest's exit status becomes the probe's own
+   exit status. I applied the diff on a clean copy on the x86 machine and ran: `sh -c "echo hi"`,
+   `sh -c "/bin/echo hi"`, `sh -c "echo a | /bin/cat"` (a pipe between two forked guests),
+   `sh -c "/bin/ls / | /usr/bin/wc -l"` (prints 17), `sh -c "exit 3"` (the probe exits 3),
+   `sh -c "false; echo $?"` (prints 1) and `sh -c "echo x; echo y; /bin/pwd"`; the self test,
+   the default `echo` run and the nine-program battery still pass, and no probe process was left
+   behind. `sigaction`, `sigaltstack`, `sigreturn` and `csops` still fail with ENOSYS; the shell
+   tolerates it but prints that it cannot determine its rootless status. Still missing:
+   threads, signals, real Mach IPC between processes, the move into `ikernel`.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

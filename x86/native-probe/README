@@ -36,6 +36,50 @@ Optional self-test of the seccomp SIGSYS plumbing (no guest):
 
     timeout -s KILL 20 ./native-probe --selftest
 
+Process/syscall support (added for /bin/sh):
+    - readlink (BSD 58) and readlinkat (BSD 473) resolve the path under ROOT
+      and return the host symlink target verbatim (an absolute target stays
+      absolute: it is the guest's view, not rewritten into the host path).
+    - fork (BSD 2) is a host fork(2) of the probe process in the SIGSYS
+      handler, so the seccomp filter and the mapped guest memory are
+      inherited.  Per the libc wrapper in the cache (cache file offset
+      0x73fbb4: syscall 0x2000002, then `or %edx,%edx`/`je`), the handler
+      returns child pid + rdx=0 in the parent and parent pid + rdx=1 in the
+      child.  A forked child resets its own log count, suppresses probe
+      diagnostics/reporting, and when its guest exits the probe exits with
+      that status instead of printing the results.
+    - pipe (BSD 42) returns the two descriptors in rax/rdx as the guest libc
+      wrapper expects (it stores eax and edx into the int[2] and returns 0);
+      dup (41), dup2 (90), wait4 (7, Darwin status == Linux wait status),
+      getppid (39), getegid, getgid, getpgrp and exit/_exit (status
+      propagation; the top-level probe exits with the guest's low 8 bits).
+    - execve (BSD 59) resolves the program inside ROOT, copies argv/envp out
+      of guest memory, and re-executes the probe itself with the new program
+      path, guest argv[0..] (`--full-argv`), the guest environment
+      (`--no-default-env --env=<hex>...`), and `--no-report` when the caller
+      is already a forked child.  This is the design instead of replacing the
+      guest mapping in place: the probe is a static binary, a fresh process
+      already starts exactly as the old one did (map dyld, map the new
+      program, build the Darwin stack, install handlers and the seccomp
+      filter), and the host kernel's execve performs the descriptor
+      semantics.  Guest close-on-exec descriptors are genuinely closed:
+      Darwin O_CLOEXEC (0x1000000) is mapped to Linux O_CLOEXEC and fcntl
+      F_SETFD/FD_CLOEXEC are passed through to Linux, so execve closes them;
+      non-CLOEXEC guest fds keep their numbers into the new probe (pipes and
+      redirections survive), while the probe's own log fd is FD_CLOEXEC.
+      Because execve is called inside the SIGSYS handler, the signal mask
+      (with SIGSYS blocked) would be inherited; the handler clears it before
+      execve and install_handlers clears it after execve.  Forked children
+      run with their stdout restored just before enter_guest so probe
+      banners never enter a guest pipe; their guest stdout and stderr remain
+      the only output.
+    - Not implemented (return ENOSYS honestly): sigaction (46), sigaltstack
+      (53), sigreturn (184), kill, sigsuspend, csops (169; bash prints its
+      tolerated "Unable to determine rootless status" warning because of
+      this), and threads.  Bash's job-control path still calls sigaction/
+      sigaltstack and gets ENOSYS; the tested `sh -c` commands complete
+      anyway.
+
 Options:
     --slide=<hex>     slide base for dyld (default 0x7ff600000000)
     --no-rebase       leave LC_DYLD_CHAINED_FIXUPS rebases for dyld (default)
@@ -47,6 +91,14 @@ Options:
                       With no -- arguments, /bin/echo still gets "hello" so the
                       old command keeps its exact behaviour; other programs get
                       no arguments.
+    Internal options used by guest execve re-exec:
+    --full-argv       arguments after -- are the complete guest argv[0..].
+    --no-report       child process: suppress probe diagnostics and results
+                      (restore fd 1 to the guest before entering it).
+    --no-default-env  do not inject the default PATH/HOME environment.
+    --env=<hex>       one guest environment string, hex-encoded (repeatable).
+    The probe's own exit status is the guest exit status for BSD exit/_exit
+    (0..255), so `/bin/sh -c "exit 3"` makes the probe exit 3.
 
 Battery:
     ./run-battery.sh [ROOT]
