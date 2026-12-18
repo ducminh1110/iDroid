@@ -11,7 +11,8 @@ Stage A: parses the Intel macOS dyld Mach-O (ROOT/usr/lib/dyld), maps its
          fixups for dyld itself (dyld calls fixupAllChainedFixups at startup);
          pass --rebase to have the loader pre-apply the rebase pointers.
 
-Stage B: maps ROOT/bin/echo at 0x100000000, maps a zero-filled commpage at
+Stage B: maps ROOT/bin/echo by default (any Mach-O under ROOT may be given as
+         the second path) at 0x100000000, maps a zero-filled commpage at
          0x7fffffe00000, builds a Darwin kernel-style initial stack
          (mach_header*, argc, argv, NULL, envp, NULL, apple, NULL), installs
          a SIGSYS/SEGV/ILL/BUS handler on a sigaltstack, then installs a
@@ -40,3 +41,16 @@ Options:
     --no-rebase       leave LC_DYLD_CHAINED_FIXUPS rebases for dyld (default)
     --rebase          apply LC_DYLD_CHAINED_FIXUPS rebases in the loader
     --limit=<n>       stop after n trapped calls (default 400)
+    -- <arg> ...      everything after -- becomes guest argv[1..]; the program
+                      path after the dyld path is guest argv[0] (and is made
+                      relative to ROOT, e.g. ROOT/bin/pwd -> /bin/pwd).
+                      With no -- arguments, /bin/echo still gets "hello" so the
+                      old command keeps its exact behaviour; other programs get
+                      no arguments.
+
+Battery:
+    ./run-battery.sh [ROOT]
+    Runs the fixed program list in run-battery.sh (each with timeout -s KILL 20
+    and ulimit -v 8000000) and prints one program/args/result/traps/wall line.
+    Program /bin/zsh is absent from the Intel root and /usr/bin/id is a 0-byte
+    non-program; /etc/hosts is absent (root/etc is a dangling symlink).

@@ -730,6 +730,21 @@ notice.
    call, status 0, the same both times. This is the first guest that runs end to end on the
    x86_64 host in the native route. Not yet done: any other program, threads, signals, `fork`,
    or the move of these answers from the standalone probe into `ikernel`'s shared dispatch.
+3ar. **Native probe, sixth round: nine Intel programs run to exit (audited).** The probe takes the
+   guest program and its arguments on the command line (the old default run is unchanged), and a
+   small driver, `x86/native-probe/run-battery.sh`, runs a fixed list. Calls added after reading
+   each program's first failure: the fixed numeric `sysctl` names (for `uname` and `hostname`),
+   the no-cancel `close` and `fcntl`, `lstat64`, `gettimeofday`, the Mach trap
+   `host_create_mach_voucher_trap` (for `date`), and `fchdir`, `ioctl`, `getdirentries64`,
+   `fstatfs64`, `getattrlistbulk` (for `ls`). I applied the diff on a clean copy on the x86
+   machine and ran the battery: `echo`, `pwd`, `true`, `ls /`, `uname -a`, `env`, `hostname`,
+   `date` and `basename` end with status 0 (276 to 306 trapped calls, about 0.11 s each),
+   `false` ends with status 1 as it should, and `cat` and `wc` end with status 1 because
+   `/etc/hosts` does not exist in this read-only root (not a probe failure). `sh -c` stops at
+   `readlink` and `execve`, which are deliberately not implemented yet; `id` is an empty file in
+   this root and `zsh` is missing. The self test and the default `echo` run still pass. Still
+   missing for the native route: threads, signals, `fork` and `execve`, the move into
+   `ikernel`'s shared dispatch, and any graphical program.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

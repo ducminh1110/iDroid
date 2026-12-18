@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -664,6 +665,16 @@ static int sysctl_find_or_add(const char *nm, size_t nl) {
     else if (!strcmp(e->name, "kern.osreleasetype")) { e->type = 0; strcpy(e->sval, "User"); }
     else if (!strcmp(e->name, "kern.osbuildconfig")) { e->type = 0; strcpy(e->sval, "user"); }
     else if (!strcmp(e->name, "kern.osrelease")) { e->type = 0; strcpy(e->sval, "27.2.0"); }
+    else if (!strcmp(e->name, "kern.osrevision")) { e->type = 1; e->ival = 0; }
+    else if (!strcmp(e->name, "kern.version")) { e->type = 0; strcpy(e->sval, "Darwin Kernel Version 27.2.0: iDroid native probe"); }
+    else if (!strcmp(e->name, "kern.hostname")) { e->type = 0; strcpy(e->sval, "idroid"); }
+    else if (!strcmp(e->name, "kern.maxproc")) { e->type = 1; e->ival = 266; }
+    else if (!strcmp(e->name, "kern.maxfiles")) { e->type = 1; e->ival = 1024; }
+    else if (!strcmp(e->name, "kern.argmax")) { e->type = 1; e->ival = 1024 * 1024; }
+    else if (!strcmp(e->name, "kern.hostid")) { e->type = 1; e->ival = 0; }
+    else if (!strcmp(e->name, "hw.machine")) { e->type = 0; strcpy(e->sval, "x86_64"); }
+    else if (!strcmp(e->name, "hw.model")) { e->type = 0; strcpy(e->sval, "iDroid"); }
+    else if (!strcmp(e->name, "hw.byteorder")) { e->type = 1; e->ival = 1234; }
     else if (!strcmp(e->name, "security.mac.lockdown_mode_state") ||
              !strcmp(e->name, "security.mac.lockdown_mode_state_public")) { e->type = 1; e->ival = 0; }
     else if (!strcmp(e->name, "hw.ncpu") || !strcmp(e->name, "hw.availcpu") ||
@@ -716,6 +727,43 @@ static void do_sysctl(greg_t *g, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
     }
     if (a1 >= 2 && name[0] == 0 && name[1] == 1) { /* name */
         ret_err(g, ENOENT); return;
+    }
+    /* Fixed numeric MIBs used by libc uname/gethostname (public BSD sysctl ABI). */
+    if (a1 == 2 && name[0] == 1) {
+        const char *nm = NULL;
+        switch (name[1]) {
+        case 1: nm = "kern.ostype"; break;
+        case 2: nm = "kern.osrelease"; break;
+        case 3: nm = "kern.osrevision"; break;
+        case 4: nm = "kern.version"; break;
+        case 6: nm = "kern.maxproc"; break;
+        case 7: nm = "kern.maxfiles"; break;
+        case 8: nm = "kern.argmax"; break;
+        case 10: nm = "kern.hostname"; break;
+        case 11: nm = "kern.hostid"; break;
+        case 27: nm = "kern.osversion"; break;
+        default: break;
+        }
+        if (nm) {
+            int idx = sysctl_find_or_add(nm, strlen(nm));
+            if (idx >= 0) { a1 = 1; name[0] = 0x1000 + idx; }
+        }
+    } else if (a1 == 2 && name[0] == 6) {
+        const char *nm = NULL;
+        switch (name[1]) {
+        case 1: nm = "hw.machine"; break;
+        case 2: nm = "hw.model"; break;
+        case 3: nm = "hw.ncpu"; break;
+        case 4: nm = "hw.byteorder"; break;
+        case 5: nm = "hw.memsize"; break;
+        case 6: nm = "hw.usermem"; break;
+        case 7: nm = "hw.pagesize"; break;
+        default: break;
+        }
+        if (nm) {
+            int idx = sysctl_find_or_add(nm, strlen(nm));
+            if (idx >= 0) { a1 = 1; name[0] = 0x1000 + idx; }
+        }
     }
     if (a1 == 2 && name[0] == 1 && name[1] == 59) { /* kern.usrstack64 */
         uint64_t val = 0;
@@ -898,6 +946,15 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             static uint32_t next_port = 0x500;
             if (a3) *(uint32_t *)(uintptr_t)a3 = next_port++;
             ret_ok(g, 0);
+        }
+        else if (num == 0x46) { /* host_create_mach_voucher_trap(host, recipes, size, voucher*) */
+            if (a2 > 5120) ret_ok(g, 4);
+            else {
+                if (a3) *(uint32_t *)(uintptr_t)a3 = 0x700;
+                glog("[G] host_create_mach_voucher host=0x%llx recipes=0x%llx size=%llu -> voucher=0x700\n",
+                     (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2);
+                ret_ok(g, 0);
+            }
         }
         else if (num == 0x12 || num == 0x13 || num == 0x19) {
             /* port deallocate / mod_refs / destruct: succeed for synthetic rights */
@@ -1157,9 +1214,75 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             guest_open_at(g, (int)a0, pbuf, a2, a3);
             break;
         }
-        case 6: { /* close */
+        case 6: case 0x18f: { /* close / close_nocancel */
             long r = syscall(SYS_close, (int)a0);
             if (r < 0) ret_err(g, errno); else ret_ok(g, 0);
+            break;
+        }
+        case 0xd: { /* fchdir */
+            long r = syscall(SYS_fchdir, (int)a0);
+            if (r < 0) ret_err(g, errno); else ret_ok(g, 0);
+            break;
+        }
+        case 0x36: { /* ioctl: probe has no terminal; report ENOTTY for unknown requests */
+            glog("[G] ioctl fd=%d req=0x%llx -> ENOTTY (no tty in probe)\n", (int)a0,
+                 (unsigned long long)a1);
+            ret_err(g, ENOTTY);
+            break;
+        }
+        case 0x15a: { /* fstatfs64(fd, struct statfs64*) */
+            uint8_t *d = (uint8_t *)(uintptr_t)a1;
+            if (!d) { ret_err(g, EFAULT); break; }
+            memset(d, 0, 2168);
+            uint32_t bsize = 4096, ftype = 0, flags = 0;
+            memcpy(d + 0, &bsize, 4);
+            memcpy(d + 4, &bsize, 4);
+            memcpy(d + 60, &ftype, 4);
+            memcpy(d + 64, &flags, 4);
+            memcpy(d + 72, "apfs", 5);
+            memcpy(d + 88, "/", 2);
+            memcpy(d + 1112, "/dev/disk", 10);
+            ret_ok(g, 0);
+            break;
+        }
+        case 0x158: { /* getdirentries64(fd, buf, nbytes, basep*) */
+            if (a2 > 32768) a2 = 32768;
+            if (a2 < 32) { ret_err(g, EINVAL); break; }
+            uint8_t *lbuf = malloc((size_t)a2);
+            if (!lbuf) { ret_err(g, ENOMEM); break; }
+            long n = syscall(SYS_getdents64, (int)a0, lbuf, (size_t)a2);
+            if (n < 0) { int e = errno; free(lbuf); ret_err(g, e); break; }
+            uint8_t *out = (uint8_t *)(uintptr_t)a1;
+            long pos = 0, opos = 0;
+            while (pos < n) {
+                struct linux_dirent64_hdr {
+                    uint64_t d_ino; int64_t d_off; uint16_t d_reclen; uint8_t d_type;
+                } __attribute__((packed));
+                const struct linux_dirent64_hdr *ld = (const struct linux_dirent64_hdr *)(lbuf + pos);
+                if (ld->d_reclen < 19) break;
+                const char *nm = (const char *)(lbuf + pos + 19);
+                size_t namlen = strnlen(nm, ld->d_reclen - 19);
+                size_t reclen = (21 + namlen + 1 + 7) & ~(size_t)7;
+                if (reclen > 0xffff) break;
+                if (opos + (long)reclen > (long)a2) break;
+                uint8_t *d = out + opos;
+                memset(d, 0, reclen);
+                uint64_t ino = ld->d_ino, off = (uint64_t)ld->d_off;
+                uint16_t rl = (uint16_t)reclen, nl = (uint16_t)namlen;
+                memcpy(d + 0, &ino, 8);
+                memcpy(d + 8, &off, 8);
+                memcpy(d + 16, &rl, 2);
+                memcpy(d + 18, &nl, 2);
+                d[20] = ld->d_type;
+                memcpy(d + 21, nm, namlen);
+                opos += reclen;
+                pos += ld->d_reclen;
+            }
+            free(lbuf);
+            if (a3) *(uint64_t *)(uintptr_t)a3 = 0;
+            glog("[G] getdirentries64 fd=%d count=%llu -> %ld bytes\n", (int)a0,
+                 (unsigned long long)a2, opos);
+            ret_ok(g, (uint64_t)opos);
             break;
         }
         case 0x14: { /* getpid */
@@ -1299,7 +1422,7 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             do_sysctl(g, a0, a1, a2, a3, a4, a5);
             break;
         }
-        case 0x5c: { /* fcntl */
+        case 0x5c: case 0x196: { /* fcntl / fcntl_nocancel */
             int fd = (int)a0, cmd = (int)a1;
             if (cmd == 50) { /* F_GETPATH */
                 char lnk[64], target[1024];
@@ -1382,11 +1505,11 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             else { fill_darwin_stat((void *)(uintptr_t)a1, &st); ret_ok(g, 0); }
             break;
         }
-        case 0x152: case 0x153: { /* stat64 / fstat64 */
-            if (num == 0x152) {
+        case 0x152: case 0x153: case 0x154: { /* stat64 / fstat64 / lstat64 */
+            if (num == 0x152 || num == 0x154) {
                 char pbuf[256];
                 if (!safe_string(a0, pbuf, sizeof(pbuf))) { ret_err(g, EFAULT); break; }
-                guest_stat_path(g, pbuf, (void *)(uintptr_t)a1, 0);
+                guest_stat_path(g, pbuf, (void *)(uintptr_t)a1, num == 0x154);
             } else {
                 struct stat st;
                 long r = syscall(SYS_fstat, (int)a0, &st);
@@ -1445,6 +1568,24 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             ret_ok(g, 0x1234);
             break;
         }
+        case 0x74: { /* gettimeofday */
+            struct timespec ts;
+            if (syscall(SYS_clock_gettime, CLOCK_REALTIME, &ts) != 0) {
+                ret_err(g, errno); break;
+            }
+            if (a0) {
+                int64_t sec = (int64_t)ts.tv_sec;
+                int64_t usec = (int64_t)(ts.tv_nsec / 1000);
+                memcpy((void *)(uintptr_t)a0, &sec, 8);
+                memcpy((void *)(uintptr_t)(a0 + 8), &usec, 8);
+            }
+            if (a1) {
+                int32_t tz[2] = { 0, 0 };
+                memcpy((void *)(uintptr_t)a1, tz, sizeof(tz));
+            }
+            ret_ok(g, 0);
+            break;
+        }
         case 0x1f4: { /* getentropy */
             if (a1 > 256) { ret_err(g, EINVAL); break; }
             uint8_t *bp = (uint8_t *)(uintptr_t)a0;
@@ -1456,6 +1597,107 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
                 got += (size_t)r; left -= (size_t)r;
             }
             if (fail) ret_err(g, fail); else ret_ok(g, 0);
+            break;
+        }
+        case 0x1cd: { /* getattrlistbulk(fd, alist, buf, size, options) */
+            const uint32_t *al = (const uint32_t *)(uintptr_t)a1;
+            uint32_t common = al ? al[1] : 0, file = al ? al[4] : 0;
+            glog("[G] getattrlistbulk fd=%d alist=%08x %08x %08x %08x %08x %08x opts=0x%llx\n",
+                 (int)a0, al ? al[0] : 0, al ? al[1] : 0, al ? al[2] : 0,
+                 al ? al[3] : 0, al ? al[4] : 0, al ? al[5] : 0,
+                 (unsigned long long)a4);
+            char lnk[64], dirhost[1024];
+            snprintf(lnk, sizeof(lnk), "/proc/self/fd/%d", (int)a0);
+            long dl = syscall(SYS_readlinkat, AT_FDCWD, lnk, dirhost, sizeof(dirhost) - 1);
+            if (dl <= 0) { ret_err(g, EBADF); break; }
+            dirhost[dl] = 0;
+            static const uint8_t kCmnSize[32] = {8,4,8,4,4,8,8,8,4,16,16,16,16,16,32,4,
+                                                 4,4,4,4,4,4,8,16,16,8,8,8,16,4,4,20};
+            static const uint8_t kFileSize[14] = {4,8,8,4,4,4,4,4,8,8,8,0,8,8};
+            uint32_t maxbuf = (uint32_t)a3;
+            uint64_t used = 0, count = 0;
+            uint8_t *lbuf = malloc(32768);
+            if (!lbuf) { ret_err(g, ENOMEM); break; }
+            int done = 0;
+            while (!done) {
+                long nb = syscall(SYS_getdents64, (int)a0, lbuf, 32768);
+                if (nb <= 0) break;
+                for (long pos = 0; pos < nb && !done;) {
+                    struct linux_dirent64_hdr2 {
+                        uint64_t d_ino; int64_t d_off; uint16_t d_reclen; uint8_t d_type;
+                    } __attribute__((packed));
+                    const struct linux_dirent64_hdr2 *ld = (const struct linux_dirent64_hdr2 *)(lbuf + pos);
+                    if (ld->d_reclen < 19) break;
+                    const char *nm = (const char *)(lbuf + pos + 19);
+                    size_t nml = strnlen(nm, ld->d_reclen - 19);
+                    pos += ld->d_reclen;
+                    if (!strcmp(nm, ".") || !strcmp(nm, "..")) continue;
+                    char child[2048];
+                    snprintf(child, sizeof(child), "%s/%.*s", dirhost, (int)nml, nm);
+                    struct stat st;
+                    if (syscall(SYS_newfstatat, AT_FDCWD, child, &st, AT_SYMLINK_NOFOLLOW) != 0)
+                        continue;
+                    int isdir = S_ISDIR(st.st_mode);
+                    uint32_t rf = isdir ? 0 : (file & 0x37ff & ~0x800u);
+                    uint32_t fixed = 4 + ((common & 0x80000000u) ? 20 : 0);
+                    for (int b = 0; b < 31; b++)
+                        if ((common & 0x7fffffffu) & (1u << b)) fixed += (kCmnSize[b] + 3) & ~3u;
+                    for (int b = 0; b < 14; b++)
+                        if (rf & (1u << b)) fixed += kFileSize[b];
+                    uint32_t var = fixed;
+                    uint8_t rec[4096];
+                    if (fixed + nml + 1 > sizeof(rec)) continue;
+                    memset(rec, 0, sizeof(rec));
+                    uint32_t fpos = 4;
+                    if (common & 0x80000000u) {
+                        uint32_t sets[5] = {(common & 0x7fffffffu) | 0x80000000u, 0, 0, rf, 0};
+                        memcpy(rec + fpos, sets, 20); fpos += 20;
+                    }
+                    for (int b = 0; b < 31; b++) {
+                        if (!((common & 0x7fffffffu) & (1u << b))) continue;
+                        uint32_t sz = (kCmnSize[b] + 3) & ~3u;
+                        switch (1u << b) {
+                        case 0x1: { /* ATTR_CMN_NAME: attrreference at this field */
+                            int32_t off = (int32_t)(var - fpos);
+                            uint32_t len = (uint32_t)nml + 1;
+                            uint32_t pair[2]; memcpy(&pair[0], &off, 4); memcpy(&pair[1], &len, 4);
+                            memcpy(rec + fpos, pair, 8);
+                            break;
+                        }
+                        case 0x2: { uint32_t v = 0x1000001; memcpy(rec + fpos, &v, 4); break; }
+                        case 0x8: { /* OBJTYPE */
+                            uint32_t vt = isdir ? 2 : S_ISREG(st.st_mode) ? 1 : S_ISLNK(st.st_mode) ? 5 :
+                                          S_ISFIFO(st.st_mode) ? 7 : S_ISSOCK(st.st_mode) ? 6 : 0;
+                            memcpy(rec + fpos, &vt, 4); break;
+                        }
+                        case 0x2000000: { uint64_t ino = st.st_ino; memcpy(rec + fpos, &ino, 8); break; }
+                        case 0x8000: { uint32_t uid = st.st_uid; memcpy(rec + fpos, &uid, 4); break; }
+                        case 0x10000: { uint32_t gid = st.st_gid; memcpy(rec + fpos, &gid, 4); break; }
+                        case 0x20000: { uint32_t mode = st.st_mode & 0177777; memcpy(rec + fpos, &mode, 4); break; }
+                        default: break;
+                        }
+                        fpos += sz;
+                    }
+                    for (int b = 0; b < 14; b++) {
+                        if (!(rf & (1u << b))) continue;
+                        uint32_t sz = kFileSize[b];
+                        if ((1u << b) == 0x1) { uint32_t nl = (uint32_t)st.st_nlink; memcpy(rec + fpos, &nl, 4); }
+                        else if ((1u << b) == 0x2 || (1u << b) == 0x200) { uint64_t v = st.st_size; memcpy(rec + fpos, &v, 8); }
+                        else if ((1u << b) == 0x4 || (1u << b) == 0x400) { uint64_t v = (uint64_t)st.st_blocks * 512; memcpy(rec + fpos, &v, 8); }
+                        fpos += sz;
+                    }
+                    memcpy(rec + var, nm, nml + 1);
+                    var += (uint32_t)(nml + 1);
+                    uint32_t adv = (var + 7) & ~7u;
+                    if (used + adv > maxbuf) { done = 1; break; }
+                    memset(rec + var, 0, adv - var);
+                    memcpy(rec, &adv, 4);
+                    memcpy((uint8_t *)(uintptr_t)a2 + used, rec, adv);
+                    used += adv; count++;
+                }
+            }
+            free(lbuf);
+            ret_ok(g, count);
             break;
         }
         default:
@@ -1669,10 +1911,10 @@ static int make_stack(uint64_t main_header, char **argv, int argc, char **envp, 
               PROT_READ | PROT_WRITE);
     uint64_t top = (uint64_t)(uintptr_t)(stack + stacksz);
     uint64_t cur = top;
-    uint64_t a_ptrs[8], e_ptrs[8], ap_ptrs[8];
-    if (argc > 8) argc = 8;
-    if (nenv > 8) nenv = 8;
-    if (napple > 8) napple = 8;
+    uint64_t a_ptrs[64], e_ptrs[64], ap_ptrs[64];
+    if (argc > 64) argc = 64;
+    if (nenv > 64) nenv = 64;
+    if (napple > 64) napple = 64;
     for (int i = napple - 1; i >= 0; i--) {
         size_t l = strlen(apple[i]) + 1;
         cur -= l; memcpy((void *)(uintptr_t)cur, apple[i], l); ap_ptrs[i] = cur;
@@ -1705,6 +1947,8 @@ static int make_stack(uint64_t main_header, char **argv, int argc, char **envp, 
 }
 
 static void print_results(void) {
+    /* The guest shares fd 1 and may have closed it (e.g. cat closes stdout on error). */
+    if (g_logfd >= 0) dup2(g_logfd, 1);
     printf("\n==== STAGE C RESULTS ====\n");
     printf("trapped calls recorded: %d\n", (int)nlogs);
     if (stop_reason == 1) {
@@ -1853,7 +2097,16 @@ int main(int argc, char **argv) {
     uint64_t dyld_slide = 0x7ff600000000ULL;
     int apply_rebase = 0;
     const char *dyld_path = NULL, *echo_path = NULL;
+    char **guest_args = NULL;
+    int n_guest_args = 0;
+    int guest_arg_cap = 0;
     for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--")) {
+            n_guest_args = argc - i - 1;
+            guest_arg_cap = n_guest_args;
+            guest_args = argv + i + 1;
+            break;
+        }
         if (!strcmp(argv[i], "--selftest")) return selftest();
         else if (!strncmp(argv[i], "--slide=", 8)) dyld_slide = strtoull(argv[i] + 8, NULL, 0);
         else if (!strcmp(argv[i], "--no-rebase")) apply_rebase = 0;
@@ -1862,8 +2115,9 @@ int main(int argc, char **argv) {
         else if (!dyld_path) dyld_path = argv[i];
         else if (!echo_path) echo_path = argv[i];
     }
+    (void)guest_arg_cap;
     if (!dyld_path || !echo_path) {
-        fprintf(stderr, "usage: %s <ROOT/usr/lib/dyld> <ROOT/bin/echo> [--slide=0x...] [--no-rebase] [--limit=N]\n", argv[0]);
+        fprintf(stderr, "usage: %s <ROOT/usr/lib/dyld> <ROOT/program> [--slide=0x...] [--no-rebase] [--limit=N] [-- guest-arg ...]\n", argv[0]);
         fprintf(stderr, "       %s --selftest\n", argv[0]);
         return 2;
     }
@@ -1953,16 +2207,40 @@ int main(int argc, char **argv) {
     *(uint64_t *)(cpb + 0x38) = 0x40000000ULL;
     printf("[B] commpage mapped at 0x7fffffe00000 len=0x1000 rw: timebase+0x50, version=9@+0x1e, bytes +0x35..0x37=1, +0x38=1GiB\n");
 
-    char *gargv[] = { "/bin/echo", "hello" };
+    char *guest_prog = NULL;
+    {
+        size_t gl = strlen(g_root);
+        size_t el = strlen(echo_path);
+        if (el > gl && !strncmp(echo_path, g_root, gl) && echo_path[gl] == '/')
+            guest_prog = (char *)(echo_path + gl);
+        else {
+            fprintf(stderr, "program path must lie inside ROOT (%s)\n", g_root);
+            return 2;
+        }
+    }
+    char *gargv_store[64];
+    for (int i = 0; i < n_guest_args && i < 63; i++) gargv_store[i + 1] = guest_args[i];
+    if (n_guest_args == 0 && !strcmp(guest_prog, "/bin/echo"))
+        gargv_store[1] = "hello";
+    if (n_guest_args == 0 && strcmp(guest_prog, "/bin/echo"))
+        n_guest_args = 0;
+    int g_argc = 1 + (n_guest_args > 0 ? n_guest_args :
+                      (!strcmp(guest_prog, "/bin/echo") ? 1 : 0));
+    if (g_argc > 64) g_argc = 64;
+    gargv_store[0] = guest_prog;
+    char *gargv[64];
+    for (int i = 0; i < g_argc; i++) gargv[i] = gargv_store[i];
     char *genvp[] = { "PATH=/usr/bin:/bin", "HOME=/" };
     uint64_t munge = 0;
     if (syscall(SYS_getrandom, &munge, sizeof(munge), 0) != (long)sizeof(munge) || !munge)
         munge = 0x9e3779b97f4a7c15ULL;
     char apple_munge[64];
     snprintf(apple_munge, sizeof(apple_munge), "ptr_munge=0x%llx", (unsigned long long)munge);
-    char *gapple[] = { "executable_path=/bin/echo", apple_munge };
+    char apple_exec[512];
+    snprintf(apple_exec, sizeof(apple_exec), "executable_path=%s", guest_prog);
+    char *gapple[] = { apple_exec, apple_munge };
     uint64_t sp = 0;
-    if (make_stack(echo_base, gargv, 2, genvp, 2, gapple, 2, &sp) != 0) return 1;
+    if (make_stack(echo_base, gargv, g_argc, genvp, 2, gapple, 2, &sp) != 0) return 1;
 
     add_range("probe.text", (uint64_t)(uintptr_t)__executable_start,
               (uint64_t)(uintptr_t)etext, PROT_READ | PROT_EXEC);
