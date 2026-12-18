@@ -17,6 +17,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -436,6 +437,39 @@ static char g_exec_arg_store[64][4096];
 static char g_exec_env_store[64][4096];
 static char g_exec_envopt[64][8208];
 static char g_exec_opt[8][96];
+
+/* Guest pid namespace: the main guest program is pid 1 (launchd checks
+   getpid()==1), and forked children get consecutive guest pids 2,3,...
+   The table maps guest pids to host pids so fork/wait4/kill/getppid stay
+   consistent.  It is copied by host fork and passed through execve via
+   internal --guest-pid=/--guest-ppid= options. */
+#define MAX_GPIDS 256
+struct gpid_entry { int32_t gpid; pid_t hpid; };
+static struct gpid_entry g_gpids[MAX_GPIDS];
+static int g_ngpids;
+static int32_t g_self_gpid = 0; /* 0: host pid, except launchd gets 1 */
+static int32_t g_next_gpid = 2;
+static int32_t g_parent_gpid = 0;
+static void gpid_add(int32_t gp, pid_t hp) {
+    if (gp <= 0 || hp <= 0) return;
+    for (int i = 0; i < g_ngpids; i++)
+        if (g_gpids[i].gpid == gp) { g_gpids[i].hpid = hp; return; }
+    if (g_ngpids < MAX_GPIDS) {
+        g_gpids[g_ngpids].gpid = gp;
+        g_gpids[g_ngpids].hpid = hp;
+        g_ngpids++;
+    }
+}
+static int32_t gpid_from_host(pid_t hp) {
+    for (int i = 0; i < g_ngpids; i++)
+        if (g_gpids[i].hpid == hp) return g_gpids[i].gpid;
+    return 0;
+}
+static pid_t host_from_gpid(int32_t gp) {
+    for (int i = 0; i < g_ngpids; i++)
+        if (g_gpids[i].gpid == gp) return g_gpids[i].hpid;
+    return -1;
+}
 
 static void glog(const char *fmt, ...) {
     char b[1024];
@@ -1076,7 +1110,7 @@ static void queue_self_signal(int dsig, int code) {
     memset(&dsi, 0, sizeof(dsi));
     dsi.signo = dsig;
     dsi.code = code;
-    dsi.pid = (int32_t)syscall(SYS_getpid);
+    dsi.pid = g_self_gpid;
     dsi.uid = (uint32_t)syscall(SYS_getuid);
     queue_signal(dsig, &dsi);
 }
@@ -1928,7 +1962,7 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
                     tok[2] = (uint32_t)syscall(SYS_getgid);   /* egid */
                     tok[3] = (uint32_t)syscall(SYS_getuid);   /* ruid */
                     tok[4] = (uint32_t)syscall(SYS_getgid);   /* rgid */
-                    tok[5] = (uint32_t)syscall(SYS_getpid);   /* pid */
+                    tok[5] = (uint32_t)g_self_gpid;           /* pid in guest namespace */
                     tok[6] = 1;                               /* asid (synthetic) */
                     tok[7] = 1;                               /* pidversion */
                     memcpy(rp + 40, tok, sizeof(tok));
@@ -1957,19 +1991,24 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             int dsig = (int)a1;
             if (dsig < 0 || dsig > 31) { ret_err(g, EINVAL); break; }
             if (dsig == 0) {
-                long r = syscall(SYS_kill, (pid_t)pid, 0);
+                if (pid == g_self_gpid) { ret_ok(g, 0); break; }
+                pid_t hp = pid > 0 ? host_from_gpid(pid) : (pid_t)pid;
+                if (pid > 0 && hp < 0) { ret_err(g, ESRCH); break; }
+                long r = syscall(SYS_kill, hp, 0);
                 if (r < 0) ret_err(g, errno); else ret_ok(g, 0);
                 break;
             }
             int ls = d2l_sig(dsig);
             if (ls <= 0) { ret_err(g, ENOSYS); break; }
-            if (pid == (int32_t)syscall(SYS_getpid)) {
+            if (pid == g_self_gpid || (pid > 0 && host_from_gpid(pid) == syscall(SYS_getpid))) {
                 queue_self_signal(dsig, 0);
                 glog("[S] kill self dsig=%d pid=%d -> queued\n", dsig, pid);
                 ret_ok(g, 0);
             } else if (pid > 0) {
-                long r = syscall(SYS_kill, (pid_t)pid, ls);
-                glog("[S] kill pid=%d dsig=%d lsig=%d -> %ld\n", pid, dsig, ls, r);
+                pid_t hp = host_from_gpid(pid);
+                if (hp < 0) { glog("[S] kill guest pid=%d unknown -> ESRCH\n", pid); ret_err(g, ESRCH); break; }
+                long r = syscall(SYS_kill, hp, ls);
+                glog("[S] kill pid=%d (host %d) dsig=%d lsig=%d -> %ld\n", pid, (int)hp, dsig, ls, r);
                 if (r < 0) ret_err(g, errno); else ret_ok(g, 0);
             } else {
                 glog("[S] kill pid=%d dsig=%d (non-positive pid) -> ENOSYS\n", pid, dsig);
@@ -2062,6 +2101,14 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             if (g_apply_rebase) na[n++] = "--rebase";
             snprintf(g_exec_opt[1], sizeof(g_exec_opt[1]), "--limit=%d", g_limit_value);
             na[n++] = g_exec_opt[1];
+            if (g_self_gpid != 1) {
+                snprintf(g_exec_opt[2], sizeof(g_exec_opt[2]), "--guest-pid=%d", g_self_gpid);
+                na[n++] = g_exec_opt[2];
+            }
+            if (g_parent_gpid > 0) {
+                snprintf(g_exec_opt[3], sizeof(g_exec_opt[3]), "--guest-ppid=%d", g_parent_gpid);
+                na[n++] = g_exec_opt[3];
+            }
             if (!g_reporting) na[n++] = "--no-report";
             na[n++] = "--no-default-env";
             na[n++] = "--full-argv";
@@ -2103,22 +2150,27 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             siglongjmp(stop_jmp, 2);
             break;
         case 2: { /* fork: parent gets child pid + rdx=0; child gets parent pid + rdx=1 */
-            long self_pid = syscall(SYS_getpid);
+            int32_t parent_gp = g_self_gpid;
+            int32_t child_gp = __sync_fetch_and_add(&g_next_gpid, 1);
             long cr = syscall(SYS_fork);
             if (cr < 0) { ret_err(g, errno); break; }
             if (cr == 0) {
+                g_self_gpid = child_gp;
+                g_parent_gpid = parent_gp;
+                gpid_add(child_gp, (pid_t)syscall(SYS_getpid));
                 g_reporting = 0;
                 g_logfd = -1;
                 nlogs = 0;
                 g_pending_bits = 0;
                 memset(g_pend_si, 0, sizeof(g_pend_si));
                 syscall(SYS_alarm, 4);
-                g[REG_RAX] = (greg_t)self_pid;
+                g[REG_RAX] = (greg_t)parent_gp;
                 g[REG_RDX] = 1;
                 g[REG_EFL] = (greg_t)((uint64_t)g[REG_EFL] & ~1ULL);
             } else {
-                glog("[G] fork -> child pid %ld\n", cr);
-                g[REG_RAX] = (greg_t)cr;
+                gpid_add(child_gp, (pid_t)cr);
+                glog("[G] fork -> guest child pid %d (host %ld)\n", child_gp, cr);
+                g[REG_RAX] = (greg_t)child_gp;
                 g[REG_RDX] = 0;
                 g[REG_EFL] = (greg_t)((uint64_t)g[REG_EFL] & ~1ULL);
             }
@@ -2126,8 +2178,13 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
         }
         case 7: { /* wait4(pid, status*, options, rusage*) */
             int wstatus = 0;
-            long r = syscall(SYS_wait4, (pid_t)(int)a0, &wstatus, (int)a2, NULL);
+            int32_t wpid = (int32_t)a0;
+            pid_t hpid = wpid > 0 ? host_from_gpid(wpid) : (pid_t)wpid;
+            if (wpid > 0 && hpid < 0) { ret_err(g, ECHILD); break; }
+            long r = syscall(SYS_wait4, hpid, &wstatus, (int)a2, NULL);
             if (r < 0) { if (errno == EINTR) restart_ok = 1; ret_err(g, errno); break; }
+            int32_t rgp = gpid_from_host((pid_t)r);
+            if (rgp > 0) r = rgp;
             int dwstatus = wstatus;
             if ((wstatus & 0x7f) != 0 && (wstatus & 0x7f) != 0x7f) {
                 int ds = l2d_sig(wstatus & 0x7f);
@@ -2232,6 +2289,31 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             ret_err(g, ENOTTY);
             break;
         }
+        case 0x159: { /* statfs64(path, struct statfs64*) */
+            char pbuf[256];
+            if (!safe_string(a0, pbuf, sizeof(pbuf))) { ret_err(g, EFAULT); break; }
+            char full[1024];
+            int rr = resolve_guest_path(pbuf, full, sizeof(full));
+            if (rr == -2) { glog("[G] statfs64 path=\"%s\" REFUSED (escapes ROOT)\n", pbuf); ret_err(g, EACCES); break; }
+            if (rr != 0) { ret_err(g, ENOENT); break; }
+            struct statfs hst;
+            if (syscall(SYS_statfs, full, &hst) != 0) { ret_err(g, errno); break; }
+            glog("[G] statfs64 path=\"%s\" resolved=\"%s\" host f_type=0x%llx bsize=%ld\n",
+                 pbuf, full, (unsigned long long)hst.f_type, (long)hst.f_bsize);
+            uint8_t *d = (uint8_t *)(uintptr_t)a1;
+            if (!d) { ret_err(g, EFAULT); break; }
+            memset(d, 0, 2168);
+            uint32_t bsize = 4096, ftype = 0, flags = 0;
+            memcpy(d + 0, &bsize, 4);
+            memcpy(d + 4, &bsize, 4);
+            memcpy(d + 60, &ftype, 4);
+            memcpy(d + 64, &flags, 4);
+            memcpy(d + 72, "apfs", 5);
+            memcpy(d + 88, "/", 2);
+            memcpy(d + 1112, "/dev/disk", 10);
+            ret_ok(g, 0);
+            break;
+        }
         case 0x15a: { /* fstatfs64(fd, struct statfs64*) */
             uint8_t *d = (uint8_t *)(uintptr_t)a1;
             if (!d) { ret_err(g, EFAULT); break; }
@@ -2287,14 +2369,16 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             ret_ok(g, (uint64_t)opos);
             break;
         }
-        case 0x14: { /* getpid */
-            long r = syscall(SYS_getpid);
-            if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
+        case 0x14: { /* getpid: guest pid namespace, main program is pid 1 */
+            ret_ok(g, (uint64_t)(uint32_t)g_self_gpid);
             break;
         }
-        case 0x27: { /* getppid */
-            long r = syscall(SYS_getppid);
-            if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
+        case 0x27: { /* getppid: map host parent back to guest pid; pid 1 has ppid 0 */
+            pid_t hpp = (pid_t)syscall(SYS_getppid);
+            int32_t gp = gpid_from_host(hpp);
+            if (gp > 0) ret_ok(g, (uint64_t)(uint32_t)gp);
+            else if (g_self_gpid == 1) ret_ok(g, 0);
+            else ret_ok(g, (uint64_t)(uint32_t)hpp);
             break;
         }
         case 0x2b: { /* getegid */
@@ -2611,11 +2695,17 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
         }
         case 0x16e: { /* bsdthread_register(thread_start, wqthread_start, stacksize, ...) */
             g_thread_start = a0; g_wq_thread_start = a1;
-            glog("[T] bsdthread_register thread_start=0x%llx wqthread_start=0x%llx a2=0x%llx a3=0x%llx a4=0x%llx a5=0x%llx\n",
+            /* libsystem_pthread __pthread_bsdthread_init stores the return in its
+               supported-features word only if it is > 0 and has bits 0x4000001e set,
+               and later aborts with "libpthread has not been initialized" if the word
+               stayed 0.  Return the feature mask the fork's own ikernel bsd.cpp returns
+               for the same libpthread code (FINEPRIO|BSDTHREADCTL|SETSELF|QOS_MAINTENANCE|
+               DISPATCHFUNC|KEVENT|QOS_DEFAULT, no WORKLOOP). */
+            glog("[T] bsdthread_register thread_start=0x%llx wqthread_start=0x%llx a2=0x%llx a3=0x%llx a4=0x%llx a5=0x%llx -> 0x400000df\n",
                  (unsigned long long)a0, (unsigned long long)a1,
                  (unsigned long long)a2, (unsigned long long)a3,
                  (unsigned long long)a4, (unsigned long long)a5);
-            ret_ok(g, 0);
+            ret_ok(g, 0x400000df);
             break;
         }
         case 0x168: { /* bsdthread_create(func, arg, stack, thread_addr, flags) */
@@ -2648,6 +2738,41 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
                  (unsigned long long)g_guest_tid);
             syscall(SYS_exit, 0);
             __builtin_unreachable();
+        }
+        case 0x16f: { /* workq_open() */
+            glog("[T] workq_open args=[0x%llx,0x%llx,0x%llx,0x%llx] -> ENOSYS\n",
+                 (unsigned long long)a0, (unsigned long long)a1,
+                 (unsigned long long)a2, (unsigned long long)a3);
+            ret_err(g, ENOSYS);
+            break;
+        }
+        case 0x170: { /* workq_kernreturn(options, item, affinity, ...) */
+            /* libsystem_pthread's workqueue setup calls this with options 0x400
+               during libdispatch root queue init and treats a non-(-1) return as
+               success.  The probe has no workqueue thread pool yet: return 0 for
+               this non-blocking queue-request form and log every call (no work is
+               actually queued; workqueue delivery itself is unimplemented). */
+            glog("[T] workq_kernreturn options=0x%llx item=0x%llx a2=0x%llx a3=0x%llx -> 0 (no worker created)\n",
+                 (unsigned long long)a0, (unsigned long long)a1,
+                 (unsigned long long)a2, (unsigned long long)a3);
+            ret_ok(g, 0);
+            break;
+        }
+        case 0x176: { /* kevent_qos(kq, changelist, nchanges, ...) */
+            uint8_t *cl = (uint8_t *)(uintptr_t)a1;
+            char hx[400]; int ho = 0;
+            if (cl && a2 > 0) {
+                const struct range *rr = find_range(a1);
+                if (rr && rr->prot & PROT_READ) {
+                    for (int i = 0; i < 64 && a1 + (uint64_t)i < rr->end; i++)
+                        ho += snprintf(hx + ho, sizeof(hx) - (size_t)ho, "%02x ", cl[i]);
+                }
+            }
+            glog("[G] kevent_qos kq=%d changelist=0x%llx nchanges=%lld bytes[%d]: %s\n",
+                 (int)a0, (unsigned long long)a1, (long long)a2, ho,
+                 ho ? hx : "(none)");
+            ret_err(g, ENOSYS);
+            break;
         }
         case 0x174: { /* __thread_selfid */
             ret_ok(g, g_guest_tid);
@@ -2704,6 +2829,21 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
                 memcpy((void *)(uintptr_t)a1, tz, sizeof(tz));
             }
             ret_ok(g, 0);
+            break;
+        }
+        case 0xf2: { /* fsctl(path, request, data, options) */
+            char pbuf[256];
+            if (!safe_string(a0, pbuf, sizeof(pbuf))) { ret_err(g, EFAULT); break; }
+            /* The probe root is a host directory, not an APFS block device.
+               No fsctl request is implemented by this filesystem emulation;
+               ENOTTY is the honest answer and dyld's configuration_init
+               explicitly treats ENOTTY as "root device status unavailable". */
+            char full[1024];
+            int rr = resolve_guest_path(pbuf, full, sizeof(full));
+            glog("[G] fsctl path=\"%s\" resolved=\"%s\" (rr=%d) request=0x%llx data=0x%llx options=0x%llx -> ENOTTY\n",
+                 pbuf, rr == 0 ? full : "?", rr, (unsigned long long)a1,
+                 (unsigned long long)a2, (unsigned long long)a3);
+            ret_err(g, ENOTTY);
             break;
         }
         case 0x1f4: { /* getentropy */
@@ -3279,6 +3419,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--no-rebase")) apply_rebase = 0;
         else if (!strcmp(argv[i], "--rebase")) apply_rebase = 1;
         else if (!strncmp(argv[i], "--limit=", 8)) limit_n = (int)strtol(argv[i] + 8, NULL, 0);
+        else if (!strncmp(argv[i], "--guest-pid=", 12)) {
+            g_self_gpid = (int32_t)strtol(argv[i] + 12, NULL, 0);
+            if (g_self_gpid <= 0) g_self_gpid = 1;
+            if (g_next_gpid <= g_self_gpid) g_next_gpid = g_self_gpid + 1;
+        }
+        else if (!strncmp(argv[i], "--guest-ppid=", 13)) g_parent_gpid = (int32_t)strtol(argv[i] + 13, NULL, 0);
         else if (!strcmp(argv[i], "--full-argv")) full_argv = 1;
         else if (!strcmp(argv[i], "--no-default-env")) no_default_env = 1;
         else if (!strcmp(argv[i], "--no-report")) g_reporting = 0;
@@ -3309,6 +3455,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "       %s --selftest\n", argv[0]);
         return 2;
     }
+    gpid_add(g_self_gpid, (pid_t)syscall(SYS_getpid));
+    if (g_parent_gpid > 0) gpid_add(g_parent_gpid, (pid_t)syscall(SYS_getppid));
     int saved_stdout = -1;
     if (!g_reporting) {
         /* Child processes created by guest fork/exec must keep their stdout clean
@@ -3430,6 +3578,15 @@ int main(int argc, char **argv) {
             fprintf(stderr, "program path must lie inside ROOT (%s)\n", g_root);
             return 2;
         }
+    }
+    if (g_self_gpid == 0) {
+        /* launchd expects to be pid 1 (it checks getpid()==1); dyld/libSystem
+           take their early-boot path when pid==1, so other probe programs keep
+           the host pid and their old syscall trace/limits. */
+        const char *base = strrchr(guest_prog, '/');
+        base = base ? base + 1 : guest_prog;
+        g_self_gpid = strcmp(base, "launchd") == 0 ? 1 : (int32_t)syscall(SYS_getpid);
+        if (g_next_gpid <= g_self_gpid) g_next_gpid = g_self_gpid + 1;
     }
     char *gargv_store[64];
     int g_argc = 0;

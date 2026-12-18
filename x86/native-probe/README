@@ -157,3 +157,27 @@ Battery:
     and ulimit -v 8000000) and prints one program/args/result/traps/wall line.
     Program /bin/zsh is absent from the Intel root and /usr/bin/id is a 0-byte
     non-program; /etc/hosts is absent (root/etc is a dangling symlink).
+
+Native probe, launchd round (N13):
+    - Guest pid namespace: the probe's main guest process sees pid 1 when the
+      program basename is launchd (the only program that requires it here);
+      other programs keep the host pid so their call traces and --limit values
+      are unchanged. Forked children get consecutive guest pids 2,3,...; a
+      table maps guest pid <-> host pid for fork/wait4/kill/getppid and the
+      task_info audit token, and --guest-pid=/--guest-ppid= carry the mapping
+      across execve (internal options). getppid returns 0 for guest pid 1 and
+      the mapped parent guest pid (or host ppid fallback) otherwise.
+    - fsctl (BSD 242) resolves the path and answers ENOTTY for the two
+      requests seen (0x40084a6a, 0xc1044a50 on "/"): the probe root is a host
+      directory, not an APFS device; dyld's configuration_init accepts ENOTTY.
+    - statfs64 (BSD 345) resolves the path, stats the host directory and fills
+      the same synthetic apfs statfs64 layout as fstatfs64.
+    - bsdthread_register (BSD 366) now returns 0x400000df (the feature mask
+      the fork's ikernel bsd.cpp returns) instead of 0; libsystem_pthread
+      requires the return to be positive with bits 0x4000001e set, otherwise
+      later aborts with "BUG IN LIBPTHREAD: libpthread has not been initialized".
+    - workq_kernreturn (BSD 368) returns 0 for the observed options=0x400
+      request and logs that no worker is created. workq_open (BSD 367) still
+      returns ENOSYS. kevent_qos (BSD 374) logs kq/nchanges and the first 64
+      changelist bytes and returns ENOSYS; kqueue/kevent/kevent64 are not
+      implemented yet.

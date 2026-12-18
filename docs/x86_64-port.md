@@ -815,6 +815,34 @@ notice.
    raises it); the same stop truncates long shell command lists unless the limit is raised.
    Not exercised: `psynch` mutex and condition calls and the work-queue calls (no program that
    runs reached them), and any Mach service.
+3aw. **Native probe, eleventh round: how far the Intel `launchd` gets (audited, measurement).**
+   `launchd` (`/sbin/launchd`, x86_64) refuses to run unless `getpid()` is 1 (the guest code
+   compares and aborts with a message otherwise), so the probe gives the guest main process
+   pid 1 only when the program is `launchd` (with pid 1 every other program took dyld's early
+   boot path and ran far past the call limits); forked children get guest pids 2, 3, ... mapped
+   to host pids for `fork`, `wait4`, `kill` and the audit token. Other answers added from the
+   guest's own code: `fsctl` (ENOTTY for the two requests dyld makes on `/`, which its code
+   accepts), `statfs64`, `bsdthread_register` returning the feature word the pthread library
+   requires (`0x400000df`: this claims kernel features the probe does not provide, it is only
+   what lets the library initialise) and `workq_kernreturn` returning 0 (no worker is ever
+   created: also not a real implementation). I applied the diff on a clean copy on the x86
+   machine and ran: `launchd --limit=20000` ends with an illegal instruction at
+   `sharedcache+0x5f7ce6` in both runs (2037 and 2052 trapped calls: the count varies), the
+   libdispatch abort `Failed to initalize workqueue kevent`, right after `workq_open` (367)
+   and `kevent_qos` (374, a work-loop filter) were answered with ENOSYS. The self test, five
+   runs of the default `echo`, three batteries (ten programs with status 0 each time), the
+   shell, `sort` and `jq` are unchanged; one transient failure of `echo` that the agent saw once
+   (dyld reporting the cache not loaded) did not reproduce in my eight runs and its cause is
+   unknown. **Finding that matters for the plan:** before the stop, launchd's startup used only
+   11 Mach messages with 8 distinct ids (`host_info`, `host_get_clock_service`,
+   `semaphore_create`, the two restartable-range calls, `host_set_atm_diagnostic_flag`,
+   `task_set_special_port_from_user`, `task_info_from_user`) and never reached its own
+   bootstrap or a `mach_msg` receive. All of these calls, and the port table behind them, are
+   already implemented in `ikernel` for the arm64 route (`kernel/mach.cpp`, `kernel/mig.cpp`);
+   the probe re-implemented them with synthetic ports. Growing the probe's own port table would
+   duplicate that, so the next step is a design survey for moving the native Intel guest into
+   `ikernel` (the page size, the register conventions and the signal and thread frames are the
+   points that differ), not more `launchd` work in the probe.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
