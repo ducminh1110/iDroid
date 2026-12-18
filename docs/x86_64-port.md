@@ -680,6 +680,15 @@ notice.
    acceleration failed (`KVM_CREATE_VM` returned EBUSY, cause not diagnosed), so every boot ran
    under emulation. This route needs a machine with the disk and working KVM; it does not use
    `ikernel`.
+3an. **Scope decision: no macOS virtual machine.** The owner asked for the port to stay in the
+   style of this project: `ikernel` stands in for the kernel as an ordinary Linux program and the
+   macOS user space runs on the host CPU, either translated (steps 3a-3ai, the arm64 27.2.1
+   guest through Stela) or natively (steps 3aj-3al, the Intel user space through
+   `x86/native-probe`, to become an `ikernel` backend). Booting Apple's own kernel in a virtual
+   machine (the route of step 3am, and of projects such as anathema) is therefore out of scope
+   and is not pursued. Step 3am stays as reference material only: the Intel kernel of macOS 27.3
+   (from the Kernel Debug Kit) and the Intel macOS 26.6.2 root are used to read the system call
+   ABI, the commpage and the dyld layout, not to run a guest kernel.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
