@@ -390,6 +390,13 @@ static volatile uint64_t fault_addr, fault_rip, fault_bytes;
 static volatile sig_atomic_t have_bytes;
 static char fault_map[64];
 static volatile uint64_t fault_off;
+static volatile uint64_t fault_r15, fault_ptr, fault_bytes16[2];
+static volatile int have_r15;
+static char fault_r15_map[64];
+static volatile uint64_t fault_r15_off;
+static volatile uint64_t fault_regs[10];
+static volatile uint64_t fault_stack[8];
+static volatile int have_fault_stack;
 
 static volatile uint64_t st_si_syscall, st_uc_rax, st_uc_rip, st_uc_efl, st_uc_rdi, st_uc_rsi, st_uc_rdx, st_uc_r10, st_uc_r8, st_uc_r9;
 static volatile uint64_t st_si_arch, st_nsys;
@@ -708,6 +715,23 @@ static void do_sysctl(greg_t *g, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
     if (a1 >= 2 && name[0] == 0 && name[1] == 1) { /* name */
         ret_err(g, ENOENT); return;
     }
+    if (a1 == 2 && name[0] == 1 && name[1] == 59) { /* kern.usrstack64 */
+        uint64_t val = 0;
+        for (int ri = 0; ri < nranges; ri++)
+            if (!strcmp(ranges[ri].name, "stack")) val = ranges[ri].end;
+        if (!val) val = 0x170000000ULL;
+        if (!a3) { ret_ok(g, 0); return; }
+        uint64_t cap = 0; memcpy(&cap, (const void *)(uintptr_t)a3, 8);
+        if (a2 && cap < sizeof(val)) {
+            uint64_t n = cap; memcpy((void *)(uintptr_t)a3, &n, 8);
+            ret_err(g, ENOMEM); return;
+        }
+        if (a2 && cap) memcpy((void *)(uintptr_t)a2, &val, sizeof(val));
+        uint64_t l = sizeof(val); memcpy((void *)(uintptr_t)a3, &l, 8);
+        glog("[G] sysctl kern.usrstack64 -> 0x%llx\n", (unsigned long long)val);
+        ret_ok(g, 0);
+        return;
+    }
     if (a1 == 1 && name[0] >= 0x1000 && name[0] < 0x1000 + g_nsysctl) {
         struct sysctl_entry *e = &g_sysctl[name[0] - 0x1000];
         if (a4) { ret_ok(g, 0); return; }
@@ -736,6 +760,68 @@ static void do_sysctl(greg_t *g, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
     glog("[G] sysctl unknown oid %d.%d namelen=%llu -> ENOENT\n",
          name[0], a1 > 1 ? name[1] : -1, (unsigned long long)a1);
     ret_err(g, ENOENT);
+}
+
+
+/* Apply x86_64 dyld-cache slide-info version 2 chains to a mapped mapping.
+ * Observed layout: header 0x28 bytes; u16 page_starts entries are in 4-byte units;
+ * pointer raw value has target offset in low 40 bits, chain delta (in 4-byte units)
+ * in delta_mask, and value_add added; a zero delta ends the page chain. */
+static int apply_cache_slide(uint64_t saddr, uint64_t ssize, uint64_t map_addr,
+                             uint64_t map_size, uint64_t slide,
+                             uint32_t *out_pages, uint64_t *out_ptrs) {
+    if (!saddr || ssize < 0x28) return -1;
+    const uint8_t *si = (const uint8_t *)(uintptr_t)saddr;
+    uint32_t version = rd32(si + 0);
+    uint32_t page_size = rd32(si + 4);
+    uint32_t starts_off = rd32(si + 8);
+    uint32_t starts_cnt = rd32(si + 0xc);
+    uint32_t extras_off = rd32(si + 0x10);
+    uint32_t extras_cnt = rd32(si + 0x14);
+    uint64_t delta_mask = rd64(si + 0x18);
+    uint64_t value_add = rd64(si + 0x20);
+    if (version != 2 || page_size != PAGE || extras_cnt != 0) {
+        glog("[G]  slide_info version=%u page_size=0x%x extras=%u unsupported\n",
+             version, page_size, extras_cnt);
+        return -1;
+    }
+    if ((uint64_t)starts_off + (uint64_t)starts_cnt * 2 > ssize) return -1;
+    uint32_t shift = 0;
+    while (shift < 64 && !((delta_mask >> shift) & 1)) shift++;
+    if (shift >= 64) return -1;
+    const uint8_t *starts = si + starts_off;
+    uint32_t pages_done = 0;
+    uint64_t nptrs = 0;
+    for (uint32_t p = 0; p < starts_cnt; p++) {
+        uint16_t start;
+        memcpy(&start, starts + (uint64_t)p * 2, 2);
+        if (start == 0x4000 || start == 0xffff) continue;
+        uint64_t page_va = map_addr + (uint64_t)p * page_size;
+        if ((uint64_t)p * page_size + page_size > map_size) break;
+        uint8_t *page = (uint8_t *)(uintptr_t)page_va;
+        uint64_t off = (uint64_t)start * 4;
+        pages_done++;
+        uint32_t steps = 0;
+        while (off + 8 <= page_size && steps++ < page_size / 4) {
+            uint64_t raw = rd64(page + off);
+            uint64_t field = (raw & delta_mask) >> shift;
+            uint64_t target = value_add + (raw & 0x000000ffffffffffULL) + slide;
+            memcpy(page + off, &target, 8);
+            nptrs++;
+            if (field == 0) break;
+            uint64_t step = field * 4;
+            if (!step || off + step + 8 > page_size) {
+                glog("[G]  slide_info page %u chain leaves page at off 0x%llx step 0x%llx\n",
+                     p, (unsigned long long)off, (unsigned long long)step);
+                break;
+            }
+            off += step;
+        }
+    }
+    if (out_pages) *out_pages = pages_done;
+    if (out_ptrs) *out_ptrs = nptrs;
+    (void)extras_off;
+    return 0;
 }
 
 static void sys_handler(int sig, siginfo_t *si, void *uctx) {
@@ -839,6 +925,49 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
                     add_range("guest:vm", (uint64_t)r, (uint64_t)r + len, PROT_READ | PROT_WRITE);
                 ret_ok(g, 0);
             }
+        } else if (num == 0x2f) { /* mach_msg2_trap */
+            const struct range *mr = find_range(a0);
+            uint32_t msg_id = 0, flavor = 0, count = 0;
+            uint64_t msgbits = 0, msgsize = 0;
+            if (mr && (mr->prot & PROT_READ) && a0 + 40 <= mr->end) {
+                msgbits = rd64((const uint8_t *)(uintptr_t)a0);
+                msgsize = rd64((const uint8_t *)(uintptr_t)a0 + 8);
+                msg_id = (uint32_t)(rd64((const uint8_t *)(uintptr_t)a0 + 16) >> 32);
+                flavor = (uint32_t)rd64((const uint8_t *)(uintptr_t)a0 + 32);
+                count = (uint32_t)(rd64((const uint8_t *)(uintptr_t)a0 + 32) >> 32);
+            }
+            glog("[G] mach_msg2 rip=0x%llx msg=0x%llx bits=0x%x size=0x%x id=0x%x flavor=0x%x count=%u\n",
+                 (unsigned long long)g[REG_RIP], (unsigned long long)a0,
+                 (unsigned)msgbits, (unsigned)msgsize, msg_id, flavor, count);
+            int msghandled = 0;
+            if (msg_id == 0xc8 && mr && (mr->prot & PROT_WRITE) && count <= 0x40) {
+                size_t rsize = 0x28 + (size_t)count * 4;
+                if (a0 + rsize <= mr->end) {
+                    uint8_t *rp = (uint8_t *)(uintptr_t)a0;
+                    memset(rp, 0, rsize);
+                    uint32_t zero = 0, rbits = 0, rsize32 = (uint32_t)rsize;
+                    uint32_t rid = 0x12c;
+                    memcpy(rp + 0, &rbits, 4);
+                    memcpy(rp + 4, &rsize32, 4);
+                    memcpy(rp + 8, &zero, 4);
+                    memcpy(rp + 12, &zero, 4);
+                    memcpy(rp + 16, &zero, 4);
+                    memcpy(rp + 20, &rid, 4);
+                    memcpy(rp + 36, &count, 4);
+                    uint8_t *data = rp + 0x28;
+                    if (flavor == 1 && count >= 10) {
+                        uint32_t vals[10] = {2, 2, 0x40000000u, 0x01000007u, 3, 0, 2, 2, 2, 0};
+                        memcpy(data, vals, sizeof(vals));
+                        uint64_t maxmem = 0x40000000ULL;
+                        memcpy(data + 40, &maxmem, 8);
+                    }
+                    glog("[G]  mach_msg2 host_info id=0xc8 flavor=%u count=%u -> reply id=0x%x size=0x%zx\n",
+                         flavor, count, rid, rsize);
+                    ret_ok(g, 0);
+                    msghandled = 1;
+                }
+            }
+            if (!msghandled) ret_err(g, ENOSYS);
         } else {
             ret_err(g, ENOSYS);
         }
@@ -867,6 +996,12 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
         }
         case 0x126: { /* __shared_region_check_np(uint64_t *base) */
             if (!g_shared_mapped) { ret_err(g, ENOENT); break; }
+            if (a0 == ~(uint64_t)0) {
+                /* disablePageInLinking() passes the -1 sentinel; do not write through it */
+                glog("[G] shared_region_check_np(-1) -> 0\n");
+                ret_ok(g, 0);
+                break;
+            }
             if (a0) *(uint64_t *)(uintptr_t)a0 = g_shared_base;
             glog("[G] shared_region_check_np -> base=0x%llx\n", (unsigned long long)g_shared_base);
             ret_ok(g, 0);
@@ -913,48 +1048,107 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             ret_ok(g, 0);
             break;
         }
-        case 0x218: { /* shared_region_map_and_slide_2_np: map files at requested addresses */
+        case 0x218: { /* shared_region_map_and_slide_2_np */
+            struct reqmap { uint64_t addr, size, off, slide_size, slide_addr;
+                            uint32_t maxp, initp; int fd; uint64_t len; };
+            struct reqmap rq[32];
+            uint32_t nreq = 0;
             uint64_t nfiles = a0, nmaps = a2;
-            uint64_t mi = 0;
             int failed = 0;
-            uint64_t first_addr = 0;
             for (uint64_t fi = 0; fi < nfiles && fi < 16; fi++) {
                 const uint32_t *fe = (const uint32_t *)(uintptr_t)(a1 + fi * 12);
                 int fd = (int)fe[0];
                 uint32_t cnt = fe[1];
                 glog("[G] shared_region file[%llu] fd=%d mappings=%u\n",
                      (unsigned long long)fi, fd, cnt);
-                for (uint32_t j = 0; j < cnt && mi < nmaps; j++, mi++) {
-                    const uint64_t *m = (const uint64_t *)(uintptr_t)(a3 + mi * 48);
-                    uint64_t addr = m[0], size = m[1], off = m[2];
-                    uint32_t p_lo = (uint32_t)(m[5] & 0xffffffffULL);
-                    uint32_t p_hi = (uint32_t)(m[5] >> 32);
-                    int prot = 7;
-                    if (p_lo <= 7 && p_hi <= 7) {
-                        prot = 0;
-                        if (p_lo & 1) prot |= PROT_READ;
-                        if (p_lo & 2) prot |= PROT_WRITE;
-                        if (p_lo & 4) prot |= PROT_EXEC;
-                    }
-                    size_t len = ROUNDUP(size, PAGE);
-                    int lf = MAP_PRIVATE | MAP_FIXED_NOREPLACE;
-                    int use_fd = fd;
-                    if (fd < 0) { lf |= MAP_ANONYMOUS; use_fd = -1; prot = PROT_READ | PROT_WRITE; }
-                    long r = syscall(SYS_mmap, (void *)(uintptr_t)addr, len, prot, lf,
-                                     use_fd, (off_t)(fd < 0 ? 0 : off));
-                    glog("[G]  map[%llu] addr=0x%llx size=0x%llx off=0x%llx fd=%d prot=%d -> %s\n",
-                         (unsigned long long)mi, (unsigned long long)addr,
-                         (unsigned long long)size, (unsigned long long)off, use_fd, prot,
-                         r == -1 ? strerror(errno) : "ok");
-                    if (r == -1) { failed = errno; break; }
-                    if (!first_addr) first_addr = addr;
-                    if (nranges < MAX_RANGES)
-                        add_range("sharedcache", addr, addr + len, prot);
+                for (uint32_t j = 0; j < cnt && nreq < 32; j++) {
+                    const uint64_t *m = (const uint64_t *)(uintptr_t)(a3 + (uint64_t)nreq * 48);
+                    struct reqmap *r = &rq[nreq];
+                    r->addr = m[0]; r->size = m[1]; r->off = m[2];
+                    r->slide_size = m[3]; r->slide_addr = m[4];
+                    r->maxp = (uint32_t)(m[5] & 7);
+                    r->initp = (uint32_t)((m[5] >> 32) & 7);
+                    r->fd = fd;
+                    r->len = ROUNDUP(r->size, PAGE);
+                    glog("[G]  rawmap[%u] addr=0x%llx size=0x%llx off=0x%llx slide_size=0x%llx slide_addr=0x%llx maxp=%u initp=%u fd=%d\n",
+                         nreq, (unsigned long long)r->addr, (unsigned long long)r->size,
+                         (unsigned long long)r->off, (unsigned long long)r->slide_size,
+                         (unsigned long long)r->slide_addr, r->maxp, r->initp, fd);
+                    nreq++;
                 }
-                if (failed) break;
+            }
+            if (nreq != nmaps) {
+                glog("[G] shared_region request mismatch: files say %u maps, arg says %llu\n",
+                     nreq, (unsigned long long)nmaps);
+                failed = EINVAL;
+            }
+            for (uint32_t i = 0; i < nreq && !failed; i++) {
+                struct reqmap *r = &rq[i];
+                int prot = linux_prot(r->maxp);
+                int lf = MAP_PRIVATE | MAP_FIXED_NOREPLACE;
+                int use_fd = r->fd;
+                if (use_fd < 0) { lf |= MAP_ANONYMOUS; use_fd = -1; prot = PROT_READ | PROT_WRITE; }
+                else if (r->slide_size) prot |= PROT_READ | PROT_WRITE;
+                long ret = syscall(SYS_mmap, (void *)(uintptr_t)r->addr, (size_t)r->len,
+                                   prot, lf, use_fd, (off_t)(use_fd < 0 ? 0 : r->off));
+                glog("[G]  map[%u] addr=0x%llx size=0x%llx off=0x%llx fd=%d prot=%d -> %s\n",
+                     i, (unsigned long long)r->addr, (unsigned long long)r->size,
+                     (unsigned long long)r->off, use_fd, prot,
+                     ret == -1 ? strerror(errno) : "ok");
+                if (ret == -1) { failed = errno; break; }
+                if (nranges < MAX_RANGES)
+                    add_range("sharedcache", r->addr, r->addr + r->len, prot);
+            }
+            for (uint32_t i = 0; i < nreq && !failed; i++) {
+                if (rq[i].fd < 0 && rq[i].off) {
+                    const struct range *sr = find_range(rq[i].off);
+                    if (sr && (sr->prot & PROT_READ)) {
+                        size_t cp = (size_t)rq[i].size;
+                        if (rq[i].off + cp > sr->end) cp = (size_t)(sr->end - rq[i].off);
+                        if (cp > rq[i].len) cp = (size_t)rq[i].len;
+                        memcpy((void *)(uintptr_t)rq[i].addr,
+                               (const void *)(uintptr_t)rq[i].off, cp);
+                        glog("[G]  anon map[%u] copied 0x%zx bytes from src=0x%llx\n",
+                             i, cp, (unsigned long long)rq[i].off);
+                    } else {
+                        glog("[G]  anon map[%u] src=0x%llx not readable/known -> left zeroed\n",
+                             i, (unsigned long long)rq[i].off);
+                    }
+                }
+            }
+            for (uint32_t i = 0; i < nreq && !failed; i++) {
+                struct reqmap *r = &rq[i];
+                if (r->slide_size && r->slide_addr) {
+                    uint32_t pages = 0; uint64_t ptrs = 0;
+                    int sr = apply_cache_slide(r->slide_addr, r->slide_size, r->addr,
+                                               r->size, 0, &pages, &ptrs);
+                    glog("[G]  slide[%u] si=0x%llx size=0x%llx -> %s pages=%u pointers=%llu\n",
+                         i, (unsigned long long)r->slide_addr,
+                         (unsigned long long)r->slide_size,
+                         sr == 0 ? "applied" : "FAILED", pages, (unsigned long long)ptrs);
+                    if (sr != 0) failed = EINVAL;
+                }
+            }
+            for (uint32_t i = 0; i < nreq && !failed; i++) {
+                struct reqmap *r = &rq[i];
+                if (r->fd >= 0) {
+                    int finalp = linux_prot(r->initp);
+                    long pr = syscall(SYS_mprotect, (void *)(uintptr_t)r->addr,
+                                      (size_t)r->len, finalp);
+                    if (pr != 0) {
+                        glog("[G]  mprotect map[%u] prot=%d -> %s\n", i, finalp, strerror(errno));
+                        failed = errno; break;
+                    }
+                    for (int k = 0; k < nranges; k++)
+                        if (ranges[k].start == r->addr) ranges[k].prot = finalp;
+                }
             }
             if (failed) ret_err(g, failed);
-            else { g_shared_mapped = 1; g_shared_base = first_addr; ret_ok(g, 0); }
+            else {
+                g_shared_mapped = 1;
+                g_shared_base = nreq ? rq[0].addr : 0;
+                ret_ok(g, 0);
+            }
             break;
         }
         case 0xca: { /* sysctl */
@@ -1140,6 +1334,39 @@ static void fatal_handler(int sig, siginfo_t *si, void *uctx) {
     stop_sig = sig;
     fault_addr = (uint64_t)(uintptr_t)si->si_addr;
     fault_rip = rip;
+    fault_r15 = (uint64_t)uc->uc_mcontext.gregs[REG_R15];
+    fault_regs[0] = (uint64_t)uc->uc_mcontext.gregs[REG_RSP];
+    fault_regs[1] = (uint64_t)uc->uc_mcontext.gregs[REG_RBP];
+    fault_regs[2] = (uint64_t)uc->uc_mcontext.gregs[REG_RDI];
+    fault_regs[3] = (uint64_t)uc->uc_mcontext.gregs[REG_RSI];
+    fault_regs[4] = (uint64_t)uc->uc_mcontext.gregs[REG_RAX];
+    fault_regs[5] = (uint64_t)uc->uc_mcontext.gregs[REG_RBX];
+    fault_regs[6] = (uint64_t)uc->uc_mcontext.gregs[REG_R12];
+    fault_regs[7] = (uint64_t)uc->uc_mcontext.gregs[REG_R13];
+    fault_regs[8] = (uint64_t)uc->uc_mcontext.gregs[REG_R14];
+    fault_regs[9] = (uint64_t)uc->uc_mcontext.gregs[REG_RCX];
+    have_fault_stack = 0;
+    {
+        const struct range *rs = find_range(fault_regs[0]);
+        if (rs && (rs->prot & PROT_READ) && fault_regs[0] + sizeof(fault_stack) <= rs->end) {
+            memcpy((void *)fault_stack, (const void *)(uintptr_t)fault_regs[0], sizeof(fault_stack));
+            have_fault_stack = 1;
+        }
+    }
+    fault_ptr = 0; have_r15 = 0;
+    const struct range *rr15 = find_range(fault_r15);
+    if (rr15) {
+        snprintf(fault_r15_map, sizeof(fault_r15_map), "%s", rr15->name);
+        fault_r15_off = fault_r15 - rr15->start;
+        if ((rr15->prot & PROT_READ) && fault_r15 + 16 <= rr15->end) {
+            memcpy((void *)fault_bytes16, (const void *)(uintptr_t)fault_r15, 16);
+            memcpy((void *)&fault_ptr, (const void *)(uintptr_t)fault_r15, 8);
+            have_r15 = 1;
+        }
+    } else {
+        snprintf(fault_r15_map, sizeof(fault_r15_map), "<unmapped>");
+        fault_r15_off = 0;
+    }
     const struct range *r = find_range(rip);
     if (r) {
         snprintf(fault_map, sizeof(fault_map), "%s", r->name);
@@ -1344,6 +1571,26 @@ static void print_results(void) {
                    (unsigned)((fault_bytes >> 48) & 0xff), (unsigned)((fault_bytes >> 56) & 0xff));
         else
             printf("bytes at rip: not read (rip outside readable mapped range)\n");
+        printf("r15=0x%llx mapping=%s+0x%llx *(r15)=0x%llx\n",
+               (unsigned long long)fault_r15, fault_r15_map,
+               (unsigned long long)fault_r15_off, (unsigned long long)fault_ptr);
+        if (have_r15) {
+            const uint8_t *b = (const uint8_t *)fault_bytes16;
+            printf("bytes at r15 (16): %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                   b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],
+                   b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]);
+        } else printf("bytes at r15: not read\n");
+        printf("regs rsp=0x%llx rbp=0x%llx rdi=0x%llx rsi=0x%llx rax=0x%llx rbx=0x%llx r12=0x%llx r13=0x%llx r14=0x%llx rcx=0x%llx\n",
+               (unsigned long long)fault_regs[0], (unsigned long long)fault_regs[1],
+               (unsigned long long)fault_regs[2], (unsigned long long)fault_regs[3],
+               (unsigned long long)fault_regs[4], (unsigned long long)fault_regs[5],
+               (unsigned long long)fault_regs[6], (unsigned long long)fault_regs[7],
+               (unsigned long long)fault_regs[8], (unsigned long long)fault_regs[9]);
+        if (have_fault_stack) {
+            printf("stack qwords:");
+            for (int si = 0; si < 8; si++) printf(" 0x%llx", (unsigned long long)fault_stack[si]);
+            printf("\n");
+        }
     } else {
         printf("STOP REASON: none\n");
     }
@@ -1370,7 +1617,7 @@ static void print_results(void) {
     }
 
     printf("\nFirst 100 calls in order (class number args[0..5], guest strings at pointer args):\n");
-    for (int i = 0; i < n && i < 100; i++) {
+    for (int i = 0; i < n; i++) {
         struct trap_rec *r = &logs[i];
         printf("#%02d class=0x%02x number=0x%x args=[0x%llx,0x%llx,0x%llx,0x%llx,0x%llx,0x%llx]",
                i, r->cls, r->num,
@@ -1541,9 +1788,14 @@ int main(int argc, char **argv) {
 
     char *gargv[] = { "/bin/echo", "hello" };
     char *genvp[] = { "PATH=/usr/bin:/bin", "HOME=/" };
-    char *gapple[] = { "executable_path=/bin/echo" };
+    uint64_t munge = 0;
+    if (syscall(SYS_getrandom, &munge, sizeof(munge), 0) != (long)sizeof(munge) || !munge)
+        munge = 0x9e3779b97f4a7c15ULL;
+    char apple_munge[64];
+    snprintf(apple_munge, sizeof(apple_munge), "ptr_munge=0x%llx", (unsigned long long)munge);
+    char *gapple[] = { "executable_path=/bin/echo", apple_munge };
     uint64_t sp = 0;
-    if (make_stack(echo_base, gargv, 2, genvp, 2, gapple, 1, &sp) != 0) return 1;
+    if (make_stack(echo_base, gargv, 2, genvp, 2, gapple, 2, &sp) != 0) return 1;
 
     add_range("probe.text", (uint64_t)(uintptr_t)__executable_start,
               (uint64_t)(uintptr_t)etext, PROT_READ | PROT_EXEC);

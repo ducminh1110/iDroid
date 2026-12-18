@@ -689,6 +689,22 @@ notice.
    and is not pursued. Step 3am stays as reference material only: the Intel kernel of macOS 27.3
    (from the Kernel Debug Kit) and the Intel macOS 26.6.2 root are used to read the system call
    ABI, the commpage and the dyld layout, not to run a guest kernel.
+3ao. **Native probe, third round: the shared cache needs its slide pass even at slide zero
+   (audited).** The stop of step 3al was an encoded pointer: the cache's pointers in the writable
+   regions are stored in the chained slide-info format (version 2, 4 KB pages, a delta mask and a
+   value to add, all read from the cache's own header and the per-mapping slide info that dyld
+   passes to `__shared_region_map_and_slide_2_np`), and the kernel is expected to turn them into
+   plain addresses when it maps the cache, whatever the slide. The probe now applies that pass to
+   the four mappings that carry slide info (about 5.3 million pointers over 17,000 pages), maps
+   those regions writable, and reads the protection fields of the mapping request from the right
+   place (the earlier parser read a wrong field, so several regions were mapped read-write-execute).
+   I applied the diff on a clean copy on the x86 machine, rebuilt, and ran it twice: 134 trapped
+   calls (was 110), dyld now opens `/bin/echo`, finds `libSystem.B.dylib` by path, maps the main
+   program at `0x100000000`, asks the host for its information with a Mach message (id `0xc8`),
+   and reads `kern.usrstack64`. It then sends a second Mach message (id `0xce`) that the probe
+   does not answer, and dyld ends in an illegal instruction in the cache's abort path. That
+   unanswered message is the next stop. The agent that wrote this ran out of its time before
+   writing its final report, so the behaviour above is what I reproduced, not its claims.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
