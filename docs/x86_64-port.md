@@ -645,6 +645,41 @@ notice.
    rebuilt the patch on a clean copy on the x86 machine and reproduced the self-test and this
    exact stop in both rebase modes. Not done: real answers for those calls, anything past the
    first three, the shared cache, `echo`'s own run.
+3al. **Native probe, second round: dyld reaches the shared cache (audited).** The probe in
+   `x86/native-probe/` now answers what the Intel dyld asks for and gets much further. Added
+   answers (each as the real kernel's visible behaviour requires, from reading the disassembly
+   after the stub): Mach traps for the task, reply and host ports and for virtual memory
+   allocate/map/deallocate, machine call `0x3000003` (sets the thread base with
+   `arch_prctl(ARCH_SET_GS)`), and BSD `getentropy`, `open`/`openat`/`stat`/`fstat`/`read`/
+   `pread`/`write`/`close`/`dup`/`lseek`/`mmap`/`munmap`/`mprotect`, `getpid`, `issetugid`,
+   `sigprocmask`, `sysctl` (name lookup plus a small table), `fcntl` (path query and the
+   code-signature registration of the cache), `__shared_region_check_np` and
+   `__shared_region_map_and_slide_2_np` (maps the nine mappings dyld names from the two cache
+   files). Guest paths are resolved inside the root and refused if they escape it. Findings
+   along the way: pre-applying the chained rebases (round one) crashes dyld, so the loader now
+   leaves them to dyld; dyld refuses a cache unless the file size it reads through `fcntl` equals
+   the signature extent; and it warns "mapped cache does not contain dynamic config data". The
+   run now reaches 110 trapped calls and stops at `dyld+0x13ebc` (`callq *(%rax)`, fault address
+   `0x4004006e310`), a pointer read from the cache that is probably not slid yet; that cause is
+   not verified. I rebuilt the patch on a clean copy on the x86 machine and reproduced 110 calls
+   and this stop twice.
+3am. **The macOS 27 Intel kernel is obtainable and boots as far as the platform panic
+   (audited).** Anathema's pipeline pins Apple's Kernel Debug Kit 26C60, a GitHub release asset
+   (`dortania/KdkSupportPkg`), 1,258,773,035 bytes, no login. An agent downloaded it, the sha256
+   matched the pin, and the unpacked `System/Library/Kernels/kernel` is a Mach-O x86_64 file of
+   21,147,584 bytes whose sha256 starts `7c4084c5069889d7a343` (as the pin records) and whose version
+   string is `Darwin Kernel Version 27.3.0 ... xnu-13432.61.2~6/RELEASE_X86_64`; I re-checked hash,
+   size, type and version on the x86 machine. With anathema's own loader (built there) and a
+   200 MiB ESP image holding the kernel and the 65 KDK kexts, QEMU 8.2.2 with OVMF, software
+   emulation, started xnu 27.3, which initialised its virtual memory and I/O Kit and panicked at
+   about 2 s with `Unable to find driver for this platform: "ACPI"`, as expected because the project's
+   own `AnathemaACPIPlatform` kext was not in that image. Not reached: a root volume or a desktop.
+   Blockers recorded by the agent: the project's Linux pipeline wants about 170 GB free (this
+   machine has 46 GB) and an 18 GB or larger installer from Apple's public catalog; its kext build
+   needs the Apple SDK headers, whose download asks for the SDK licence; and hardware
+   acceleration failed (`KVM_CREATE_VM` returned EBUSY, cause not diagnosed), so every boot ran
+   under emulation. This route needs a machine with the disk and working KVM; it does not use
+   `ikernel`.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

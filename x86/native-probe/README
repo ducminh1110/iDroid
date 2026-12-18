@@ -7,9 +7,9 @@ A small static x86_64 Linux program (no libraries beyond libc) that:
 Stage A: parses the Intel macOS dyld Mach-O (ROOT/usr/lib/dyld), maps its
          LC_SEGMENT_64 segments read-only/private at a slide base
          (default 0x7ff600000000) with MAP_FIXED_NOREPLACE, and walks the
-         LC_DYLD_CHAINED_FIXUPS chains.  By default it applies the rebase
-         pointers; pass --no-rebase to skip that (dyld itself also calls
-         fixupAllChainedFixups at startup).
+         LC_DYLD_CHAINED_FIXUPS chains.  By default it leaves the chained
+         fixups for dyld itself (dyld calls fixupAllChainedFixups at startup);
+         pass --rebase to have the loader pre-apply the rebase pointers.
 
 Stage B: maps ROOT/bin/echo at 0x100000000, maps a zero-filled commpage at
          0x7fffffe00000, builds a Darwin kernel-style initial stack
@@ -37,5 +37,6 @@ Optional self-test of the seccomp SIGSYS plumbing (no guest):
 
 Options:
     --slide=<hex>     slide base for dyld (default 0x7ff600000000)
-    --no-rebase       do not apply LC_DYLD_CHAINED_FIXUPS rebases in loader
+    --no-rebase       leave LC_DYLD_CHAINED_FIXUPS rebases for dyld (default)
+    --rebase          apply LC_DYLD_CHAINED_FIXUPS rebases in the loader
     --limit=<n>       stop after n trapped calls (default 400)

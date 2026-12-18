@@ -6,6 +6,7 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <setjmp.h>
+#include <stdarg.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -43,8 +44,8 @@
 #define LC_DYLD_CHAINED_FIXUPS 0x80000034U
 
 #define MAX_SEGS 24
-#define MAX_RANGES 96
-#define MAXLOG 1024
+#define MAX_RANGES 256
+#define MAXLOG 4096
 
 struct seg {
     char name[17];
@@ -82,6 +83,28 @@ static const struct range *find_range(uint64_t addr) {
     for (int i = 0; i < nranges; i++)
         if (addr >= ranges[i].start && addr < ranges[i].end) return &ranges[i];
     return NULL;
+}
+
+static void remove_range(uint64_t s, uint64_t e) {
+    for (int i = 0; i < nranges; ) {
+        struct range *r = &ranges[i];
+        if (r->end <= s || r->start >= e) { i++; continue; }
+        if (s <= r->start && e >= r->end) {
+            ranges[i] = ranges[--nranges];
+            continue;
+        }
+        if (s <= r->start) r->start = e;
+        else if (e >= r->end) r->end = s;
+        else {
+            if (nranges < MAX_RANGES) {
+                ranges[nranges] = *r;
+                ranges[nranges].start = e;
+                nranges++;
+            }
+            r->end = s;
+        }
+        i++;
+    }
 }
 
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -379,6 +402,342 @@ static long linux_arch_prctl(long code, long addr) {
     return ret;
 }
 
+static int safe_string(uint64_t ptr, char *out, size_t outsz);
+static int g_shared_mapped;
+static uint64_t g_shared_base;
+
+static int g_logfd = 2;
+static char g_root[1024];
+static int g_root_len;
+
+static void glog(const char *fmt, ...) {
+    char b[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        size_t len = (size_t)n;
+        if (len >= sizeof(b)) len = sizeof(b) - 1;
+        syscall(SYS_write, g_logfd, b, len);
+    }
+}
+
+/* Map Linux errno to Darwin errno where the numeric values differ. */
+static int darwin_errno(int e) {
+    switch (e) {
+        case 11: return 35;   /* EAGAIN */
+        case 35: return 11;   /* EDEADLK */
+        case 36: return 63;   /* ENAMETOOLONG */
+        case 37: return 77;   /* ENOLCK */
+        case 38: return 78;   /* ENOSYS */
+        case 39: return 66;   /* ENOTEMPTY */
+        case 40: return 62;   /* ELOOP */
+        case 42: return 91;   /* ENOMSG */
+        case 43: return 90;   /* EIDRM */
+        case 60: return 99;   /* ENOSTR */
+        case 61: return 96;   /* ENODATA */
+        case 62: return 101;  /* ETIME */
+        case 63: return 98;   /* ENOSR */
+        case 67: return 97;   /* ENOLINK */
+        case 71: return 100;  /* EPROTO */
+        case 72: return 95;   /* EMULTIHOP */
+        case 74: return 94;   /* EBADMSG */
+        case 75: return 84;   /* EOVERFLOW */
+        case 84: return 92;   /* EILSEQ */
+        case 94: return 44;   /* ESOCKTNOSUPPORT */
+        case 95: return 45;   /* EOPNOTSUPP */
+        case 96: return 46;   /* EPFNOSUPPORT */
+        case 97: return 47;   /* EAFNOSUPPORT */
+        case 98: return 48;   /* EADDRINUSE */
+        case 99: return 49;   /* EADDRNOTAVAIL */
+        case 100: return 50;  /* ENETDOWN */
+        case 101: return 51;  /* ENETUNREACH */
+        case 102: return 52;  /* ENETRESET */
+        case 103: return 53;  /* ECONNABORTED */
+        case 104: return 54;  /* ECONNRESET */
+        case 105: return 55;  /* ENOBUFS */
+        case 106: return 56;  /* EISCONN */
+        case 107: return 57;  /* ENOTCONN */
+        case 108: return 58;  /* ESHUTDOWN */
+        case 109: return 59;  /* ETOOMANYREFS */
+        case 110: return 60;  /* ETIMEDOUT */
+        case 111: return 61;  /* ECONNREFUSED */
+        case 112: return 64;  /* EHOSTDOWN */
+        case 113: return 65;  /* EHOSTUNREACH */
+        case 116: return 70;  /* ESTALE */
+        case 122: return 69;  /* EDQUOT */
+        case 125: return 89;  /* ECANCELED */
+        case 130: return 105; /* EOWNERDEAD */
+        case 131: return 104; /* ENOTRECOVERABLE */
+        default: return e;
+    }
+}
+
+/* Resolve a guest path inside ROOT; returns 0 ok, -2 escape, -1 invalid. */
+static int resolve_guest_path(const char *path, char *out, size_t outsz) {
+    if (!g_root_len || !path || !path[0]) return -1;
+    size_t rl = strlen(g_root);
+    while (rl > 1 && g_root[rl - 1] == '/') rl--;
+    if (rl + 2 >= outsz) return -1;
+    memcpy(out, g_root, rl);
+    size_t len = rl;
+    out[len] = 0;
+    size_t pos[256];
+    int depth = 0;
+    const char *p = path;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *q = p;
+        while (*q && *q != '/') q++;
+        size_t cl = (size_t)(q - p);
+        if (cl == 1 && p[0] == '.') { p = q; continue; }
+        if (cl == 2 && p[0] == '.' && p[1] == '.') {
+            if (depth == 0) return -2;
+            len = pos[--depth];
+            out[len] = 0;
+            p = q;
+            continue;
+        }
+        if (cl > 255 || depth >= 256) return -1;
+        if (len + 1 + cl + 1 > outsz) return -1;
+        size_t before = len;
+        if (len == 0 || out[len - 1] != '/') { out[len++] = '/'; }
+        memcpy(out + len, p, cl);
+        len += cl;
+        out[len] = 0;
+        pos[depth++] = before;
+        p = q;
+    }
+    if (len == 0) { out[0] = '/'; out[1] = 0; }
+    return 0;
+}
+
+static int resolve_guest_at(int dirfd, const char *path, char *out, size_t outsz) {
+    if (!path || !path[0]) return -1;
+    if (path[0] == '/' || dirfd < 0) {
+        /* Darwin AT_FDCWD is -2; relative with no valid dir resolves at ROOT. */
+        return resolve_guest_path(path, out, outsz);
+    }
+    char lnk[64], host[1024];
+    snprintf(lnk, sizeof(lnk), "/proc/self/fd/%d", dirfd);
+    long r = syscall(SYS_readlinkat, AT_FDCWD, lnk, host, sizeof(host) - 1);
+    if (r < 0) return -1;
+    host[r] = 0;
+    if (!g_root_len) return -2;
+    size_t gl = strlen(g_root);
+    while (gl > 1 && g_root[gl - 1] == '/') gl--;
+    if (strncmp(host, g_root, gl) || !(host[gl] == 0 || host[gl] == '/')) return -2;
+    const char *gdir = host + gl;
+    if (!*gdir) gdir = "/";
+    char comb[1280];
+    if (snprintf(comb, sizeof(comb), "%s/%s", gdir, path) >= (int)sizeof(comb)) return -1;
+    return resolve_guest_path(comb, out, outsz);
+}
+
+static int open_flags_to_linux(uint64_t f) {
+    int l = (int)(f & 3); /* O_RDONLY/O_WRONLY/O_RDWR match */
+    if (f & 0x4) l |= O_NONBLOCK;
+    if (f & 0x8) l |= O_APPEND;
+    if (f & 0x100) l |= O_NOFOLLOW;
+    if (f & 0x200) l |= O_CREAT;
+    if (f & 0x400) l |= O_TRUNC;
+    if (f & 0x800) l |= O_EXCL;
+    if (f & 0x20000) l |= O_NOCTTY;
+    if (f & 0x100000) l |= O_DIRECTORY;
+    if (f & 0x1000000) l |= O_CLOEXEC;
+    return l;
+}
+
+static void fill_darwin_stat(void *dst, const struct stat *st) {
+    uint8_t *d = (uint8_t *)dst;
+    memset(d, 0, 144);
+    uint32_t u32; uint64_t u64; uint16_t u16; int64_t s64; int32_t s32;
+    u32 = (uint32_t)st->st_dev; memcpy(d + 0, &u32, 4);
+    u16 = (uint16_t)st->st_mode; memcpy(d + 4, &u16, 2);
+    u16 = (uint16_t)st->st_nlink; memcpy(d + 6, &u16, 2);
+    u64 = (uint64_t)st->st_ino; memcpy(d + 8, &u64, 8);
+    u32 = (uint32_t)st->st_uid; memcpy(d + 16, &u32, 4);
+    u32 = (uint32_t)st->st_gid; memcpy(d + 20, &u32, 4);
+    u32 = (uint32_t)st->st_rdev; memcpy(d + 24, &u32, 4);
+    s64 = (int64_t)st->st_atim.tv_sec; memcpy(d + 32, &s64, 8);
+    s64 = (int64_t)st->st_atim.tv_nsec; memcpy(d + 40, &s64, 8);
+    s64 = (int64_t)st->st_mtim.tv_sec; memcpy(d + 48, &s64, 8);
+    s64 = (int64_t)st->st_mtim.tv_nsec; memcpy(d + 56, &s64, 8);
+    s64 = (int64_t)st->st_ctim.tv_sec; memcpy(d + 64, &s64, 8);
+    s64 = (int64_t)st->st_ctim.tv_nsec; memcpy(d + 72, &s64, 8);
+    s64 = (int64_t)st->st_ctim.tv_sec; memcpy(d + 80, &s64, 8);
+    s64 = (int64_t)st->st_ctim.tv_nsec; memcpy(d + 88, &s64, 8);
+    s64 = (int64_t)st->st_size; memcpy(d + 96, &s64, 8);
+    s64 = (int64_t)st->st_blocks; memcpy(d + 104, &s64, 8);
+    s32 = (int32_t)st->st_blksize; memcpy(d + 112, &s32, 4);
+}
+
+static void ret_ok(greg_t *g, uint64_t v) {
+    g[REG_RAX] = (greg_t)v;
+    g[REG_EFL] = (greg_t)((uint64_t)g[REG_EFL] & ~1ULL);
+}
+static void ret_err(greg_t *g, int le) {
+    g[REG_RAX] = (greg_t)darwin_errno(le);
+    g[REG_EFL] = (greg_t)((uint64_t)g[REG_EFL] | 1ULL);
+}
+
+static int guest_open_at(greg_t *g, int dirfd, const char *path, uint64_t flags, uint64_t mode) {
+    char full[1024];
+    int rr = resolve_guest_at(dirfd, path, full, sizeof(full));
+    if (rr == -2) {
+        glog("[G] open path=\"%s\" REFUSED (escapes ROOT)\n", path);
+        ret_err(g, EACCES);
+        return 0;
+    }
+    if (rr != 0) {
+        glog("[G] open path=\"%s\" REFUSED (invalid path)\n", path);
+        ret_err(g, ENOENT);
+        return 0;
+    }
+    glog("[G] open%s path=\"%s\" resolved=\"%s\" flags=0x%llx mode=0x%llx\n",
+         dirfd >= 0 ? "at" : "", path, full, (unsigned long long)flags, (unsigned long long)mode);
+    int lf = open_flags_to_linux(flags);
+    long r = syscall(SYS_openat, AT_FDCWD, full, lf, (mode_t)mode);
+    if (r < 0) { ret_err(g, errno); return 0; }
+    ret_ok(g, (uint64_t)r);
+    return 1;
+}
+
+static int guest_stat_path(greg_t *g, const char *path, void *out, int is_lstat) {
+    char full[1024];
+    int rr = resolve_guest_path(path, full, sizeof(full));
+    if (rr == -2) {
+        glog("[G] stat path=\"%s\" REFUSED (escapes ROOT)\n", path);
+        ret_err(g, EACCES);
+        return 0;
+    }
+    if (rr != 0) {
+        glog("[G] stat path=\"%s\" REFUSED (invalid path)\n", path);
+        ret_err(g, ENOENT);
+        return 0;
+    }
+    glog("[G] stat path=\"%s\" resolved=\"%s\"\n", path, full);
+    struct stat st;
+    long r = syscall(SYS_newfstatat, AT_FDCWD, full, &st, is_lstat ? AT_SYMLINK_NOFOLLOW : 0);
+    if (r < 0) { ret_err(g, errno); return 0; }
+    fill_darwin_stat(out, &st);
+    ret_ok(g, 0);
+    return 1;
+}
+
+/* Minimal sysctl: name2oid translation plus a small set of names dyld asks for. */
+struct sysctl_entry {
+    char name[96];
+    int type; /* 0 str, 1 i32, 2 i64 */
+    int64_t ival;
+    char sval[128];
+};
+static struct sysctl_entry g_sysctl[64];
+static int g_nsysctl;
+
+static int sysctl_find_or_add(const char *nm, size_t nl) {
+    if (nl >= sizeof(g_sysctl[0].name)) return -1;
+    for (int i = 0; i < g_nsysctl; i++)
+        if (strlen(g_sysctl[i].name) == nl && !memcmp(g_sysctl[i].name, nm, nl)) return i;
+    if (g_nsysctl >= 64) return -1;
+    int i = g_nsysctl++;
+    struct sysctl_entry *e = &g_sysctl[i];
+    memset(e, 0, sizeof(*e));
+    memcpy(e->name, nm, nl);
+    e->name[nl] = 0;
+    e->type = 0;
+    if (!strcmp(e->name, "kern.bootargs")) { e->type = 0; strcpy(e->sval, ""); }
+    else if (!strcmp(e->name, "kern.ostype")) { e->type = 0; strcpy(e->sval, "Darwin"); }
+    else if (!strcmp(e->name, "kern.osversion")) { e->type = 0; strcpy(e->sval, "26G0"); }
+    else if (!strcmp(e->name, "kern.osproductversion")) { e->type = 0; strcpy(e->sval, "26.6.2"); }
+    else if (!strcmp(e->name, "kern.osreleasetype")) { e->type = 0; strcpy(e->sval, "User"); }
+    else if (!strcmp(e->name, "kern.osbuildconfig")) { e->type = 0; strcpy(e->sval, "user"); }
+    else if (!strcmp(e->name, "kern.osrelease")) { e->type = 0; strcpy(e->sval, "27.2.0"); }
+    else if (!strcmp(e->name, "security.mac.lockdown_mode_state") ||
+             !strcmp(e->name, "security.mac.lockdown_mode_state_public")) { e->type = 1; e->ival = 0; }
+    else if (!strcmp(e->name, "hw.ncpu") || !strcmp(e->name, "hw.availcpu") ||
+             !strcmp(e->name, "hw.activecpu") || !strcmp(e->name, "hw.physicalcpu") ||
+             !strcmp(e->name, "hw.logicalcpu")) { e->type = 1; e->ival = 2; }
+    else if (!strcmp(e->name, "hw.pagesize") || !strcmp(e->name, "hw.pagesize32")) { e->type = 2; e->ival = 4096; }
+    else if (!strcmp(e->name, "hw.memsize") || !strcmp(e->name, "hw.physmem") ||
+             !strcmp(e->name, "hw.usermem")) { e->type = 2; e->ival = (int64_t)1024 * 1024 * 1024; }
+    else if (!strcmp(e->name, "hw.cputype")) { e->type = 1; e->ival = 0x01000007; }
+    else if (!strcmp(e->name, "hw.cpusubtype")) { e->type = 1; e->ival = 3; }
+    else if (!strcmp(e->name, "hw.cpu64bit_capable") ||
+             !strcmp(e->name, "hw.optional.floatingpoint")) { e->type = 1; e->ival = 1; }
+    else if (!strcmp(e->name, "kern.hv_vmm_present")) { e->type = 1; e->ival = 1; }
+    else if (!strcmp(e->name, "kern.development") || !strcmp(e->name, "kern.minimalboot")) { e->type = 1; e->ival = 0; }
+    else if (!strcmp(e->name, "hw.cachelinesize")) { e->type = 2; e->ival = 64; }
+    else if (!strcmp(e->name, "kern.secure_kernel")) { e->type = 1; e->ival = 1; }
+    else { e->type = 1; e->ival = 0; } /* unknown: keep value 0, logged below */
+    return i;
+}
+
+static void do_sysctl(greg_t *g, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                      uint64_t a4, uint64_t a5) {
+    if (!a0 || a1 < 1 || a1 > 8) { ret_err(g, EINVAL); return; }
+    int name[8];
+    for (uint64_t i = 0; i < a1; i++) name[i] = ((const int *)(uintptr_t)a0)[i];
+    if (a1 >= 2 && name[0] == 0 && name[1] == 3) {
+        /* name2oid: newp = name string, oldp = int[] OID, oldlenp = capacity */
+        const char *nm = (const char *)(uintptr_t)a4;
+        size_t nl = (size_t)a5;
+        if (!nm) { ret_err(g, EFAULT); return; }
+        while (nl && nm[nl - 1] == 0) nl--;
+        if (nl > 80) { ret_err(g, ENOENT); return; }
+        char nb[96]; memcpy(nb, nm, nl); nb[nl] = 0;
+        int idx = sysctl_find_or_add(nb, nl);
+        if (idx < 0) { ret_err(g, ENOENT); return; }
+        int oid = 0x1000 + idx;
+        uint64_t len = 4;
+        if (!a3) { ret_ok(g, 0); return; }
+        uint64_t cap = 0;
+        memcpy(&cap, (const void *)(uintptr_t)a3, 8);
+        memcpy((void *)(uintptr_t)a3, &len, 8);
+        if (a2 && cap < 4) { ret_err(g, ENOMEM); return; }
+        if (a2) memcpy((void *)(uintptr_t)a2, &oid, 4);
+        glog("[G] sysctl name2oid \"%s\" -> oid %d\n", nb, oid);
+        ret_ok(g, 0);
+        return;
+    }
+    if (a1 >= 2 && name[0] == 0 && name[1] == 4) { /* oidfmt */
+        ret_err(g, ENOENT); return;
+    }
+    if (a1 >= 2 && name[0] == 0 && name[1] == 1) { /* name */
+        ret_err(g, ENOENT); return;
+    }
+    if (a1 == 1 && name[0] >= 0x1000 && name[0] < 0x1000 + g_nsysctl) {
+        struct sysctl_entry *e = &g_sysctl[name[0] - 0x1000];
+        if (a4) { ret_ok(g, 0); return; }
+        const void *src; size_t len;
+        int32_t i32v = (int32_t)e->ival;
+        if (e->type == 0) { src = e->sval; len = strlen(e->sval) + 1; }
+        else if (e->type == 1) { src = &i32v; len = 4; }
+        else { src = &e->ival; len = 8; }
+        if (!a3) { ret_ok(g, 0); return; }
+        uint64_t cap = 0; memcpy(&cap, (const void *)(uintptr_t)a3, 8);
+        if (a2 && cap < len) {
+            uint64_t n = cap;
+            if (e->type == 0) { memcpy((void *)(uintptr_t)a2, src, (size_t)n); }
+            memcpy((void *)(uintptr_t)a3, &n, 8);
+            glog("[G] sysctl \"%s\" cap=%llu < len=%zu -> ENOMEM\n", e->name,
+                 (unsigned long long)cap, len);
+            ret_err(g, ENOMEM);
+            return;
+        }
+        if (a2 && cap) memcpy((void *)(uintptr_t)a2, src, len);
+        uint64_t l = len; memcpy((void *)(uintptr_t)a3, &l, 8);
+        glog("[G] sysctl \"%s\" -> len=%zu\n", e->name, len);
+        ret_ok(g, 0);
+        return;
+    }
+    glog("[G] sysctl unknown oid %d.%d namelen=%llu -> ENOENT\n",
+         name[0], a1 > 1 ? name[1] : -1, (unsigned long long)a1);
+    ret_err(g, ENOENT);
+}
+
 static void sys_handler(int sig, siginfo_t *si, void *uctx) {
     (void)sig;
     ucontext_t *uc = (ucontext_t *)uctx;
@@ -417,25 +776,358 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
         st_uc_r8 = (uint64_t)g[REG_R8]; st_uc_r9 = (uint64_t)g[REG_R9];
         st_nsys = (uint64_t)nlogs;
     }
-    if (cls == 3 && num == 3) {
-        long r = linux_arch_prctl(0x1001 /* ARCH_SET_GS */, (long)g[REG_RDI]);
-        if (r == 0) {
-            g[REG_RAX] = 0;
-            g[REG_EFL] = (greg_t)((uint64_t)g[REG_EFL] & ~1ULL);
-        } else {
-            g[REG_RAX] = (greg_t)(-r);
-            g[REG_EFL] = (greg_t)((uint64_t)g[REG_EFL] | 1ULL);
+
+    uint64_t a0 = (uint64_t)g[REG_RDI], a1 = (uint64_t)g[REG_RSI], a2 = (uint64_t)g[REG_RDX];
+    uint64_t a3 = (uint64_t)g[REG_R10], a4 = (uint64_t)g[REG_R8], a5 = (uint64_t)g[REG_R9];
+
+    if (cls == 3 && num == 3) { /* machine call: set gs base from rdi */
+        long r = linux_arch_prctl(0x1001 /* ARCH_SET_GS */, (long)a0);
+        if (r == 0) ret_ok(g, 0); else ret_err(g, EBADF);
+    } else if (cls == 1) {
+        /* Mach traps */
+        if (num == 0x1c) { ret_ok(g, 0x103); }          /* task_self_trap */
+        else if (num == 0x1d) { ret_ok(g, 0x303); }     /* host_self_trap */
+        else if (num == 0x1a) { ret_ok(g, 0x203); }     /* mach_reply_port */
+        else if (num == 0x18) {                         /* mach_port_construct_trap */
+            /* (task, options*, context, name*) */
+            static uint32_t next_port = 0x500;
+            if (a3) *(uint32_t *)(uintptr_t)a3 = next_port++;
+            ret_ok(g, 0);
         }
-        return;
+        else if (num == 0x12 || num == 0x13 || num == 0x19) {
+            /* port deallocate / mod_refs / destruct: succeed for synthetic rights */
+            ret_ok(g, 0);
+        }
+        else if (num == 0x0e) {                         /* mach_vm_protect_trap */
+            /* args: task, addr, size, set_max, new_prot */
+            int prot = 0;
+            if (a4 & 1) prot |= PROT_READ;
+            if (a4 & 2) prot |= PROT_WRITE;
+            if (a4 & 4) prot |= PROT_EXEC;
+            uint64_t start = a1 & ~(PAGE - 1);
+            uint64_t end = ROUNDUP(a1 + a2, PAGE);
+            long r = syscall(SYS_mprotect, (void *)(uintptr_t)start, (size_t)(end - start), prot);
+            (void)a3;
+            glog("[G] mach_vm_protect addr=0x%llx size=0x%llx prot=%u -> %ld\n",
+                 (unsigned long long)a1, (unsigned long long)a2, (unsigned)a4, r);
+            ret_ok(g, r == 0 ? 0 : 5 /* KERN_FAILURE */);
+        } else if (num == 0x0c) {                       /* mach_vm_deallocate_trap */
+            glog("[G] mach_vm_deallocate addr=0x%llx size=0x%llx\n",
+                 (unsigned long long)a1, (unsigned long long)a2);
+            long r = syscall(SYS_munmap, (void *)(uintptr_t)a1, (size_t)a2);
+            if (r == 0) remove_range(a1, a1 + a2);
+            ret_ok(g, r == 0 ? 0 : 5 /* KERN_FAILURE */);
+        } else if (num == 0x0a || num == 0x0f) {
+            /* mach_vm_allocate_trap(task, *addr, size, flags)
+               mach_vm_map_trap(task, *addr, size, mask, flags, ...) */
+            uint64_t flags = (num == 0x0a) ? a3 : a4;
+            uint64_t hint = a1 ? *(uint64_t *)(uintptr_t)a1 : 0;
+            uint64_t len = ROUNDUP(a2 ? a2 : 1, PAGE);
+            glog("[G] mach_vm_%s *addr_in=0x%llx size=0x%llx flags=0x%llx\n",
+                 (num == 0x0a) ? "allocate" : "map", (unsigned long long)hint,
+                 (unsigned long long)a2, (unsigned long long)flags);
+            uint64_t want = (flags & 1) ? 0 : hint;
+            int lf = MAP_PRIVATE | MAP_ANONYMOUS;
+            if (want) lf |= MAP_FIXED_NOREPLACE;
+            long r = syscall(SYS_mmap, (void *)(uintptr_t)want, (size_t)len,
+                             PROT_READ | PROT_WRITE, lf, -1, 0);
+            if (r == -1) {
+                ret_ok(g, 3 /* KERN_NO_SPACE */);
+            } else {
+                *(uint64_t *)(uintptr_t)a1 = (uint64_t)r;
+                if (nranges < MAX_RANGES)
+                    add_range("guest:vm", (uint64_t)r, (uint64_t)r + len, PROT_READ | PROT_WRITE);
+                ret_ok(g, 0);
+            }
+        } else {
+            ret_err(g, ENOSYS);
+        }
+    } else if (cls == 2) {
+        switch (num) {
+        case 1: /* exit */
+            exit_status = a0;
+            stop_reason = 2;
+            siglongjmp(stop_jmp, 2);
+            break;
+        case 3: { /* read */
+            long r = syscall(SYS_read, (int)a0, (void *)(uintptr_t)a1, (size_t)a2);
+            if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
+            break;
+        }
+        case 4: { /* write */
+            long r = syscall(SYS_write, (int)a0, (const void *)(uintptr_t)a1, (size_t)a2);
+            if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
+            break;
+        }
+        case 5: { /* open */
+            char pbuf[256];
+            if (!safe_string(a0, pbuf, sizeof(pbuf))) { ret_err(g, EFAULT); break; }
+            guest_open_at(g, -2, pbuf, a1, a2);
+            break;
+        }
+        case 0x126: { /* __shared_region_check_np(uint64_t *base) */
+            if (!g_shared_mapped) { ret_err(g, ENOENT); break; }
+            if (a0) *(uint64_t *)(uintptr_t)a0 = g_shared_base;
+            glog("[G] shared_region_check_np -> base=0x%llx\n", (unsigned long long)g_shared_base);
+            ret_ok(g, 0);
+            break;
+        }
+        case 0x1cf: { /* openat */
+            char pbuf[256];
+            if (!safe_string(a1, pbuf, sizeof(pbuf))) { ret_err(g, EFAULT); break; }
+            guest_open_at(g, (int)a0, pbuf, a2, a3);
+            break;
+        }
+        case 6: { /* close */
+            long r = syscall(SYS_close, (int)a0);
+            if (r < 0) ret_err(g, errno); else ret_ok(g, 0);
+            break;
+        }
+        case 0x14: { /* getpid */
+            long r = syscall(SYS_getpid);
+            if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
+            break;
+        }
+        case 0x18: { /* getuid */
+            long r = syscall(SYS_getuid);
+            if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
+            break;
+        }
+        case 0x19: { /* geteuid */
+            long r = syscall(SYS_geteuid);
+            if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
+            break;
+        }
+        case 0x29: { /* dup */
+            long r = syscall(SYS_dup, (int)a0);
+            if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
+            break;
+        }
+        case 0x30: { /* sigprocmask */
+            uint32_t dset = (uint32_t)a1, doset = 0;
+            uint64_t lset = dset;
+            long r = syscall(SYS_rt_sigprocmask, (int)a0,
+                             a1 ? &lset : NULL, a2 ? &doset : NULL, (size_t)8);
+            if (r < 0) { ret_err(g, errno); break; }
+            if (a2) *(uint32_t *)(uintptr_t)a2 = doset;
+            ret_ok(g, 0);
+            break;
+        }
+        case 0x218: { /* shared_region_map_and_slide_2_np: map files at requested addresses */
+            uint64_t nfiles = a0, nmaps = a2;
+            uint64_t mi = 0;
+            int failed = 0;
+            uint64_t first_addr = 0;
+            for (uint64_t fi = 0; fi < nfiles && fi < 16; fi++) {
+                const uint32_t *fe = (const uint32_t *)(uintptr_t)(a1 + fi * 12);
+                int fd = (int)fe[0];
+                uint32_t cnt = fe[1];
+                glog("[G] shared_region file[%llu] fd=%d mappings=%u\n",
+                     (unsigned long long)fi, fd, cnt);
+                for (uint32_t j = 0; j < cnt && mi < nmaps; j++, mi++) {
+                    const uint64_t *m = (const uint64_t *)(uintptr_t)(a3 + mi * 48);
+                    uint64_t addr = m[0], size = m[1], off = m[2];
+                    uint32_t p_lo = (uint32_t)(m[5] & 0xffffffffULL);
+                    uint32_t p_hi = (uint32_t)(m[5] >> 32);
+                    int prot = 7;
+                    if (p_lo <= 7 && p_hi <= 7) {
+                        prot = 0;
+                        if (p_lo & 1) prot |= PROT_READ;
+                        if (p_lo & 2) prot |= PROT_WRITE;
+                        if (p_lo & 4) prot |= PROT_EXEC;
+                    }
+                    size_t len = ROUNDUP(size, PAGE);
+                    int lf = MAP_PRIVATE | MAP_FIXED_NOREPLACE;
+                    int use_fd = fd;
+                    if (fd < 0) { lf |= MAP_ANONYMOUS; use_fd = -1; prot = PROT_READ | PROT_WRITE; }
+                    long r = syscall(SYS_mmap, (void *)(uintptr_t)addr, len, prot, lf,
+                                     use_fd, (off_t)(fd < 0 ? 0 : off));
+                    glog("[G]  map[%llu] addr=0x%llx size=0x%llx off=0x%llx fd=%d prot=%d -> %s\n",
+                         (unsigned long long)mi, (unsigned long long)addr,
+                         (unsigned long long)size, (unsigned long long)off, use_fd, prot,
+                         r == -1 ? strerror(errno) : "ok");
+                    if (r == -1) { failed = errno; break; }
+                    if (!first_addr) first_addr = addr;
+                    if (nranges < MAX_RANGES)
+                        add_range("sharedcache", addr, addr + len, prot);
+                }
+                if (failed) break;
+            }
+            if (failed) ret_err(g, failed);
+            else { g_shared_mapped = 1; g_shared_base = first_addr; ret_ok(g, 0); }
+            break;
+        }
+        case 0xca: { /* sysctl */
+            do_sysctl(g, a0, a1, a2, a3, a4, a5);
+            break;
+        }
+        case 0x5c: { /* fcntl */
+            int fd = (int)a0, cmd = (int)a1;
+            if (cmd == 50) { /* F_GETPATH */
+                char lnk[64], target[1024];
+                snprintf(lnk, sizeof(lnk), "/proc/self/fd/%d", fd);
+                long r = syscall(SYS_readlinkat, AT_FDCWD, lnk, target, sizeof(target) - 1);
+                if (r < 0) { ret_err(g, errno); break; }
+                target[r] = 0;
+                const char *outp = target;
+                if (g_root_len) {
+                    size_t gl = strlen(g_root);
+                    if (!strncmp(target, g_root, gl) && target[gl] == '/') outp = target + gl;
+                }
+                if (a2) {
+                    size_t l = strlen(outp);
+                    if (l > 1023) l = 1023;
+                    memcpy((void *)(uintptr_t)a2, outp, l + 1);
+                }
+                glog("[G] fcntl F_GETPATH fd=%d -> \"%s\"\n", fd, outp);
+                ret_ok(g, 0);
+                break;
+            }
+            if (cmd == 0x61 || cmd == 0x62 || cmd == 0x64 || cmd == 0x65) {
+                /* F_ADDFILESIGS: accept and report whole file covered via fs_file_start */
+                int64_t sz = -1;
+                if (cmd == 0x61 && a2) {
+                    struct stat st;
+                    if (syscall(SYS_fstat, fd, &st) == 0) sz = (int64_t)st.st_size;
+                    if (sz >= 0) *(uint64_t *)(uintptr_t)a2 = (uint64_t)sz;
+                }
+                glog("[G] fcntl cmd=0x%x fd=%d accepted (fs_file_start=%lld)\n", cmd, fd,
+                     (long long)sz);
+                ret_ok(g, 0);
+                break;
+            }
+            if (cmd == 45 || cmd == 48) { ret_ok(g, 0); break; } /* F_RDAHEAD/F_NOCACHE */
+            if (cmd >= 1 && cmd <= 4) {
+                long r = syscall(SYS_fcntl, fd, cmd, a2);
+                if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
+                break;
+            }
+            glog("[G] fcntl cmd=0x%x fd=%d -> ENOSYS\n", cmd, fd);
+            ret_err(g, ENOSYS);
+            break;
+        }
+        case 0x49: { /* munmap */
+            long r = syscall(SYS_munmap, (void *)(uintptr_t)a0, (size_t)a1);
+            if (r < 0) ret_err(g, errno);
+            else { remove_range(a0, a0 + a1); ret_ok(g, 0); }
+            break;
+        }
+        case 0x4a: { /* mprotect */
+            int prot = 0;
+            if (a2 & 1) prot |= PROT_READ;
+            if (a2 & 2) prot |= PROT_WRITE;
+            if (a2 & 4) prot |= PROT_EXEC;
+            long r = syscall(SYS_mprotect, (void *)(uintptr_t)a0, (size_t)a1, prot);
+            if (r < 0) ret_err(g, errno); else ret_ok(g, 0);
+            break;
+        }
+        case 0x99: { /* pread */
+            long r = syscall(SYS_pread64, (int)a0, (void *)(uintptr_t)a1, (size_t)a2, (off_t)a3);
+            if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
+            break;
+        }
+        case 0x9a: { /* pwrite */
+            long r = syscall(SYS_pwrite64, (int)a0, (const void *)(uintptr_t)a1, (size_t)a2, (off_t)a3);
+            if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
+            break;
+        }
+        case 0xbc: { /* stat */
+            char pbuf[256];
+            if (!safe_string(a0, pbuf, sizeof(pbuf))) { ret_err(g, EFAULT); break; }
+            guest_stat_path(g, pbuf, (void *)(uintptr_t)a1, 0);
+            break;
+        }
+        case 0xbd: { /* fstat */
+            struct stat st;
+            long r = syscall(SYS_fstat, (int)a0, &st);
+            if (r < 0) ret_err(g, errno);
+            else { fill_darwin_stat((void *)(uintptr_t)a1, &st); ret_ok(g, 0); }
+            break;
+        }
+        case 0x152: case 0x153: { /* stat64 / fstat64 */
+            if (num == 0x152) {
+                char pbuf[256];
+                if (!safe_string(a0, pbuf, sizeof(pbuf))) { ret_err(g, EFAULT); break; }
+                guest_stat_path(g, pbuf, (void *)(uintptr_t)a1, 0);
+            } else {
+                struct stat st;
+                long r = syscall(SYS_fstat, (int)a0, &st);
+                if (r < 0) ret_err(g, errno);
+                else { fill_darwin_stat((void *)(uintptr_t)a1, &st); ret_ok(g, 0); }
+            }
+            break;
+        }
+        case 0x1d5: case 0x1d6: { /* fstatat / fstatat64 */
+            char pbuf[256];
+            if (!safe_string(a1, pbuf, sizeof(pbuf))) { ret_err(g, EFAULT); break; }
+            struct stat st;
+            char full[1024];
+            int rr = resolve_guest_at((int)a0, pbuf, full, sizeof(full));
+            if (rr == -2) { glog("[G] fstatat path=\"%s\" REFUSED (escapes ROOT)\n", pbuf); ret_err(g, EACCES); break; }
+            if (rr != 0) { glog("[G] fstatat path=\"%s\" REFUSED (invalid path)\n", pbuf); ret_err(g, ENOENT); break; }
+            glog("[G] fstatat path=\"%s\" resolved=\"%s\" flags=0x%llx\n", pbuf, full, (unsigned long long)a3);
+            int lflags = ((a3 & 0x20) ? AT_SYMLINK_NOFOLLOW : 0);
+            long r = syscall(SYS_newfstatat, (int)a0, full, &st, lflags);
+            if (r < 0) ret_err(g, errno);
+            else { fill_darwin_stat((void *)(uintptr_t)a2, &st); ret_ok(g, 0); }
+            break;
+        }
+        case 0xc5: { /* mmap */
+            int lf = 0;
+            if (a3 & 0x1) lf |= MAP_SHARED;
+            if (a3 & 0x2) lf |= MAP_PRIVATE;
+            if (a3 & 0x10) lf |= MAP_FIXED;
+            if (a3 & 0x40) lf |= MAP_NORESERVE;
+            if (a3 & 0x1000) lf |= MAP_ANONYMOUS;
+            int prot = 0;
+            if (a2 & 1) prot |= PROT_READ;
+            if (a2 & 2) prot |= PROT_WRITE;
+            if (a2 & 4) prot |= PROT_EXEC;
+            int fd = (lf & MAP_ANONYMOUS) ? -1 : (int)a4;
+            glog("[G] mmap addr=0x%llx len=0x%llx prot=0x%llx flags=0x%llx fd=%d off=0x%llx\n",
+                 (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2,
+                 (unsigned long long)a3, fd, (unsigned long long)a5);
+            long r = syscall(SYS_mmap, (void *)(uintptr_t)a0, (size_t)a1, prot, lf, fd, (off_t)a5);
+            if (r == -1) { ret_err(g, errno); break; }
+            if (a1 && nranges < MAX_RANGES)
+                add_range("guest:mmap", (uint64_t)r, (uint64_t)r + ROUNDUP(a1, PAGE), prot);
+            ret_ok(g, (uint64_t)r);
+            break;
+        }
+        case 0xc7: { /* lseek */
+            long r = syscall(SYS_lseek, (int)a0, (off_t)a1, (int)a2);
+            if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
+            break;
+        }
+        case 0x147: { /* issetugid */
+            ret_ok(g, 0);
+            break;
+        }
+        case 0x174: { /* __thread_selfid */
+            ret_ok(g, 0x1234);
+            break;
+        }
+        case 0x1f4: { /* getentropy */
+            if (a1 > 256) { ret_err(g, EINVAL); break; }
+            uint8_t *bp = (uint8_t *)(uintptr_t)a0;
+            size_t left = (size_t)a1, got = 0;
+            int fail = 0;
+            while (left > 0) {
+                long r = syscall(SYS_getrandom, bp + got, left, 0);
+                if (r < 0) { fail = errno; break; }
+                got += (size_t)r; left -= (size_t)r;
+            }
+            if (fail) ret_err(g, fail); else ret_ok(g, 0);
+            break;
+        }
+        default:
+            ret_err(g, ENOSYS);
+            break;
+        }
+    } else {
+        ret_err(g, ENOSYS);
     }
-    if (cls == 2 && num == 1) { /* BSD exit */
-        exit_status = (uint64_t)g[REG_RDI];
-        stop_reason = 2;
-        siglongjmp(stop_jmp, 2);
-    }
-    /* Darwin failure convention: CF=1, rax=ENOSYS(78). */
-    g[REG_RAX] = 78;
-    g[REG_EFL] = (greg_t)((uint64_t)g[REG_EFL] | 1ULL);
+
     if (!selftest_mode && idx + 1 >= limit_n) {
         stop_reason = 1;
         siglongjmp(stop_jmp, 1);
@@ -677,8 +1369,8 @@ static void print_results(void) {
                dist[j].num, (unsigned long long)dist[j].count);
     }
 
-    printf("\nFirst 40 calls in order (class number args[0..5], guest strings at pointer args):\n");
-    for (int i = 0; i < n && i < 40; i++) {
+    printf("\nFirst 100 calls in order (class number args[0..5], guest strings at pointer args):\n");
+    for (int i = 0; i < n && i < 100; i++) {
         struct trap_rec *r = &logs[i];
         printf("#%02d class=0x%02x number=0x%x args=[0x%llx,0x%llx,0x%llx,0x%llx,0x%llx,0x%llx]",
                i, r->cls, r->num,
@@ -755,12 +1447,13 @@ static int selftest(void) {
 
 int main(int argc, char **argv) {
     uint64_t dyld_slide = 0x7ff600000000ULL;
-    int apply_rebase = 1;
+    int apply_rebase = 0;
     const char *dyld_path = NULL, *echo_path = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--selftest")) return selftest();
         else if (!strncmp(argv[i], "--slide=", 8)) dyld_slide = strtoull(argv[i] + 8, NULL, 0);
         else if (!strcmp(argv[i], "--no-rebase")) apply_rebase = 0;
+        else if (!strcmp(argv[i], "--rebase")) apply_rebase = 1;
         else if (!strncmp(argv[i], "--limit=", 8)) limit_n = (int)strtol(argv[i] + 8, NULL, 0);
         else if (!dyld_path) dyld_path = argv[i];
         else if (!echo_path) echo_path = argv[i];
@@ -769,6 +1462,23 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s <ROOT/usr/lib/dyld> <ROOT/bin/echo> [--slide=0x...] [--no-rebase] [--limit=N]\n", argv[0]);
         fprintf(stderr, "       %s --selftest\n", argv[0]);
         return 2;
+    }
+    {
+        const char *suf = "/usr/lib/dyld";
+        size_t dl = strlen(dyld_path), sl = strlen(suf);
+        if (dl > sl && !strcmp(dyld_path + dl - sl, suf)) {
+            size_t rl = dl - sl;
+            if (rl >= sizeof(g_root)) rl = sizeof(g_root) - 1;
+            memcpy(g_root, dyld_path, rl);
+            g_root[rl] = 0;
+            g_root_len = (int)strlen(g_root);
+        } else {
+            fprintf(stderr, "cannot derive ROOT from dyld path (expected .../usr/lib/dyld)\n");
+            return 2;
+        }
+        int lfd = fcntl(2, F_DUPFD, 100);
+        if (lfd >= 0) g_logfd = lfd;
+        printf("[G] ROOT=%s (guest path resolution base)\n", g_root);
     }
     uint8_t *dbuf = NULL; size_t dlen = 0;
     struct image dyld, echo;
