@@ -89,9 +89,35 @@ Process/syscall support (added for /bin/sh):
       (interrupted wait4/read/write are retried at the syscall instruction)
       and SA_SIGINFO infostyle are handled; synchronous faults still stop the
       probe unless the guest installed a caught handler.
+    - Threads: bsdthread_register (366), bsdthread_create (360: host
+      pthread, own altstack and GS base = thread_addr+0xe0, enters the
+      registered thread-start routine), bsdthread_terminate (361: SYS_exit
+      of that host thread), per-thread thread_selfid (372) and thread port
+      written at thread_addr+0xf8 and returned by Mach trap 0x1b.  Thread
+      ports advance by 4 (0x407, 0x40b, ...) because libsystem masks
+      gs:0x18 with ~3 for lock owner IDs; advancing by 1 made different
+      threads share an owner ID and triggered the guest's recursion aborts.
+    - Synchronization: BSD 515 ulock_wait(op,addr,val,timeout_us), 516
+      ulock_wake(op,addr) and 544 ulock_wait2(op,addr,val,timeout_ns) on
+      Linux futexes.  Supported low-byte operation types: 1 compare-and-wait
+      (private FUTEX_WAIT/FUTEX_WAKE), 2 unfair lock (private; returns the
+      number of waiters remaining after a waiter leaves), 3 shared
+      compare-and-wait (shared FUTEX_WAIT/FUTEX_WAKE).  64-bit types 4,5,6
+      and unknown types return EINVAL.  ULF_NO_ERRNO (0x01000000) returns
+      -errno in rax with carry clear as the guest callers expect;
+      ULF_WAKE_ALL (0x100) wakes all waiters; wake with nobody waiting gives
+      ENOENT (or -ENOENT with ULF_NO_ERRNO).  A futex value mismatch is
+      reported as success 0, EINTR as 4, ETIMEDOUT as 60.  Other flags are
+      accepted but ignored.  Not yet needed/observed in runs: psynch 301-309,
+      __semwait_signal 334/423, workq 367/368, thread_selfusage 482, Mach
+      thread_get_state/thread_set_state.
+    - exit from any guest thread uses SYS_exit_group; a main-thread exit
+      also finishes through SYS_exit_group after printing results, so guest
+      threads cannot outlive the process.
     - Not implemented (return ENOSYS honestly): csops (169) and
       csops_audittoken (170), so bash still prints its tolerated "Unable to
-      determine rootless status" warning; threads other than the main thread.
+      determine rootless status" warning; also tolerated as ENOSYS in jq
+      runs: pathconf 191, madvise 75, __disable_threadsignal 331.
       A guest open of `/dev/null` uses the host `/dev/null` because the Intel
       root's /dev directory is empty (needed by the shell for background jobs).
 
@@ -100,6 +126,9 @@ Options:
     --no-rebase       leave LC_DYLD_CHAINED_FIXUPS rebases for dyld (default)
     --rebase          apply LC_DYLD_CHAINED_FIXUPS rebases in the loader
     --limit=<n>       stop after n trapped calls (default 400)
+    --selftest        check the seccomp/SIGSYS plumbing (no guest)
+    --selftest-exit-group
+                      spawn a blocked host thread and exit via SYS_exit_group(7)
     -- <arg> ...      everything after -- becomes guest argv[1..]; the program
                       path after the dyld path is guest argv[0] (and is made
                       relative to ROOT, e.g. ROOT/bin/pwd -> /bin/pwd).
@@ -114,6 +143,13 @@ Options:
     --env=<hex>       one guest environment string, hex-encoded (repeatable).
     The probe's own exit status is the guest exit status for BSD exit/_exit
     (0..255), so `/bin/sh -c "exit 3"` makes the probe exit 3.
+    In --no-report mode a run that stops at the trap limit (stop reason 1,
+    not a guest exit) ends with status 125.  That is why
+    `jq --no-report -- -n 1` with the default --limit=400 ends at 125: jq
+    needs 462 traps; with --limit=2000 it prints 1 and ends at 0.
+    With threads working, `jq --limit=2000 -- --run-tests < /dev/null` runs
+    to the guest's own exit(0) after printing its test summary and all three
+    guest threads call bsdthread_terminate.
 
 Battery:
     ./run-battery.sh [ROOT]

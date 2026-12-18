@@ -22,6 +22,7 @@
 #include <unistd.h>
 #include <sys/uio.h>
 #include <pthread.h>
+#include <linux/futex.h>
 
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
@@ -662,6 +663,127 @@ static void ret_ok(greg_t *g, uint64_t v) {
 static void ret_err(greg_t *g, int le) {
     g[REG_RAX] = (greg_t)darwin_errno(le);
     g[REG_EFL] = (greg_t)((uint64_t)g[REG_EFL] | 1ULL);
+}
+static void ret_err_darwin(greg_t *g, int de) {
+    g[REG_RAX] = (greg_t)de;
+    g[REG_EFL] = (greg_t)((uint64_t)g[REG_EFL] | 1ULL);
+}
+
+/* Darwin errno values used directly by the ulock calls (public Darwin ABI:
+   EINTR=4, ENOENT=2, EFAULT=14, EINVAL=22, ETIMEDOUT=60). */
+#define D_EINTR 4
+#define D_ENOENT 2
+#define D_EFAULT 14
+#define D_EINVAL 22
+#define D_ETIMEDOUT 60
+/* ULF_NO_ERRNO: the syscall returns -errno in rax with carry clear instead of
+   the Darwin carry-flag error convention (observed in libsystem_platform:
+   __os_unfair_lock_lock_slow 0x178a, __pthread_join 0x75c9, cond wait 0x62d7). */
+#define ULF_NO_ERRNO 0x01000000u
+#define ULF_WAKE_ALL 0x100u
+
+/* Per-address waiter count for type 2 (UNFAIR_LOCK), as XNU returns the number
+   of waiters remaining after a waiter leaves in the value returned by wait. */
+struct ulock_waiter_slot { uint64_t addr; int32_t n; };
+#define MAX_ULOCK_WAITERS 512
+static struct ulock_waiter_slot g_ulock_waiters[MAX_ULOCK_WAITERS];
+static volatile int g_ulock_waiters_lock;
+static volatile int g_ulock_log;
+
+static void ulock_waiters_lock(void) {
+    while (__sync_lock_test_and_set(&g_ulock_waiters_lock, 1))
+        syscall(SYS_sched_yield);
+}
+static void ulock_waiters_unlock(void) {
+    __sync_lock_release(&g_ulock_waiters_lock);
+}
+static void ulock_waiter_enter(uint64_t addr) {
+    ulock_waiters_lock();
+    int free_slot = -1;
+    for (int i = 0; i < MAX_ULOCK_WAITERS; i++) {
+        if (g_ulock_waiters[i].n > 0 && g_ulock_waiters[i].addr == addr) {
+            g_ulock_waiters[i].n++;
+            ulock_waiters_unlock();
+            return;
+        }
+        if (free_slot < 0 && g_ulock_waiters[i].n == 0) free_slot = i;
+    }
+    if (free_slot >= 0) {
+        g_ulock_waiters[free_slot].addr = addr;
+        g_ulock_waiters[free_slot].n = 1;
+    }
+    ulock_waiters_unlock();
+}
+static int32_t ulock_waiter_leave(uint64_t addr) {
+    ulock_waiters_lock();
+    int32_t left = 0;
+    for (int i = 0; i < MAX_ULOCK_WAITERS; i++) {
+        if (g_ulock_waiters[i].n > 0 && g_ulock_waiters[i].addr == addr) {
+            g_ulock_waiters[i].n--;
+            left = g_ulock_waiters[i].n;
+            break;
+        }
+    }
+    ulock_waiters_unlock();
+    return left;
+}
+
+static void ulock_reply(greg_t *g, uint32_t op, int derr, uint64_t val) {
+    if (!derr) {
+        ret_ok(g, val);
+    } else if (op & ULF_NO_ERRNO) {
+        ret_ok(g, (uint64_t)(-(int64_t)derr));
+    } else {
+        ret_err_darwin(g, derr);
+    }
+}
+
+/* Types: 1 compare-and-wait (private), 2 unfair lock (private, 32-bit),
+   3 compare-and-wait shared. 64-bit types 4/5/6 are not implemented (EINVAL). */
+static int ulock_wait_op(uint32_t op, uint64_t addr, uint64_t value,
+                         uint64_t timeout_ns, uint64_t *out) {
+    uint32_t type = op & 0xffu;
+    *out = 0;
+    if (type != 1 && type != 2 && type != 3) return D_EINVAL;
+    int shared = (type == 3);
+    int unfair = (type == 2);
+    if (unfair) ulock_waiter_enter(addr);
+    struct timespec ts, *tp = NULL;
+    if (timeout_ns) {
+        ts.tv_sec = (time_t)(timeout_ns / 1000000000ULL);
+        ts.tv_nsec = (long)(timeout_ns % 1000000000ULL);
+        tp = &ts;
+    }
+    long r = syscall(SYS_futex, (void *)(uintptr_t)addr,
+                     shared ? FUTEX_WAIT : FUTEX_WAIT_PRIVATE,
+                     (uint32_t)value, tp, NULL, 0);
+    int le = (r < 0) ? errno : 0;
+    if (unfair) *out = (uint64_t)(uint32_t)ulock_waiter_leave(addr);
+    if (le == EAGAIN) return 0;          /* value changed: Darwin reports success */
+    if (le == EINTR) return D_EINTR;
+    if (le == ETIMEDOUT) return D_ETIMEDOUT;
+    if (le == EFAULT) return D_EFAULT;
+    if (le == EINVAL) return D_EINVAL;
+    if (le) return darwin_errno(le);
+    return 0;
+}
+
+static int ulock_wake_op(uint32_t op, uint64_t addr) {
+    uint32_t type = op & 0xffu;
+    if (type != 1 && type != 2 && type != 3) return D_EINVAL;
+    int shared = (type == 3);
+    int all = (op & ULF_WAKE_ALL) != 0;
+    long r = syscall(SYS_futex, (void *)(uintptr_t)addr,
+                     shared ? FUTEX_WAKE : FUTEX_WAKE_PRIVATE,
+                     all ? 0x7fffffff : 1, NULL, NULL, 0);
+    if (r < 0) {
+        int le = errno;
+        if (le == EFAULT) return D_EFAULT;
+        if (le == EINVAL) return D_EINVAL;
+        return darwin_errno(le);
+    }
+    if (r == 0) return D_ENOENT;
+    return 0;
 }
 
 /* ------------------------- Darwin guest signals ------------------------- */
@@ -1972,6 +2094,10 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             break;
         }
         case 1: /* exit (and _exit, same BSD syscall) */
+            /* exit() from any guest thread terminates the whole process, not
+               just that thread: use exit_group so host threads end too. */
+            if (g_is_guest_thread)
+                syscall(SYS_exit_group, (int)(a0 & 0xff));
             exit_status = a0;
             stop_reason = 2;
             siglongjmp(stop_jmp, 2);
@@ -2500,7 +2626,7 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             if (!t || !g_thread_start) { if (t) free(t); ret_err(g, ENOMEM); break; }
             t->entry = g_thread_start; t->stack = a2; t->thread_ptr = a3;
             t->flags = a4 | 0x10000000ULL; t->arg = a1; t->routine = a0;
-            t->port = __sync_add_and_fetch(&g_next_port, 1);
+            t->port = __sync_add_and_fetch(&g_next_port, 4); /* guest masks gs:0x18 with ~3 as owner id; ports must stay distinct modulo 4 */
             if (a3) { uint32_t p = t->port; memcpy((void *)(uintptr_t)(a3 + 0xf8), &p, 4); }
             pthread_t th;
             int pr = pthread_create(&th, NULL, guest_thread_trampoline, t);
@@ -2525,6 +2651,41 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
         }
         case 0x174: { /* __thread_selfid */
             ret_ok(g, g_guest_tid);
+            break;
+        }
+        case 515: { /* __ulock_wait(op, addr, val, timeout_us) */
+            uint32_t op = (uint32_t)a0;
+            uint64_t to_ns = (a3 > (UINT64_MAX / 1000ULL)) ? UINT64_MAX : (a3 * 1000ULL);
+            uint64_t ov = 0;
+            int de = ulock_wait_op(op, a1, a2, to_ns, &ov);
+            int lc = __sync_fetch_and_add(&g_ulock_log, 1);
+            if (lc < 80)
+                glog("[T] ulock_wait op=0x%x type=%u addr=0x%llx val=0x%x to_us=%llu -> derr=%d val=%llu\n",
+                     op, op & 0xffu, (unsigned long long)a1, (uint32_t)a2,
+                     (unsigned long long)a3, de, (unsigned long long)ov);
+            ulock_reply(g, op, de, ov);
+            break;
+        }
+        case 516: { /* __ulock_wake(op, addr) */
+            uint32_t op = (uint32_t)a0;
+            int de = ulock_wake_op(op, a1);
+            int lc = __sync_fetch_and_add(&g_ulock_log, 1);
+            if (lc < 80)
+                glog("[T] ulock_wake op=0x%x type=%u addr=0x%llx -> derr=%d\n",
+                     op, op & 0xffu, (unsigned long long)a1, de);
+            ulock_reply(g, op, de, 0);
+            break;
+        }
+        case 544: { /* __ulock_wait2(op, addr, val, timeout_ns) */
+            uint32_t op = (uint32_t)a0;
+            uint64_t ov = 0;
+            int de = ulock_wait_op(op, a1, a2, a3, &ov);
+            int lc = __sync_fetch_and_add(&g_ulock_log, 1);
+            if (lc < 80)
+                glog("[T] ulock_wait2 op=0x%x type=%u addr=0x%llx val=0x%x to_ns=%llu -> derr=%d val=%llu\n",
+                     op, op & 0xffu, (unsigned long long)a1, (uint32_t)a2,
+                     (unsigned long long)a3, de, (unsigned long long)ov);
+            ulock_reply(g, op, de, ov);
             break;
         }
         case 0x74: { /* gettimeofday */
@@ -3074,6 +3235,27 @@ static int selftest(void) {
     return 0;
 }
 
+static volatile int g_exit_test_word;
+static void *exit_test_thread(void *vp) {
+    (void)vp;
+    for (;;) {
+        syscall(SYS_futex, (void *)&g_exit_test_word, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
+    }
+    return NULL;
+}
+static int selftest_exit_group(void) {
+    pthread_t th;
+    int pr = pthread_create(&th, NULL, exit_test_thread, NULL);
+    if (pr != 0) { printf("[B-selftest-exit] pthread_create failed %d\n", pr); return 2; }
+    pthread_detach(th);
+    struct timespec ts = { 0, 50000000 };
+    nanosleep(&ts, NULL);
+    printf("[B-selftest-exit] live host thread spawned; exiting via SYS_exit_group(7)\n");
+    fflush(stdout);
+    syscall(SYS_exit_group, 7);
+    __builtin_unreachable();
+}
+
 int main(int argc, char **argv) {
     uint64_t dyld_slide = 0x7ff600000000ULL;
     int apply_rebase = 0;
@@ -3092,6 +3274,7 @@ int main(int argc, char **argv) {
             break;
         }
         if (!strcmp(argv[i], "--selftest")) return selftest();
+        else if (!strcmp(argv[i], "--selftest-exit-group")) return selftest_exit_group();
         else if (!strncmp(argv[i], "--slide=", 8)) dyld_slide = strtoull(argv[i] + 8, NULL, 0);
         else if (!strcmp(argv[i], "--no-rebase")) apply_rebase = 0;
         else if (!strcmp(argv[i], "--rebase")) apply_rebase = 1;
@@ -3312,12 +3495,18 @@ int main(int argc, char **argv) {
     }
     alarm(0);
     if (!g_reporting) {
-        if (stop_reason == 2) _exit((int)(exit_status & 0xff));
-        if (stop_reason == 3) _exit(128 + (int)(stop_sig & 0x7f));
-        if (stop_reason == 4) _exit(124);
-        _exit(125);
+        fflush(stdout);
+        if (stop_reason == 2) syscall(SYS_exit_group, (int)(exit_status & 0xff));
+        if (stop_reason == 3) syscall(SYS_exit_group, 128 + (int)(stop_sig & 0x7f));
+        if (stop_reason == 4) syscall(SYS_exit_group, 124);
+        syscall(SYS_exit_group, 125);
+        __builtin_unreachable();
     }
     print_results();
-    if (stop_reason == 2) return (int)(exit_status & 0xff);
-    return 0;
+    fflush(stdout);
+    /* Leave through exit_group even if guest threads still exist: an exit in
+       the main thread owns the whole guest process, like Darwin's exit(). */
+    if (stop_reason == 2) syscall(SYS_exit_group, (int)(exit_status & 0xff));
+    syscall(SYS_exit_group, 0);
+    __builtin_unreachable();
 }

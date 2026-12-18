@@ -795,6 +795,26 @@ notice.
    the `ulock`/`psynch` waits and wakes (the next step for threads), and a difference I did not
    explain: `jq -n 1` with `--no-report` ends with status 125 both on the old and on the new
    probe, while the same run in report mode succeeds.
+3av. **Native probe, tenth round: guest threads synchronise and finish (audited).** The probe
+   answers `ulock_wait`, `ulock_wake` and `ulock_wait2` (BSD `0x203`, `0x204`, `0x220`) on host
+   futexes. What the guest asks was read from its own call sites: type 2 (unfair lock) waits
+   from the pthread join and the unfair-lock slow path, with the no-errno flag (negative errno
+   returned), wake one or wake all, private or shared futex flavour as the mapping needs;
+   unsupported 64-bit types and unknown types fail with EINVAL. A second bug showed once waits
+   worked: the per-thread synthetic port numbers advanced by one, but libsystem masks the low two
+   bits of the thread's lock-owner word, so two threads collided; they now advance by four.
+   Exits from any guest thread use `exit_group`. I applied the diff on a clean copy on the x86
+   machine and ran: `jq --run-tests < /dev/null` ends by itself with the guest's own exit,
+   prints `0 of 0 tests passed (0 malformed, 0 skipped)`, all three guest threads call
+   `bsdthread_terminate`, status 0, twice (794 and 821 trapped calls: the count varies with the
+   thread timing, the result does not); `echo '{"a":[1,2,3]}' | jq '.a|add'` prints `6`;
+   `--selftest-exit-group` (a blocked host thread, exit status 7) returns 7; `sort`, the signal
+   and pipeline shell commands, the default `echo` and the ten-program battery are unchanged
+   and no probe process is left. The status 125 seen in step 3au is not a failure of the guest:
+   it is the probe's default stop after 400 trapped calls in the no-report mode (`--limit`
+   raises it); the same stop truncates long shell command lists unless the limit is raised.
+   Not exercised: `psynch` mutex and condition calls and the work-queue calls (no program that
+   runs reached them), and any Mach service.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
