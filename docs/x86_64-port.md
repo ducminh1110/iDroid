@@ -705,6 +705,20 @@ notice.
    does not answer, and dyld ends in an illegal instruction in the cache's abort path. That
    unanswered message is the next stop. The agent that wrote this ran out of its time before
    writing its final report, so the behaviour above is what I reproduced, not its claims.
+3ap. **Native probe, fourth round: the first Mach messages answered (audited).** The probe now
+   answers, with replies laid out the way the guest's own client code checks them (read from the
+   disassembly of the receiving stubs, not guessed): `host_get_clock_service` (id `0xce`),
+   `semaphore_create` (`0xd5a`), `task_get_special_port_from_user` (`0xd51`), each as a complex
+   reply carrying one port descriptor, and the two restartable-ranges calls (`0x1f40`, `0x1f41`)
+   as simple replies with a zero result. Other changes the same disassembly forced: the Mach trap
+   `thread_self_trap` (`0x1b`, a synthetic port), `mach_vm_map` honouring its alignment mask, the
+   commpage fields the cache's code divides by or compares (a version byte triple, a 16-bit and a
+   64-bit field; the values chosen are the smallest that satisfy the checks and are NOT verified
+   against a real kernel), and SIGFPE added to the fatal signals. I applied the diff on a clean
+   copy on the x86 machine and ran it twice: 210 trapped calls (was 134), the same stop both
+   times, an illegal instruction at `sharedcache+0x4726c2`, shortly after two more unanswered
+   messages (`0xd52` task_set_special_port_from_user and `0xd4d` task_info_from_user). `/bin/echo`
+   does not run yet.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

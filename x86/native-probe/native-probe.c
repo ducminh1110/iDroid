@@ -19,6 +19,7 @@
 #include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include <sys/uio.h>
 
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
@@ -412,6 +413,7 @@ static long linux_arch_prctl(long code, long addr) {
 static int safe_string(uint64_t ptr, char *out, size_t outsz);
 static int g_shared_mapped;
 static uint64_t g_shared_base;
+static uint64_t g_gs_base;
 
 static int g_logfd = 2;
 static char g_root[1024];
@@ -863,10 +865,26 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
         st_nsys = (uint64_t)nlogs;
     }
 
+    if (g_gs_base) {
+        static uint64_t last_slot = 0;
+        uint64_t cur = rd64((const uint8_t *)(uintptr_t)(g_gs_base + 0x18));
+        if (cur != last_slot) {
+            glog("[G] gs:0x18 changed 0x%llx -> 0x%llx at trap #%d cls=0x%x num=0x%x rax=0x%llx\n",
+                 (unsigned long long)last_slot, (unsigned long long)cur, idx, cls, num, (unsigned long long)rax);
+            last_slot = cur;
+        }
+    }
     uint64_t a0 = (uint64_t)g[REG_RDI], a1 = (uint64_t)g[REG_RSI], a2 = (uint64_t)g[REG_RDX];
     uint64_t a3 = (uint64_t)g[REG_R10], a4 = (uint64_t)g[REG_R8], a5 = (uint64_t)g[REG_R9];
 
     if (cls == 3 && num == 3) { /* machine call: set gs base from rdi */
+        g_gs_base = a0;
+        glog("[G] set_gs base=0x%llx qwords: 0x%llx 0x%llx 0x%llx 0x%llx\n",
+             (unsigned long long)a0,
+             (unsigned long long)rd64((const uint8_t *)(uintptr_t)a0),
+             (unsigned long long)rd64((const uint8_t *)(uintptr_t)a0 + 8),
+             (unsigned long long)rd64((const uint8_t *)(uintptr_t)a0 + 16),
+             (unsigned long long)rd64((const uint8_t *)(uintptr_t)a0 + 24));
         long r = linux_arch_prctl(0x1001 /* ARCH_SET_GS */, (long)a0);
         if (r == 0) ret_ok(g, 0); else ret_err(g, EBADF);
     } else if (cls == 1) {
@@ -874,6 +892,7 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
         if (num == 0x1c) { ret_ok(g, 0x103); }          /* task_self_trap */
         else if (num == 0x1d) { ret_ok(g, 0x303); }     /* host_self_trap */
         else if (num == 0x1a) { ret_ok(g, 0x203); }     /* mach_reply_port */
+        else if (num == 0x1b) { ret_ok(g, 0x403); }     /* thread_self_trap */
         else if (num == 0x18) {                         /* mach_port_construct_trap */
             /* (task, options*, context, name*) */
             static uint32_t next_port = 0x500;
@@ -907,16 +926,34 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             /* mach_vm_allocate_trap(task, *addr, size, flags)
                mach_vm_map_trap(task, *addr, size, mask, flags, ...) */
             uint64_t flags = (num == 0x0a) ? a3 : a4;
+            uint64_t mask = (num == 0x0f) ? a3 : 0;
             uint64_t hint = a1 ? *(uint64_t *)(uintptr_t)a1 : 0;
             uint64_t len = ROUNDUP(a2 ? a2 : 1, PAGE);
-            glog("[G] mach_vm_%s *addr_in=0x%llx size=0x%llx flags=0x%llx\n",
+            glog("[G] mach_vm_%s *addr_in=0x%llx size=0x%llx mask=0x%llx flags=0x%llx\n",
                  (num == 0x0a) ? "allocate" : "map", (unsigned long long)hint,
-                 (unsigned long long)a2, (unsigned long long)flags);
+                 (unsigned long long)a2, (unsigned long long)mask, (unsigned long long)flags);
             uint64_t want = (flags & 1) ? 0 : hint;
-            int lf = MAP_PRIVATE | MAP_ANONYMOUS;
-            if (want) lf |= MAP_FIXED_NOREPLACE;
-            long r = syscall(SYS_mmap, (void *)(uintptr_t)want, (size_t)len,
-                             PROT_READ | PROT_WRITE, lf, -1, 0);
+            long r;
+            if (want || !mask) {
+                int lf = MAP_PRIVATE | MAP_ANONYMOUS;
+                if (want) lf |= MAP_FIXED_NOREPLACE;
+                r = syscall(SYS_mmap, (void *)(uintptr_t)want, (size_t)len,
+                            PROT_READ | PROT_WRITE, lf, -1, 0);
+            } else {
+                /* VM_FLAGS_ANYWHERE with mask: aligned to (mask+1) like XNU */
+                size_t total = (size_t)len + (size_t)mask + PAGE;
+                long raw = syscall(SYS_mmap, NULL, total, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (raw == -1) { r = -1; }
+                else {
+                    uint64_t aligned = ((uint64_t)raw + mask) & ~mask;
+                    uint64_t head = aligned - (uint64_t)raw;
+                    uint64_t tail = ((uint64_t)raw + total) - (aligned + len);
+                    if (head) syscall(SYS_munmap, (void *)(uintptr_t)raw, (size_t)head);
+                    if (tail) syscall(SYS_munmap, (void *)(uintptr_t)(aligned + len), (size_t)tail);
+                    r = (long)aligned;
+                }
+            }
             if (r == -1) {
                 ret_ok(g, 3 /* KERN_NO_SPACE */);
             } else {
@@ -936,9 +973,42 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
                 flavor = (uint32_t)rd64((const uint8_t *)(uintptr_t)a0 + 32);
                 count = (uint32_t)(rd64((const uint8_t *)(uintptr_t)a0 + 32) >> 32);
             }
-            glog("[G] mach_msg2 rip=0x%llx msg=0x%llx bits=0x%x size=0x%x id=0x%x flavor=0x%x count=%u\n",
-                 (unsigned long long)g[REG_RIP], (unsigned long long)a0,
-                 (unsigned)msgbits, (unsigned)msgsize, msg_id, flavor, count);
+            {
+                uint64_t rsp = (uint64_t)g[REG_RSP], ret = 0;
+                const struct range *rr = find_range(rsp);
+                if (rr && (rr->prot & PROT_READ) && rsp + 8 <= rr->end)
+                    ret = rd64((const uint8_t *)(uintptr_t)rsp);
+                glog("[G] mach_msg2 rip=0x%llx msg=0x%llx ret=0x%llx bits=0x%x size=0x%x id=0x%x flavor=0x%x count=%u\n",
+                     (unsigned long long)g[REG_RIP], (unsigned long long)a0,
+                     (unsigned long long)ret,
+                     (unsigned)msgbits, (unsigned)msgsize, msg_id, flavor, count);
+                if (mr && (mr->prot & PROT_READ) && a0 + 64 <= mr->end) {
+                    char hx[3*64+1]; const uint8_t *b = (const uint8_t *)(uintptr_t)a0;
+                    for (int bi = 0; bi < 64; bi++) snprintf(hx + bi*3, 4, "%02x ", b[bi]);
+                    hx[64*3] = 0;
+                    glog("[G]  msghex: %s\n", hx);
+                } else glog("[G]  msghex: unreadable\n");
+                if (rr && (rr->prot & PROT_READ) && rsp + 0x40 <= rr->end) {
+                    uint64_t sq[6];
+                    for (int si = 0; si < 6; si++) sq[si] = rd64((const uint8_t *)(uintptr_t)(rsp + 8*si));
+                    glog("[G]  stack: 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n",
+                         (unsigned long long)sq[0], (unsigned long long)sq[1],
+                         (unsigned long long)sq[2], (unsigned long long)sq[3],
+                         (unsigned long long)sq[4], (unsigned long long)sq[5]);
+                }
+                {
+                    uint64_t rbp = (uint64_t)g[REG_RBP];
+                    const struct range *br = find_range(rbp);
+                    if (br && (br->prot & PROT_READ) && rbp >= 8 && rbp + 0x18 <= br->end) {
+                        uint64_t fp0 = rd64((const uint8_t *)(uintptr_t)(rbp));
+                        uint64_t fp1 = rd64((const uint8_t *)(uintptr_t)(rbp + 8));
+                        uint64_t fp2 = rd64((const uint8_t *)(uintptr_t)(rbp + 16));
+                        glog("[G]  rbp=0x%llx [rbp]=0x%llx [rbp+8]=0x%llx [rbp+16]=0x%llx\n",
+                             (unsigned long long)rbp, (unsigned long long)fp0,
+                             (unsigned long long)fp1, (unsigned long long)fp2);
+                    } else glog("[G]  rbp=0x%llx unreadable\n", (unsigned long long)rbp);
+                }
+            }
             int msghandled = 0;
             if (msg_id == 0xc8 && mr && (mr->prot & PROT_WRITE) && count <= 0x40) {
                 size_t rsize = 0x28 + (size_t)count * 4;
@@ -966,6 +1036,40 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
                     ret_ok(g, 0);
                     msghandled = 1;
                 }
+            }
+            if (!msghandled && (msg_id == 0xce || msg_id == 0xd5a || msg_id == 0xd51) && mr && (mr->prot & PROT_WRITE) && a0 + 0x28 <= mr->end) {
+                /* host_get_clock_service / semaphore_create: complex reply carrying one port descriptor */
+                static uint32_t next_synth_port = 0x600;
+                uint8_t *rp = (uint8_t *)(uintptr_t)a0;
+                memset(rp, 0, 0x28);
+                uint32_t bits = 0x80000000u, rsize32 = 0x28, zero = 0, rid = msg_id + 100;
+                uint32_t ndesc = 1, port = next_synth_port++, type_disp = 0x00110000u;
+                memcpy(rp + 0, &bits, 4);
+                memcpy(rp + 4, &rsize32, 4);
+                memcpy(rp + 8, &zero, 4);
+                memcpy(rp + 12, &zero, 4);
+                memcpy(rp + 16, &zero, 4);
+                memcpy(rp + 20, &rid, 4);
+                memcpy(rp + 24, &ndesc, 4);
+                memcpy(rp + 28, &port, 4);
+                memcpy(rp + 32, &zero, 4);
+                memcpy(rp + 36, &type_disp, 4);
+                glog("[G]  mach_msg2 id=0x%x port-reply id=0x%x port=0x%x\n", msg_id, rid, port);
+                ret_ok(g, 0);
+                msghandled = 1;
+            }
+            if (!msghandled && (msg_id == 0x1f40 || msg_id == 0x1f41) && mr && (mr->prot & PROT_WRITE) && a0 + 0x24 <= mr->end) {
+                /* simple MIG replies: stubs at cache+0x739d59 (0x1fa4) and 0x73bf3f (0x1fa5)
+                   expect id=req+100, size 0x24, non-negative bits, remote_port 0, result dword 0 at +0x20 */
+                uint8_t *rp = (uint8_t *)(uintptr_t)a0;
+                memset(rp, 0, 0x24);
+                uint32_t zero = 0, rsize32 = 0x24, rid = msg_id + 100;
+                memcpy(rp + 4, &rsize32, 4);
+                memcpy(rp + 20, &rid, 4);
+                memcpy(rp + 32, &zero, 4);
+                glog("[G]  mach_msg2 id=0x%x simple-reply id=0x%x\n", msg_id, rid);
+                ret_ok(g, 0);
+                msghandled = 1;
             }
             if (!msghandled) ret_err(g, ENOSYS);
         } else {
@@ -1381,6 +1485,14 @@ static void fatal_handler(int sig, siginfo_t *si, void *uctx) {
         snprintf(fault_map, sizeof(fault_map), "<unmapped>");
         fault_off = 0;
     }
+    if (stop_reason != 0) _exit(128 + sig);
+    if (g_gs_base) {
+        const uint8_t *gb = (const uint8_t *)(uintptr_t)g_gs_base;
+        glog("[F] gs_base=0x%llx gs[0..0x20]=0x%llx 0x%llx 0x%llx 0x%llx\n",
+             (unsigned long long)g_gs_base,
+             (unsigned long long)rd64(gb), (unsigned long long)rd64(gb + 8),
+             (unsigned long long)rd64(gb + 16), (unsigned long long)rd64(gb + 24));
+    }
     stop_reason = 3;
     siglongjmp(stop_jmp, 3);
 }
@@ -1415,7 +1527,8 @@ static void install_handlers(void) {
     fa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     if (sigaction(SIGSEGV, &fa, NULL) != 0 ||
         sigaction(SIGILL, &fa, NULL) != 0 ||
-        sigaction(SIGBUS, &fa, NULL) != 0) {
+        sigaction(SIGBUS, &fa, NULL) != 0 ||
+        sigaction(SIGFPE, &fa, NULL) != 0) {
         fprintf(stderr, "sigaction fatal: %s\n", strerror(errno)); exit(1);
     }
     struct sigaction aa;
@@ -1484,18 +1597,22 @@ static int safe_string(uint64_t ptr, char *out, size_t outsz) {
     if (ptr == 0) return 0;
     const struct range *r = find_range(ptr);
     if (!r || !(r->prot & PROT_READ)) return 0;
-    const char *p = (const char *)(uintptr_t)ptr;
     size_t maxlen = (size_t)(r->end - ptr);
     if (maxlen > 200) maxlen = 200;
     if (maxlen > outsz - 1) maxlen = outsz - 1;
+    if (maxlen == 0) return 0;
+    char tmp[256];
+    struct iovec li = { tmp, maxlen }, ri = { (void *)(uintptr_t)ptr, maxlen };
+    ssize_t got = syscall(SYS_process_vm_readv, (long)syscall(SYS_getpid), &li, 1, &ri, 1, 0);
+    if (got <= 0) return 0;
     size_t i;
-    for (i = 0; i < maxlen; i++) {
-        unsigned char c = (unsigned char)p[i];
+    for (i = 0; i < (size_t)got; i++) {
+        unsigned char c = (unsigned char)tmp[i];
         if (c == 0) break;
         if (c < 0x20 || c > 0x7e) return 0;
         out[i] = (char)c;
     }
-    if (i == 0 || i == maxlen) return 0;
+    if (i == 0 || i == (size_t)got) return 0;
     out[i] = 0;
     return 1;
 }
@@ -1559,7 +1676,7 @@ static void print_results(void) {
         printf("STOP REASON: timeout alarm (guest did not stop)\n");
     } else if (stop_reason == 3) {
         const char *sn = stop_sig == SIGSEGV ? "SIGSEGV" : stop_sig == SIGILL ? "SIGILL" :
-                         stop_sig == SIGBUS ? "SIGBUS" : "?";
+                         stop_sig == SIGBUS ? "SIGBUS" : stop_sig == SIGFPE ? "SIGFPE" : "?";
         printf("STOP REASON: fatal signal %d (%s) si_addr=0x%llx rip=0x%llx mapping=%s+0x%llx\n",
                (int)stop_sig, sn, (unsigned long long)fault_addr, (unsigned long long)fault_rip,
                fault_map, (unsigned long long)fault_off);
@@ -1784,7 +1901,17 @@ int main(int argc, char **argv) {
     *(uint32_t *)(cpb + 0x5c) = 0;
     *(uint64_t *)(cpb + 0x60) = 0;
     *(uint32_t *)(cpb + 0x68) = 1;
-    printf("[B] commpage mapped at 0x7fffffe00000 len=0x1000 rw: zero-filled except timebase at +0x50 (mult=1 shift=0 generation=1; dyld 0x2803-0x284b)\n");
+    /* Guest reads commpage+0x35 as a divisor for byte at +0x36 (sharedcache+0x57f734-0x57f768:
+       quotient must be 1, 2 or 4 with remainder 0) and stores +0x37 too.  Use 1/1/1 (one logical
+       per physical thread, remainder 0). */
+    cpb[0x35] = 1;
+    cpb[0x36] = 1;
+    cpb[0x37] = 1;
+    /* sharedcache+0x57bae2-0x57baf2 requires u16 at +0x1e > 8 ("comm page version mismatch" abort otherwise). */
+    *(uint16_t *)(cpb + 0x1e) = 9;
+    /* sharedcache+0x57bb53 reads u64 at +0x38 (compared with malloc_medium_activation_threshold, shifted >>10). */
+    *(uint64_t *)(cpb + 0x38) = 0x40000000ULL;
+    printf("[B] commpage mapped at 0x7fffffe00000 len=0x1000 rw: timebase+0x50, version=9@+0x1e, bytes +0x35..0x37=1, +0x38=1GiB\n");
 
     char *gargv[] = { "/bin/echo", "hello" };
     char *genvp[] = { "PATH=/usr/bin:/bin", "HOME=/" };
