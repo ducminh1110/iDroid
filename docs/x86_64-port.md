@@ -843,6 +843,30 @@ notice.
    duplicate that, so the next step is a design survey for moving the native Intel guest into
    `ikernel` (the page size, the register conventions and the signal and thread frames are the
    points that differ), not more `launchd` work in the probe.
+3ax. **Plan: the native Intel guest inside `ikernel` (design survey, read-only; not yet
+   implemented).** An agent read `kernel/` and the probe and proposed eight small steps, each
+   guarded so the arm64 preprocessed output stays identical (new files, or `__x86_64__`
+   guards). I spot-checked its counts against the source (`vm::kPage = 0x4000` in 117 places,
+   `memobj.cpp` already has a 4 KiB host page); the rest is the agent's reading and is not
+   verified by running anything. The steps: (1) a build option `IDROID_X86_NATIVE`, exclusive with
+   the Stela option, and a `--native-run` entry with a stub backend; (2) the guest page size
+   becomes a runtime value (arm64 keeps its compile-time 16 KiB; the Intel guest uses 4 KiB),
+   the largest mechanical change (about 200 to 350 lines in `vm`, `memobj`, `loader`, `bsd`,
+   `commpage`, `sysctl`, `mig`, `threads`, `iosurface`); (3) an Intel address-space layout
+   (dyld near `0x7ff600000000`, the cache at `0x7ff800000000`, the commpage at
+   `0x7fffffe00000`, programs at `0x100000000`), because the arm64 reservation is one
+   contiguous range with a linear page bitmap and every Intel address lies outside it; (4) an
+   adapter from the Intel call convention (class in the top byte of `eax`; arguments `rdi`,
+   `rsi`, `rdx`, `r10`, `r8`, `r9`; carry flag for errors) to `trap::dispatch`; (5) an Intel
+   Mach-O and shared-cache loader (the cache slide pass of step 3ao) and
+   `ikernel --native-run ROOT /bin/echo hello`; (6) fork, exec, threads and the real Mach port
+   table instead of the probe's synthetic ports; (7) Darwin x86 signal frames; (8) `launchd` and
+   the workqueue. Two risks it names that I consider decisive: the seccomp filter in `ikernel`
+   would trap the kernel's own host system calls unless its allow-list covers all of `ikernel`
+   (the probe had no kernel code beside the guest), and `proc.cpp` and the loader assume an
+   arm64 guest in several places (`proc.cpp:437`, `:501`, `:517`; the loader checks the CPU type
+   and the `arm64e` slice and cache name). Each step has a named check the way the probe's
+   steps had.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.
