@@ -73,12 +73,27 @@ Process/syscall support (added for /bin/sh):
       run with their stdout restored just before enter_guest so probe
       banners never enter a guest pipe; their guest stdout and stderr remain
       the only output.
-    - Not implemented (return ENOSYS honestly): sigaction (46), sigaltstack
-      (53), sigreturn (184), kill, sigsuspend, csops (169; bash prints its
-      tolerated "Unable to determine rootless status" warning because of
-      this), and threads.  Bash's job-control path still calls sigaction/
-      sigaltstack and gets ENOSYS; the tested `sh -c` commands complete
-      anyway.
+    - Signals (Darwin x86_64 ABI, single-threaded main thread only):
+      sigaction (BSD 46, 24-byte kernel __sigaction new / 16-byte old),
+      sigprocmask (48), sigpending (52), sigaltstack (53), kill (37, positive
+      pids only), sigsuspend (111 and nocancel 410), pthread_kill (0x148) and
+      pthread_sigmask (0x149, both main thread only), and sigreturn (184,
+      three arguments as passed by libsystem_platform's __sigtramp).  Host
+      Linux signals are mapped to Darwin numbers with RT carriers for
+      EMT/SYS/ALRM/INFO so host SIGSYS (seccomp) and SIGALRM (watchdog) stay
+      reserved.  Delivery builds a Darwin siginfo/ucontext/mcontext frame on
+      the guest stack (or guest altstack with SA_ONSTACK), redirects the host
+      handler to the guest trampoline (handler, infostyle, sig, siginfo*,
+      ucontext*), and sigreturn restores the saved GPRs, rflags, rip/rsp,
+      mask and FP state.  SA_NODEFER, SA_RESETHAND, SA_ONSTACK, SA_RESTART
+      (interrupted wait4/read/write are retried at the syscall instruction)
+      and SA_SIGINFO infostyle are handled; synchronous faults still stop the
+      probe unless the guest installed a caught handler.
+    - Not implemented (return ENOSYS honestly): csops (169) and
+      csops_audittoken (170), so bash still prints its tolerated "Unable to
+      determine rootless status" warning; threads other than the main thread.
+      A guest open of `/dev/null` uses the host `/dev/null` because the Intel
+      root's /dev directory is empty (needed by the shell for background jobs).
 
 Options:
     --slide=<hex>     slide base for dyld (default 0x7ff600000000)

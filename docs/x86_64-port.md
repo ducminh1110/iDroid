@@ -760,6 +760,22 @@ notice.
    behind. `sigaction`, `sigaltstack`, `sigreturn` and `csops` still fail with ENOSYS; the shell
    tolerates it but prints that it cannot determine its rootless status. Still missing:
    threads, signals, real Mach IPC between processes, the move into `ikernel`.
+3at. **Native probe, eighth round: guest signals (audited).** The probe now answers
+   `sigaction`, `sigprocmask`, `sigpending`, `sigaltstack`, `kill`, `sigreturn`, `sigsuspend` and
+   `pthread_kill`/`pthread_sigmask` for the main thread. A Darwin signal is delivered by a host
+   handler that builds the Darwin signal frame (siginfo and ucontext in the layout the guest's
+   own trampoline reads) on the guest stack or the alternate stack and enters the trampoline the
+   guest registered; `sigreturn` restores the registers, the mask and the flags. Signal numbers
+   are mapped between Darwin and Linux and the set is the 32-bit Darwin mask. I applied the diff on a
+   clean copy on the x86 machine and ran: `trap "echo got" USR1; kill -USR1 $$; echo after` prints
+   `got` then `after`; `trap "echo bye" EXIT` prints `run` then `bye`; a background `sleep` with
+   `wait` prints `done`; `(exit 5); echo $?` prints `5`; `trap "echo int" INT; kill -INT $$` prints
+   `int` then `ok`; the same with TERM (a case I added) prints `t` then `ok2`. The self test,
+   the default `echo`, the six commands of step 3as and the ten passing programs of the battery
+   do not change, and no probe process was left behind. Still failing and printed by the shell:
+   `Unable to determine rootless status: Function not implemented` (`csops`, left unanswered
+   because the request has not been decoded). Not done: more than one thread, so
+   `pthread_kill` and `sigsuspend` work only for the main thread.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

@@ -602,8 +602,565 @@ static void ret_err(greg_t *g, int le) {
     g[REG_EFL] = (greg_t)((uint64_t)g[REG_EFL] | 1ULL);
 }
 
+/* ------------------------- Darwin guest signals ------------------------- */
+static void fatal_handler(int sig, siginfo_t *si, void *uctx);
+
+/* Darwin x86_64 signal numbers (1..31) mapped to host Linux carriers.  Host
+   SIGSYS is reserved for the probe's seccomp trampoline and host SIGALRM for
+   the probe's own watchdog, so Darwin EMT/SYS/INFO/ALRM use RT carriers. */
+static int d2l_sig(int ds) {
+    switch (ds) {
+        case 1: return 1;    /* HUP */
+        case 2: return 2;    /* INT */
+        case 3: return 3;    /* QUIT */
+        case 4: return 4;    /* ILL */
+        case 5: return 5;    /* TRAP */
+        case 6: return 6;    /* ABRT */
+        case 7: return 34;   /* EMT (RT carrier) */
+        case 8: return 8;    /* FPE */
+        case 9: return 9;    /* KILL */
+        case 10: return 7;   /* BUS */
+        case 11: return 11;  /* SEGV */
+        case 12: return 36;  /* SYS (RT carrier, avoid host SIGSYS) */
+        case 13: return 13;  /* PIPE */
+        case 14: return 35;  /* ALRM (RT carrier, avoid host watchdog ALRM) */
+        case 15: return 15;  /* TERM */
+        case 16: return 23;  /* URG */
+        case 17: return 19;  /* STOP */
+        case 18: return 20;  /* TSTP */
+        case 19: return 18;  /* CONT */
+        case 20: return 17;  /* CHLD */
+        case 21: return 21;  /* TTIN */
+        case 22: return 22;  /* TTOU */
+        case 23: return 29;  /* IO */
+        case 24: return 24;  /* XCPU */
+        case 25: return 25;  /* XFSZ */
+        case 26: return 26;  /* VTALRM */
+        case 27: return 27;  /* PROF */
+        case 28: return 28;  /* WINCH */
+        case 29: return 37;  /* INFO (RT carrier) */
+        case 30: return 10;  /* USR1 */
+        case 31: return 12;  /* USR2 */
+        default: return -1;
+    }
+}
+static int l2d_sig(int ls) {
+    switch (ls) {
+        case 10: return 30;  /* USR1 */
+        case 12: return 31;  /* USR2 */
+        case 7: return 10;   /* BUS */
+        case 17: return 20;  /* CHLD */
+        case 18: return 19;  /* CONT */
+        case 19: return 17;  /* STOP */
+        case 20: return 18;  /* TSTP */
+        case 23: return 16;  /* URG */
+        case 29: return 23;  /* IO */
+        case 34: return 7;   /* EMT */
+        case 35: return 14;  /* ALRM */
+        case 36: return 12;  /* SYS */
+        case 37: return 29;  /* INFO */
+        default:
+            if (ls >= 1 && ls <= 31 && ls != 14 && ls != 31) return ls;
+            return 0;
+    }
+}
+
+#define D_SA_ONSTACK   0x0001
+#define D_SA_RESTART   0x0002
+#define D_SA_RESETHAND 0x0004
+#define D_SA_NOCLDSTOP 0x0008
+#define D_SA_NODEFER   0x0010
+#define D_SA_NOCLDWAIT 0x0020
+#define D_SA_SIGINFO   0x0040
+#define D_SS_ONSTACK   0x0001
+#define D_SS_DISABLE   0x0004
+#define D_UNCATCHABLE  ((1u << (9 - 1)) | (1u << (17 - 1)))
+
+struct d_sigaction {
+    uint64_t handler;   /* 0 SIG_DFL, 1 SIG_IGN */
+    uint64_t tramp;
+    uint32_t mask;
+    uint32_t flags;
+};
+static struct d_sigaction g_actions[32];
+static uint32_t g_sigmask;
+static volatile uint32_t g_pending_bits;
+struct d_siginfo {
+    int32_t signo;
+    int32_t err;
+    int32_t code;
+    int32_t pid;
+    uint32_t uid;
+    int32_t status;
+    uint64_t addr;
+    uint64_t value;
+    int64_t band;
+    uint64_t pad[7];
+};
+static struct d_siginfo g_pend_si[32];
+static uint64_t g_alt_sp, g_alt_size;
+static int32_t g_alt_flags = D_SS_DISABLE;
+
+struct d_stack {
+    uint64_t ss_sp;
+    uint64_t ss_size;
+    int32_t ss_flags;
+    int32_t pad;
+};
+struct d_ucontext {
+    int32_t uc_onstack;
+    uint32_t uc_sigmask;
+    struct d_stack uc_stack;
+    uint64_t uc_link;
+    uint64_t uc_mcsize;
+    uint64_t uc_mcontext;
+};
+struct d_thread_state64 {
+    uint64_t rax, rbx, rcx, rdx, rdi, rsi, rbp, rsp;
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+    uint64_t rip, rflags, cs, fs, gs;
+};
+struct d_mcontext64 {
+    uint8_t es[0x10];
+    struct d_thread_state64 ss;
+    uint8_t fs[0x210];
+};
+struct d_sigframe {
+    struct d_siginfo si;          /* 0x000 */
+    uint8_t pad0[8];              /* 0x068 -> uc at 0x070 */
+    struct d_ucontext uc;         /* 0x070, size 0x38 */
+    struct d_mcontext64 mc;       /* 0x0a8 == uc + 0x38 */
+};
+_Static_assert(sizeof(struct d_siginfo) == 104, "siginfo size");
+_Static_assert(sizeof(struct d_ucontext) == 56, "ucontext size");
+_Static_assert(sizeof(struct d_mcontext64) == 0x2c8, "mcontext size");
+_Static_assert(__builtin_offsetof(struct d_sigframe, uc) == 0x70, "frame uc off");
+_Static_assert(__builtin_offsetof(struct d_sigframe, mc) == 0xa8, "frame mc off");
+_Static_assert(sizeof(struct d_sigframe) == 0x370, "frame size");
+
+static int range_ok(uint64_t addr, size_t len, int prot) {
+    if (!addr || len == 0 || addr + len < addr) return 0;
+    const struct range *r = find_range(addr);
+    if (!r || !(r->prot & prot) || addr + len > r->end) return 0;
+    return 1;
+}
+static int guest_rd(uint64_t addr, void *out, size_t len) {
+    if (!range_ok(addr, len, PROT_READ)) return 0;
+    memcpy(out, (const void *)(uintptr_t)addr, len);
+    return 1;
+}
+static int guest_wr(uint64_t addr, const void *in, size_t len) {
+    if (!range_ok(addr, len, PROT_WRITE)) return 0;
+    memcpy((void *)(uintptr_t)addr, in, len);
+    return 1;
+}
+static int guest_on_altstack(uint64_t sp) {
+    if (g_alt_flags & D_SS_DISABLE) return 0;
+    if (!g_alt_sp || !g_alt_size) return 0;
+    return sp >= g_alt_sp && sp < g_alt_sp + g_alt_size;
+}
+static void dmask_to_sigset(uint32_t dm, sigset_t *set) {
+    sigemptyset(set);
+    for (int ds = 1; ds <= 31; ds++) {
+        if (!(dm & (1u << (ds - 1)))) continue;
+        int ls = d2l_sig(ds);
+        if (ls > 0) sigaddset(set, ls);
+    }
+}
+static void uc_set_mask(ucontext_t *uc) {
+    sigset_t set;
+    dmask_to_sigset(g_sigmask, &set);
+    uc->uc_sigmask = set;
+}
+static void host_apply_mask_now(uint32_t dm) {
+    sigset_t set;
+    dmask_to_sigset(dm, &set);
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &set, NULL, (size_t)8);
+}
+static void host_sig_to_dsi(int dsig, const siginfo_t *si, struct d_siginfo *out) {
+    memset(out, 0, sizeof(*out));
+    out->signo = dsig;
+    if (si) {
+        out->err = si->si_errno ? darwin_errno(si->si_errno) : 0;
+        out->code = si->si_code;
+        out->pid = si->si_pid;
+        out->uid = si->si_uid;
+        out->status = si->si_status;
+        out->addr = (uint64_t)(uintptr_t)si->si_addr;
+    }
+}
+static void apply_guest_disposition(int dsig, const struct d_sigaction *act);
+static int deliver_guest_frame(ucontext_t *uc, greg_t *g, int dsig,
+                               const struct d_siginfo *si_in) {
+    struct d_sigaction act = g_actions[dsig];
+    if (act.handler <= 1 || !act.tramp) return 0;
+    if (act.flags & D_SA_RESETHAND) {
+        struct d_sigaction reset;
+        memset(&reset, 0, sizeof(reset));
+        g_actions[dsig] = reset;
+        apply_guest_disposition(dsig, &reset);
+    }
+    if (!range_ok(act.tramp, 1, PROT_READ)) {
+        glog("[S] signal %d trampoline 0x%llx not in guest range\n", dsig,
+             (unsigned long long)act.tramp);
+        return 0;
+    }
+    uint64_t orig_rsp = (uint64_t)g[REG_RSP];
+    uint64_t orig_rip = (uint64_t)g[REG_RIP];
+    int on_alt = guest_on_altstack(orig_rsp);
+    int use_alt = (act.flags & D_SA_ONSTACK) && !(g_alt_flags & D_SS_DISABLE) &&
+                  g_alt_sp && g_alt_size >= sizeof(struct d_sigframe) + 128 && !on_alt;
+    uint64_t frame_addr;
+    if (use_alt) {
+        frame_addr = (g_alt_sp + g_alt_size - sizeof(struct d_sigframe)) & ~15ULL;
+    } else {
+        if (orig_rsp < sizeof(struct d_sigframe) + 128) return 0;
+        frame_addr = (orig_rsp - 128 - sizeof(struct d_sigframe)) & ~15ULL;
+    }
+    if (!range_ok(frame_addr, sizeof(struct d_sigframe), PROT_READ | PROT_WRITE)) {
+        glog("[S] signal %d frame 0x%llx not writable guest memory\n", dsig,
+             (unsigned long long)frame_addr);
+        return 0;
+    }
+    uint64_t new_rsp = frame_addr - 8;
+    struct d_sigframe frame;
+    memset(&frame, 0, sizeof(frame));
+    if (si_in) frame.si = *si_in;
+    frame.si.signo = dsig;
+    uint32_t old_mask = g_sigmask;
+    frame.uc.uc_onstack = on_alt ? 1 : 0;
+    frame.uc.uc_sigmask = old_mask;
+    frame.uc.uc_stack.ss_sp = g_alt_sp;
+    frame.uc.uc_stack.ss_size = g_alt_size;
+    frame.uc.uc_stack.ss_flags = g_alt_flags | (on_alt ? D_SS_ONSTACK : 0);
+    frame.uc.uc_link = 0;
+    frame.uc.uc_mcsize = sizeof(struct d_mcontext64);
+    frame.uc.uc_mcontext = frame_addr + __builtin_offsetof(struct d_sigframe, mc);
+    struct d_thread_state64 *ts = &frame.mc.ss;
+    ts->rax = (uint64_t)g[REG_RAX]; ts->rbx = (uint64_t)g[REG_RBX];
+    ts->rcx = (uint64_t)g[REG_RCX]; ts->rdx = (uint64_t)g[REG_RDX];
+    ts->rdi = (uint64_t)g[REG_RDI]; ts->rsi = (uint64_t)g[REG_RSI];
+    ts->rbp = (uint64_t)g[REG_RBP]; ts->rsp = (uint64_t)g[REG_RSP];
+    ts->r8 = (uint64_t)g[REG_R8];   ts->r9 = (uint64_t)g[REG_R9];
+    ts->r10 = (uint64_t)g[REG_R10]; ts->r11 = (uint64_t)g[REG_R11];
+    ts->r12 = (uint64_t)g[REG_R12]; ts->r13 = (uint64_t)g[REG_R13];
+    ts->r14 = (uint64_t)g[REG_R14]; ts->r15 = (uint64_t)g[REG_R15];
+    ts->rip = orig_rip; ts->rflags = (uint64_t)g[REG_EFL];
+    ts->cs = 0x33; ts->fs = 0; ts->gs = 0;
+    if (si_in) memcpy(frame.mc.es + 0x08, &si_in->addr, 8);
+    const uint8_t *fp = (const uint8_t *)uc->uc_mcontext.fpregs;
+    if (fp) {
+        memcpy(frame.mc.fs + 0x08, fp + 0, 2);          /* fcw */
+        memcpy(frame.mc.fs + 0x0a, fp + 2, 2);          /* fsw */
+        frame.mc.fs[0x0c] = fp[4];                      /* ftw */
+        frame.mc.fs[0x0d] = fp[6];                      /* fop */
+        memcpy(frame.mc.fs + 0x20, fp + 24, 4);         /* mxcsr */
+        memcpy(frame.mc.fs + 0x24, fp + 28, 4);         /* mxcsr_mask */
+        memcpy(frame.mc.fs + 0x28, fp + 160, 256);      /* xmm0..15 */
+    }
+    if (!guest_wr(frame_addr, &frame, sizeof(frame))) return 0;
+    uint32_t new_mask = old_mask | act.mask;
+    if (!(act.flags & D_SA_NODEFER)) new_mask |= 1u << (dsig - 1);
+    new_mask &= ~D_UNCATCHABLE;
+    g_sigmask = new_mask;
+    uc_set_mask(uc);
+    uint64_t si_gaddr = frame_addr + __builtin_offsetof(struct d_sigframe, si);
+    uint64_t uc_addr = frame_addr + __builtin_offsetof(struct d_sigframe, uc);
+    g[REG_RDI] = (greg_t)act.handler;
+    g[REG_RSI] = (greg_t)((act.flags & D_SA_SIGINFO) ? 30 : 1);
+    g[REG_RDX] = (greg_t)dsig;
+    g[REG_RCX] = (greg_t)si_gaddr;
+    g[REG_R8] = (greg_t)uc_addr;
+    g[REG_R9] = 0;
+    g[REG_RSP] = (greg_t)new_rsp;
+    g[REG_RIP] = (greg_t)act.tramp;
+    g[REG_EFL] = (greg_t)((uint64_t)g[REG_EFL] & ~(1ULL << 10));
+    glog("[S] deliver dsig=%d handler=0x%llx tramp=0x%llx si=0x%llx uc=0x%llx alt=%d oldmask=0x%x newmask=0x%x from_rip=0x%llx from_rsp=0x%llx new_rsp=0x%llx\n",
+         dsig, (unsigned long long)act.handler, (unsigned long long)act.tramp,
+         (unsigned long long)si_gaddr, (unsigned long long)uc_addr, use_alt,
+         old_mask, new_mask, (unsigned long long)orig_rip,
+         (unsigned long long)orig_rsp, (unsigned long long)new_rsp);
+    return 1;
+}
+static void queue_signal(int dsig, const struct d_siginfo *si) {
+    if (dsig < 1 || dsig > 31) return;
+    if (si) g_pend_si[dsig] = *si;
+    __atomic_fetch_or(&g_pending_bits, 1u << (dsig - 1), __ATOMIC_RELEASE);
+}
+static void queue_self_signal(int dsig, int code) {
+    struct d_siginfo dsi;
+    memset(&dsi, 0, sizeof(dsi));
+    dsi.signo = dsig;
+    dsi.code = code;
+    dsi.pid = (int32_t)syscall(SYS_getpid);
+    dsi.uid = (uint32_t)syscall(SYS_getuid);
+    queue_signal(dsig, &dsi);
+}
+/* Forward declaration for the synchronous-fault replacement path. */
+static void reset_host_disposition(int lsig);
+static void guest_host_signal_handler(int sig, siginfo_t *si, void *v) {
+    ucontext_t *uc = (ucontext_t *)v;
+    greg_t *g = uc->uc_mcontext.gregs;
+    int dsig = l2d_sig(sig);
+    if (dsig <= 0) return;
+    int sync = (sig == SIGSEGV || sig == SIGILL || sig == SIGBUS ||
+                sig == SIGFPE || sig == SIGTRAP);
+    if (sync) {
+        struct d_sigaction act = g_actions[dsig];
+        if (act.handler > 1 && act.tramp) {
+            struct d_siginfo dsi;
+            host_sig_to_dsi(dsig, si, &dsi);
+            if (deliver_guest_frame(uc, g, dsig, &dsi)) return;
+        }
+        glog("[S] synchronous host signal %d (dsig %d) with no usable guest handler\n",
+             sig, dsig);
+        _exit(128 + (sig & 0x7f));
+    }
+    struct d_siginfo dsi;
+    host_sig_to_dsi(dsig, si, &dsi);
+    g_pend_si[dsig] = dsi;
+    __atomic_fetch_or(&g_pending_bits, 1u << (dsig - 1), __ATOMIC_RELEASE);
+}
+static void reset_host_disposition(int lsig) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sigemptyset(&sa.sa_mask);
+    if (lsig == SIGSEGV || lsig == SIGILL || lsig == SIGBUS || lsig == SIGFPE) {
+        sa.sa_sigaction = fatal_handler;
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    } else {
+        sa.sa_handler = SIG_DFL;
+    }
+    sigaction(lsig, &sa, NULL);
+}
+static void install_guest_host_handler(int lsig, const struct d_sigaction *act) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sigemptyset(&sa.sa_mask);
+    sa.sa_sigaction = guest_host_signal_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    if (act->flags & D_SA_NODEFER) sa.sa_flags |= SA_NODEFER;
+    if (lsig == SIGCHLD && (act->flags & D_SA_NOCLDSTOP)) sa.sa_flags |= SA_NOCLDSTOP;
+    if (sigaction(lsig, &sa, NULL) != 0)
+        glog("[S] host sigaction %d failed: %d\n", lsig, errno);
+}
+static void apply_guest_disposition(int dsig, const struct d_sigaction *act) {
+    int ls = d2l_sig(dsig);
+    if (ls <= 0) return;
+    int caught = (act->handler > 1 && act->tramp && range_ok(act->tramp, 1, PROT_READ));
+    if (dsig == 20) {
+        /* keep host SIGCHLD at SIG_DFL when not caught so Linux does not auto-reap */
+        if (caught) install_guest_host_handler(ls, act);
+        else reset_host_disposition(ls);
+        return;
+    }
+    if (caught) { install_guest_host_handler(ls, act); return; }
+    if (act->handler == 1 && ls != SIGKILL && ls != SIGSTOP) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = SIG_IGN;
+        sigemptyset(&sa.sa_mask);
+        sigaction(ls, &sa, NULL);
+    } else {
+        reset_host_disposition(ls);
+    }
+}
+static int try_deliver_pending(greg_t *g, ucontext_t *uc, int restart_ok,
+                               uint64_t orig_rip, uint64_t orig_rax) {
+    for (int n = 0; n < 32; n++) {
+        uint32_t bits = __atomic_load_n(&g_pending_bits, __ATOMIC_ACQUIRE);
+        uint32_t avail = bits & ~g_sigmask;
+        if (!avail) return 0;
+        int dsig = __builtin_ctz(avail) + 1;
+        struct d_sigaction act = g_actions[dsig];
+        if (act.handler <= 1) {
+            __atomic_fetch_and(&g_pending_bits, ~(1u << (dsig - 1)), __ATOMIC_ACQ_REL);
+            if (act.handler == 0 && dsig != 20 && dsig != 23 && dsig != 28 && dsig != 16 && dsig != 19) {
+                glog("[S] pending dsig=%d default action (no termination implemented)\n", dsig);
+            }
+            continue;
+        }
+        struct d_siginfo dsi = g_pend_si[dsig];
+        if (restart_ok && (act.flags & D_SA_RESTART) && orig_rip >= 2 &&
+            range_ok(orig_rip - 2, 2, PROT_READ)) {
+            const uint8_t *ip = (const uint8_t *)(uintptr_t)(orig_rip - 2);
+            if (ip[0] == 0x0f && ip[1] == 0x05) {
+                g[REG_RIP] = (greg_t)(orig_rip - 2);
+                g[REG_RAX] = (greg_t)orig_rax;
+                g[REG_EFL] = (greg_t)((uint64_t)g[REG_EFL] & ~1ULL);
+                glog("[S] SA_RESTART: will restart syscall at rip=0x%llx rax=0x%llx\n",
+                     (unsigned long long)(orig_rip - 2), (unsigned long long)orig_rax);
+            }
+        }
+        if (!deliver_guest_frame(uc, g, dsig, &dsi)) return 0;
+        __atomic_fetch_and(&g_pending_bits, ~(1u << (dsig - 1)), __ATOMIC_ACQ_REL);
+        return 1;
+    }
+    return 0;
+}
+static void do_guest_sigaction(greg_t *g, uint64_t dsig_w, uint64_t nsap, uint64_t osap) {
+    int dsig = (int)dsig_w;
+    if (dsig < 1 || dsig > 31) { ret_err(g, EINVAL); return; }
+    if (nsap && (dsig == 9 || dsig == 17)) { ret_err(g, EINVAL); return; }
+    if (osap && !range_ok(osap, 16, PROT_WRITE)) { ret_err(g, EFAULT); return; }
+    if (nsap && !range_ok(nsap, 24, PROT_READ)) { ret_err(g, EFAULT); return; }
+    struct d_sigaction newa;
+    memset(&newa, 0, sizeof(newa));
+    int has_new = 0;
+    if (nsap) {
+        uint8_t raw[24];
+        if (!guest_rd(nsap, raw, sizeof(raw))) { ret_err(g, EFAULT); return; }
+        memcpy(&newa.handler, raw + 0, 8);
+        memcpy(&newa.tramp, raw + 8, 8);
+        memcpy(&newa.mask, raw + 16, 4);
+        memcpy(&newa.flags, raw + 20, 4);
+        newa.mask &= ~D_UNCATCHABLE;
+        has_new = 1;
+    }
+    struct d_sigaction old = g_actions[dsig];
+    if (has_new) {
+        g_actions[dsig] = newa;
+        apply_guest_disposition(dsig, &newa);
+    }
+    if (osap) {
+        uint8_t raw[16];
+        memset(raw, 0, sizeof(raw));
+        memcpy(raw + 0, &old.handler, 8);
+        memcpy(raw + 8, &old.mask, 4);
+        memcpy(raw + 12, &old.flags, 4);
+        if (!guest_wr(osap, raw, sizeof(raw))) { ret_err(g, EFAULT); return; }
+    }
+    glog("[S] sigaction dsig=%d set=%d handler=0x%llx tramp=0x%llx mask=0x%x flags=0x%x old_handler=0x%llx\n",
+         dsig, has_new, (unsigned long long)(has_new ? newa.handler : old.handler),
+         (unsigned long long)(has_new ? newa.tramp : old.tramp),
+         has_new ? newa.mask : old.mask, has_new ? newa.flags : old.flags,
+         (unsigned long long)old.handler);
+    ret_ok(g, 0);
+}
+static void do_guest_sigprocmask(greg_t *g, ucontext_t *uc, uint64_t how,
+                                 uint64_t setp, uint64_t osetp) {
+    int h = (int)how;
+    if (h != 1 && h != 2 && h != 3) { ret_err(g, EINVAL); return; }
+    if (osetp && !range_ok(osetp, 4, PROT_WRITE)) { ret_err(g, EFAULT); return; }
+    if (setp && !range_ok(setp, 4, PROT_READ)) { ret_err(g, EFAULT); return; }
+    uint32_t old = g_sigmask;
+    if (osetp) { uint32_t tmp = old; if (!guest_wr(osetp, &tmp, 4)) { ret_err(g, EFAULT); return; } }
+    if (setp) {
+        uint32_t dm = 0;
+        if (!guest_rd(setp, &dm, 4)) { ret_err(g, EFAULT); return; }
+        dm &= ~D_UNCATCHABLE;
+        uint32_t next = old;
+        if (h == 1) next = old | dm;
+        else if (h == 2) next = old & ~dm;
+        else next = dm;
+        g_sigmask = next & ~D_UNCATCHABLE;
+        glog("[S] sigprocmask how=%d set=0x%x old=0x%x new=0x%x\n", h, dm, old, g_sigmask);
+    }
+    uc_set_mask(uc);
+    ret_ok(g, 0);
+}
+static void do_guest_sigaltstack(greg_t *g, uint64_t nssp, uint64_t ossp) {
+    uint64_t cur_rsp = (uint64_t)g[REG_RSP];
+    int on_alt = guest_on_altstack(cur_rsp);
+    if (ossp && !range_ok(ossp, 24, PROT_WRITE)) { ret_err(g, EFAULT); return; }
+    if (nssp && !range_ok(nssp, 24, PROT_READ)) { ret_err(g, EFAULT); return; }
+    if (ossp) {
+        struct d_stack old;
+        memset(&old, 0, sizeof(old));
+        old.ss_sp = g_alt_sp;
+        old.ss_size = g_alt_size;
+        old.ss_flags = g_alt_flags | (on_alt ? D_SS_ONSTACK : 0);
+        if (!guest_wr(ossp, &old, sizeof(old))) { ret_err(g, EFAULT); return; }
+    }
+    if (nssp) {
+        struct d_stack ns;
+        if (!guest_rd(nssp, &ns, sizeof(ns))) { ret_err(g, EFAULT); return; }
+        if (ns.ss_flags & ~D_SS_DISABLE) { ret_err(g, EINVAL); return; }
+        if (on_alt) { ret_err(g, EPERM); return; }
+        if (ns.ss_flags & D_SS_DISABLE) {
+            g_alt_sp = 0; g_alt_size = 0; g_alt_flags = D_SS_DISABLE;
+        } else {
+            if (ns.ss_size < 32768) { ret_err(g, ENOMEM); return; }
+            if (!range_ok(ns.ss_sp, 1, PROT_READ | PROT_WRITE)) { ret_err(g, EFAULT); return; }
+            g_alt_sp = ns.ss_sp;
+            g_alt_size = ns.ss_size;
+            g_alt_flags = 0;
+        }
+        glog("[S] sigaltstack set sp=0x%llx size=%llu flags=0x%x\n",
+             (unsigned long long)g_alt_sp, (unsigned long long)g_alt_size, g_alt_flags);
+    }
+    ret_ok(g, 0);
+}
+static int do_guest_sigreturn(greg_t *g, ucontext_t *uc, uint64_t uctx_addr,
+                              uint64_t infostyle, uint64_t a2) {
+    struct d_ucontext duc;
+    if (!uctx_addr || !guest_rd(uctx_addr, &duc, sizeof(duc))) {
+        glog("[S] sigreturn uctx=0x%llx unreadable style=%llu\n",
+             (unsigned long long)uctx_addr, (unsigned long long)infostyle);
+        ret_err(g, EFAULT);
+        return 0;
+    }
+    if (!duc.uc_mcontext || !range_ok(duc.uc_mcontext, sizeof(struct d_mcontext64), PROT_READ)) {
+        glog("[S] sigreturn uctx=0x%llx mcontext=0x%llx invalid\n",
+             (unsigned long long)uctx_addr, (unsigned long long)duc.uc_mcontext);
+        ret_err(g, EINVAL);
+        return 0;
+    }
+    struct d_mcontext64 mc;
+    if (!guest_rd(duc.uc_mcontext, &mc, sizeof(mc))) { ret_err(g, EFAULT); return 0; }
+    const struct d_thread_state64 *ts = &mc.ss;
+    g[REG_RAX] = (greg_t)ts->rax; g[REG_RBX] = (greg_t)ts->rbx;
+    g[REG_RCX] = (greg_t)ts->rcx; g[REG_RDX] = (greg_t)ts->rdx;
+    g[REG_RDI] = (greg_t)ts->rdi; g[REG_RSI] = (greg_t)ts->rsi;
+    g[REG_RBP] = (greg_t)ts->rbp; g[REG_RSP] = (greg_t)ts->rsp;
+    g[REG_R8] = (greg_t)ts->r8;   g[REG_R9] = (greg_t)ts->r9;
+    g[REG_R10] = (greg_t)ts->r10; g[REG_R11] = (greg_t)ts->r11;
+    g[REG_R12] = (greg_t)ts->r12; g[REG_R13] = (greg_t)ts->r13;
+    g[REG_R14] = (greg_t)ts->r14; g[REG_R15] = (greg_t)ts->r15;
+    g[REG_RIP] = (greg_t)ts->rip; g[REG_EFL] = (greg_t)ts->rflags;
+    g_sigmask = duc.uc_sigmask & ~D_UNCATCHABLE;
+    uc_set_mask(uc);
+    uint8_t *fp = (uint8_t *)uc->uc_mcontext.fpregs;
+    if (fp) {
+        memcpy(fp + 24, mc.fs + 0x20, 4);
+        memcpy(fp + 160, mc.fs + 0x28, 256);
+    }
+    glog("[S] sigreturn uctx=0x%llx mctx=0x%llx style=%llu a2=0x%llx rc=0x%llx rip=0x%llx rsp=0x%llx rax=0x%llx mask=0x%x\n",
+         (unsigned long long)uctx_addr, (unsigned long long)duc.uc_mcontext,
+         (unsigned long long)infostyle, (unsigned long long)a2,
+         (unsigned long long)ts->rcx, (unsigned long long)ts->rip,
+         (unsigned long long)ts->rsp, (unsigned long long)ts->rax, g_sigmask);
+    return 1;
+}
+static void do_guest_sigsuspend(greg_t *g, ucontext_t *uc, uint64_t maskval) {
+    uint32_t old = g_sigmask;
+    uint32_t temp = (uint32_t)maskval & ~D_UNCATCHABLE;
+    g_sigmask = temp;
+    uc_set_mask(uc);
+    host_apply_mask_now(temp);
+    while (!(__atomic_load_n(&g_pending_bits, __ATOMIC_ACQUIRE) & ~temp)) {
+        sigset_t set;
+        dmask_to_sigset(temp, &set);
+        syscall(SYS_rt_sigsuspend, &set, (size_t)8);
+    }
+    g_sigmask = old;
+    uc_set_mask(uc);
+    host_apply_mask_now(old);
+    glog("[S] sigsuspend mask=0x%x pending=0x%x -> EINTR\n", temp,
+         __atomic_load_n(&g_pending_bits, __ATOMIC_ACQUIRE));
+    ret_err(g, EINTR);
+}
+
 static int guest_open_at(greg_t *g, int dirfd, const char *path, uint64_t flags, uint64_t mode) {
     char full[1024];
+    if (!strcmp(path, "/dev/null")) {
+        int lf0 = open_flags_to_linux(flags);
+        long r0 = syscall(SYS_openat, AT_FDCWD, "/dev/null", lf0, (mode_t)mode);
+        glog("[G] open path=\"/dev/null\" (host /dev/null) -> %ld\n", r0);
+        if (r0 < 0) { ret_err(g, errno); return 0; }
+        ret_ok(g, (uint64_t)r0);
+        return 1;
+    }
     int rr = resolve_guest_at(dirfd, path, full, sizeof(full));
     if (rr == -2) {
         glog("[G] open path=\"%s\" REFUSED (escapes ROOT)\n", path);
@@ -912,6 +1469,9 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
     ucontext_t *uc = (ucontext_t *)uctx;
     greg_t *g = uc->uc_mcontext.gregs;
     uint64_t rax = (uint64_t)g[REG_RAX];
+    uint64_t orig_rip = (uint64_t)g[REG_RIP];
+    uint64_t orig_rax_saved = rax;
+    int restart_ok = 0;
     uint32_t r32 = (uint32_t)rax;
     uint32_t cls = r32 >> 24;
     uint32_t num = r32 & 0xFFFFFFU;
@@ -1207,6 +1767,70 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
         }
     } else if (cls == 2) {
         switch (num) {
+        case 0x25: { /* kill(pid, sig, posix) */
+            int32_t pid = (int32_t)a0;
+            int dsig = (int)a1;
+            if (dsig < 0 || dsig > 31) { ret_err(g, EINVAL); break; }
+            if (dsig == 0) {
+                long r = syscall(SYS_kill, (pid_t)pid, 0);
+                if (r < 0) ret_err(g, errno); else ret_ok(g, 0);
+                break;
+            }
+            int ls = d2l_sig(dsig);
+            if (ls <= 0) { ret_err(g, ENOSYS); break; }
+            if (pid == (int32_t)syscall(SYS_getpid)) {
+                queue_self_signal(dsig, 0);
+                glog("[S] kill self dsig=%d pid=%d -> queued\n", dsig, pid);
+                ret_ok(g, 0);
+            } else if (pid > 0) {
+                long r = syscall(SYS_kill, (pid_t)pid, ls);
+                glog("[S] kill pid=%d dsig=%d lsig=%d -> %ld\n", pid, dsig, ls, r);
+                if (r < 0) ret_err(g, errno); else ret_ok(g, 0);
+            } else {
+                glog("[S] kill pid=%d dsig=%d (non-positive pid) -> ENOSYS\n", pid, dsig);
+                ret_err(g, ENOSYS);
+            }
+            break;
+        }
+        case 0x2e: /* sigaction(sig, __sigaction *nsa, sigaction *osa) */
+            do_guest_sigaction(g, a0, a1, a2);
+            break;
+        case 0x30: /* sigprocmask(how, set*, oset*) */
+            do_guest_sigprocmask(g, uc, a0, a1, a2);
+            break;
+        case 0x34: { /* sigpending(set*) */
+            if (!range_ok(a0, 4, PROT_WRITE)) { ret_err(g, EFAULT); break; }
+            uint32_t pend = __atomic_load_n(&g_pending_bits, __ATOMIC_ACQUIRE) & g_sigmask;
+            if (!guest_wr(a0, &pend, 4)) { ret_err(g, EFAULT); break; }
+            ret_ok(g, 0);
+            break;
+        }
+        case 0x35: /* sigaltstack(nss, oss) */
+            do_guest_sigaltstack(g, a0, a1);
+            break;
+        case 0x6f: case 0x19a: /* sigsuspend / sigsuspend_nocancel(mask value) */
+            do_guest_sigsuspend(g, uc, a0);
+            break;
+        case 0xb8: { /* sigreturn(uctx*, infostyle, a2) */
+            int ok = do_guest_sigreturn(g, uc, a0, a1, a2);
+            if (!ok) { /* ret_err already set by helper */ }
+            break;
+        }
+        case 0x148: { /* __pthread_kill(thread, sig): single-threaded probe = main thread */
+            int dsig = (int)a1;
+            if (dsig < 0 || dsig > 31) { ret_err(g, EINVAL); break; }
+            if (dsig == 0) { ret_ok(g, 0); break; }
+            int ls = d2l_sig(dsig);
+            if (ls <= 0) { ret_err(g, ENOSYS); break; }
+            queue_self_signal(dsig, 0);
+            glog("[S] pthread_kill thread=0x%llx dsig=%d (main thread only) -> queued\n",
+                 (unsigned long long)a0, dsig);
+            ret_ok(g, 0);
+            break;
+        }
+        case 0x149: /* __pthread_sigmask(how, set*, oset*) */
+            do_guest_sigprocmask(g, uc, a0, a1, a2);
+            break;
         case 0x3b: { /* execve(path, argv, envp): re-exec the probe on the new guest program */
             char pbuf[256], full[1024];
             if (!safe_string(a0, pbuf, sizeof(pbuf))) { ret_err(g, EFAULT); break; }
@@ -1297,6 +1921,8 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
                 g_reporting = 0;
                 g_logfd = -1;
                 nlogs = 0;
+                g_pending_bits = 0;
+                memset(g_pend_si, 0, sizeof(g_pend_si));
                 syscall(SYS_alarm, 4);
                 g[REG_RAX] = (greg_t)self_pid;
                 g[REG_RDX] = 1;
@@ -1312,8 +1938,16 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
         case 7: { /* wait4(pid, status*, options, rusage*) */
             int wstatus = 0;
             long r = syscall(SYS_wait4, (pid_t)(int)a0, &wstatus, (int)a2, NULL);
-            if (r < 0) { ret_err(g, errno); break; }
-            if (a1) *(int32_t *)(uintptr_t)a1 = (int32_t)wstatus;
+            if (r < 0) { if (errno == EINTR) restart_ok = 1; ret_err(g, errno); break; }
+            int dwstatus = wstatus;
+            if ((wstatus & 0x7f) != 0 && (wstatus & 0x7f) != 0x7f) {
+                int ds = l2d_sig(wstatus & 0x7f);
+                if (ds > 0) dwstatus = (wstatus & ~0x7f) | (ds & 0x7f);
+            } else if ((wstatus & 0xff) == 0x7f) {
+                int ds = l2d_sig((wstatus >> 8) & 0xff);
+                if (ds > 0) dwstatus = (wstatus & ~0xff00) | ((ds & 0xff) << 8);
+            }
+            if (a1) *(int32_t *)(uintptr_t)a1 = (int32_t)dwstatus;
             if (a3) memset((void *)(uintptr_t)a3, 0, 144); /* Darwin rusage is 144 bytes */
             glog("[G] wait4 pid=%d opts=0x%llx -> %ld status=0x%x\n", (int)a0,
                  (unsigned long long)a2, r, (unsigned)wstatus);
@@ -1322,12 +1956,14 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
         }
         case 3: { /* read */
             long r = syscall(SYS_read, (int)a0, (void *)(uintptr_t)a1, (size_t)a2);
-            if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
+            if (r < 0) { if (errno == EINTR) restart_ok = 1; ret_err(g, errno); }
+            else ret_ok(g, (uint64_t)r);
             break;
         }
         case 4: case 0x18d: { /* write / write_nocancel */
             long r = syscall(SYS_write, (int)a0, (const void *)(uintptr_t)a1, (size_t)a2);
-            if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
+            if (r < 0) { if (errno == EINTR) restart_ok = 1; ret_err(g, errno); }
+            else ret_ok(g, (uint64_t)r);
             break;
         }
         case 5: case 0x18e: { /* open / open_nocancel */
@@ -1502,16 +2138,6 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
         case 0x5a: { /* dup2(from, to) */
             long r = syscall(SYS_dup2, (int)a0, (int)a1);
             if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
-            break;
-        }
-        case 0x30: { /* sigprocmask */
-            uint32_t dset = (uint32_t)a1, doset = 0;
-            uint64_t lset = dset;
-            long r = syscall(SYS_rt_sigprocmask, (int)a0,
-                             a1 ? &lset : NULL, a2 ? &doset : NULL, (size_t)8);
-            if (r < 0) { ret_err(g, errno); break; }
-            if (a2) *(uint32_t *)(uintptr_t)a2 = doset;
-            ret_ok(g, 0);
             break;
         }
         case 0x218: { /* shared_region_map_and_slide_2_np */
@@ -1907,6 +2533,10 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
         ret_err(g, ENOSYS);
     }
 
+    if (!selftest_mode) {
+        uc_set_mask(uc);
+        (void)try_deliver_pending(g, uc, restart_ok, orig_rip, orig_rax_saved);
+    }
     if (!selftest_mode && idx + 1 >= limit_n) {
         stop_reason = 1;
         siglongjmp(stop_jmp, 1);
