@@ -625,6 +625,26 @@ notice.
    Metal path of this project is built for the arm64 guest), what an Intel guest needs from a GPU
    device, and the cached libsystem_kernel versus the standalone copy. This is a different guest
    (26.6.2 Intel, not 27.2.1), so it complements the translated route and does not replace it.
+3ak. **Native probe: the Intel dyld runs on the host CPU and its system calls are trapped (audited).**
+   `x86/native-probe/` (new, own Makefile, not part of the ikernel build; a static non-PIE program
+   in plain C) is a first experiment for the native route of step 3aj. It maps the Intel `dyld`
+   from the macOS root at a slide base (`0x7ff600000000`, since its own base 0 is below
+   `vm.mmap_min_addr`), applies the chained rebases itself (1961 pointers, no binds; dyld also
+   calls its own fixup routine, so the double application is not understood yet), maps `/bin/echo`
+   at `0x100000000`, builds the kernel-style start stack from what dyld's start code reads, maps a
+   commpage with only the timebase fields at `+0x50` filled (without them dyld spun in
+   `mach_absolute_time`), installs a seccomp filter that traps every system call issued outside
+   the probe's own text, and jumps to dyld's entry. Findings: the kernel does deliver SIGSYS for
+   Darwin numbers such as `0x2000003` (above the Linux table size), with the full number in
+   `si_syscall` and in the saved `rax`, all six arguments including `r10` intact, and the saved
+   `rip` after the `syscall`; so the trap needs no ptrace. dyld then issued three calls:
+   `task_self_trap` (Mach `0x1c`), `mach_reply_port` (Mach `0x1a`) and `__thread_selfid` (BSD
+   `0x174`), all answered with the failure convention (carry set, `rax` 78), and died at
+   `dyld+0x2fe9`, `movq %gs:0x8,%rax` in its error path, because the thread base was still 0:
+   the call that sets it (machine `0x3000003`) comes only after `__thread_selfid` succeeds. I
+   rebuilt the patch on a clean copy on the x86 machine and reproduced the self-test and this
+   exact stop in both rebase modes. Not done: real answers for those calls, anything past the
+   first three, the shared cache, `echo`'s own run.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

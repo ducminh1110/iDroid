@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+native-probe
+============
+
+A small static x86_64 Linux program (no libraries beyond libc) that:
+
+Stage A: parses the Intel macOS dyld Mach-O (ROOT/usr/lib/dyld), maps its
+         LC_SEGMENT_64 segments read-only/private at a slide base
+         (default 0x7ff600000000) with MAP_FIXED_NOREPLACE, and walks the
+         LC_DYLD_CHAINED_FIXUPS chains.  By default it applies the rebase
+         pointers; pass --no-rebase to skip that (dyld itself also calls
+         fixupAllChainedFixups at startup).
+
+Stage B: maps ROOT/bin/echo at 0x100000000, maps a zero-filled commpage at
+         0x7fffffe00000, builds a Darwin kernel-style initial stack
+         (mach_header*, argc, argv, NULL, envp, NULL, apple, NULL), installs
+         a SIGSYS/SEGV/ILL/BUS handler on a sigaltstack, then installs a
+         seccomp BPF filter that TRAPs every syscall whose instruction
+         pointer is outside the probe's own [__executable_start, etext).
+
+Stage C: jumps to dyld's LC_UNIXTHREAD entry (0x4e50 + slide) and runs until
+         400 trapped syscalls, a fatal signal, or BSD exit(1).  It prints
+         the recorded calls, distinct (class, number, count) list, first 40
+         calls with arguments/guest path strings, and the stop reason.
+
+Build and run (from this directory):
+
+    make
+    ulimit -v 8000000
+    timeout -s KILL 60 ./native-probe \
+        /home/ubuntu/idroid-x86/firmware-root-intel/root/usr/lib/dyld \
+        /home/ubuntu/idroid-x86/firmware-root-intel/root/bin/echo
+
+Optional self-test of the seccomp SIGSYS plumbing (no guest):
+
+    timeout -s KILL 20 ./native-probe --selftest
+
+Options:
+    --slide=<hex>     slide base for dyld (default 0x7ff600000000)
+    --no-rebase       do not apply LC_DYLD_CHAINED_FIXUPS rebases in loader
+    --limit=<n>       stop after n trapped calls (default 400)

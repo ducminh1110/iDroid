@@ -1,0 +1,859 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+#ifndef SECCOMP_RET_TRAP
+#define SECCOMP_RET_TRAP 0x00030000U
+#endif
+#ifndef SECCOMP_RET_ALLOW
+#define SECCOMP_RET_ALLOW 0x7fff0000U
+#endif
+
+#define PAGE 4096ULL
+#define ROUNDUP(x, a) (((x) + ((a) - 1)) & ~((a) - 1))
+#define ROUNDDOWN(x, a) ((x) & ~((a) - 1))
+
+/* Darwin x86_64 Mach-O constants (format observed with llvm-objdump). */
+#define MH_MAGIC_64 0xfeedfacfU
+#define CPU_TYPE_X86_64 0x01000007U
+#define LC_SEGMENT_64 0x19U
+#define LC_UNIXTHREAD 0x5U
+#define LC_DYLD_INFO 0x22U
+#define LC_DYLD_INFO_ONLY 0x80000022U
+#define LC_DYLD_CHAINED_FIXUPS 0x80000034U
+
+#define MAX_SEGS 24
+#define MAX_RANGES 96
+#define MAXLOG 1024
+
+struct seg {
+    char name[17];
+    uint64_t vmaddr, vmsize, fileoff, filesize;
+    uint32_t maxprot, initprot;
+};
+
+struct image {
+    struct seg segs[MAX_SEGS];
+    int nsegs;
+    uint64_t entry;
+    int has_chained, has_dyld_info;
+    uint32_t chained_off, chained_size;
+    uint32_t filetype, ncmds;
+    uint64_t filesize;
+};
+
+struct range {
+    uint64_t start, end;
+    int prot;
+    char name[32];
+};
+static struct range ranges[MAX_RANGES];
+static int nranges;
+
+static void add_range(const char *name, uint64_t s, uint64_t e, int prot) {
+    if (nranges < MAX_RANGES) {
+        struct range *r = &ranges[nranges++];
+        snprintf(r->name, sizeof(r->name), "%s", name);
+        r->start = s; r->end = e; r->prot = prot;
+    }
+}
+
+static const struct range *find_range(uint64_t addr) {
+    for (int i = 0; i < nranges; i++)
+        if (addr >= ranges[i].start && addr < ranges[i].end) return &ranges[i];
+    return NULL;
+}
+
+static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint64_t rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+
+static int linux_prot(uint32_t mp) {
+    int p = 0;
+    if (mp & 1) p |= PROT_READ;
+    if (mp & 2) p |= PROT_WRITE;
+    if (mp & 4) p |= PROT_EXEC;
+    return p;
+}
+
+static void *xmmap(void *addr, size_t len, int prot, int flags, int fd, off_t off,
+                   const char *what) {
+    void *r = mmap(addr, len, prot, flags, fd, off);
+    if (r == MAP_FAILED) {
+        fprintf(stderr, "mmap %s addr=%p len=0x%zx prot=%d flags=0x%x off=0x%llx failed: %s (errno=%d)\n",
+                what, addr, len, prot, flags, (unsigned long long)off, strerror(errno), errno);
+        return MAP_FAILED;
+    }
+    if (r != addr) {
+        fprintf(stderr, "mmap %s requested %p got %p\n", what, addr, r);
+        munmap(r, len);
+        return MAP_FAILED;
+    }
+    return r;
+}
+
+static int parse_macho(const char *path, uint8_t **out_buf, size_t *out_len, struct image *img,
+                       int print) {
+    memset(img, 0, sizeof(*img));
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { fprintf(stderr, "open %s: %s\n", path, strerror(errno)); return -1; }
+    struct stat st;
+    if (fstat(fd, &st) != 0) { fprintf(stderr, "fstat %s: %s\n", path, strerror(errno)); close(fd); return -1; }
+    size_t len = (size_t)st.st_size;
+    uint8_t *buf = malloc(len);
+    if (!buf) { close(fd); return -1; }
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fd, buf + got, len - got);
+        if (n <= 0) { fprintf(stderr, "read %s failed at %zu: %s\n", path, got, strerror(errno)); free(buf); close(fd); return -1; }
+        got += (size_t)n;
+    }
+    close(fd);
+    img->filesize = len;
+    if (len < 32) { fprintf(stderr, "%s too small\n", path); free(buf); return -1; }
+    uint32_t magic = rd32(buf);
+    if (magic != MH_MAGIC_64) {
+        fprintf(stderr, "%s: bad magic 0x%x (want MH_MAGIC_64 0xfeedfacf)\n", path, magic);
+        free(buf); return -1;
+    }
+    uint32_t cputype = rd32(buf + 4);
+    img->filetype = rd32(buf + 12);
+    img->ncmds = rd32(buf + 16);
+    uint32_t sizeofcmds = rd32(buf + 20);
+    uint32_t flags = rd32(buf + 24);
+    if (cputype != CPU_TYPE_X86_64) fprintf(stderr, "%s: cputype=0x%x not x86_64\n", path, cputype);
+    if (print) {
+        printf("[A] %s: size=%zu magic=0x%08x cputype=0x%x filetype=%u ncmds=%u sizeofcmds=%u flags=0x%x\n",
+               path, len, magic, cputype, img->filetype, img->ncmds, sizeofcmds, flags);
+    }
+    uint64_t off = 32;
+    uint64_t endcmds = 32 + sizeofcmds;
+    if (endcmds > len) { fprintf(stderr, "load commands exceed file\n"); free(buf); return -1; }
+    for (uint32_t i = 0; i < img->ncmds && off + 8 <= endcmds; i++) {
+        uint32_t cmd = rd32(buf + off);
+        uint32_t cmdsize = rd32(buf + off + 4);
+        if (cmdsize < 8 || off + cmdsize > endcmds) {
+            fprintf(stderr, "bad load command %u cmd=0x%x size=%u at 0x%llx\n", i, cmd, cmdsize, (unsigned long long)off);
+            free(buf); return -1;
+        }
+        if (cmd == LC_SEGMENT_64 && cmdsize >= 72) {
+            struct seg *s = &img->segs[img->nsegs];
+            memcpy(s->name, buf + off + 8, 16); s->name[16] = 0;
+            s->vmaddr = rd64(buf + off + 24);
+            s->vmsize = rd64(buf + off + 32);
+            s->fileoff = rd64(buf + off + 40);
+            s->filesize = rd64(buf + off + 48);
+            s->maxprot = rd32(buf + off + 56);
+            s->initprot = rd32(buf + off + 60);
+            img->nsegs++;
+            if (print)
+                printf("[A]   LC_SEGMENT_64 %-16s vmaddr=0x%llx vmsize=0x%llx fileoff=0x%llx filesize=0x%llx maxprot=0x%x initprot=0x%x\n",
+                       s->name, (unsigned long long)s->vmaddr, (unsigned long long)s->vmsize,
+                       (unsigned long long)s->fileoff, (unsigned long long)s->filesize,
+                       s->maxprot, s->initprot);
+        } else if (cmd == LC_UNIXTHREAD && cmdsize >= 16) {
+            uint32_t flavor = rd32(buf + off + 8);
+            uint32_t count = rd32(buf + off + 12);
+            if (flavor == 4 && count >= 42 && cmdsize >= 16 + 21 * 8) {
+                img->entry = rd64(buf + off + 16 + 16 * 8); /* rip is register 16 */
+                if (print)
+                    printf("[A]   LC_UNIXTHREAD flavor=%u count=%u rip=0x%llx\n", flavor, count,
+                           (unsigned long long)img->entry);
+            } else if (print) {
+                printf("[A]   LC_UNIXTHREAD flavor=%u count=%u (not x86_THREAD_STATE64)\n", flavor, count);
+            }
+        } else if (cmd == LC_DYLD_CHAINED_FIXUPS && cmdsize >= 16) {
+            img->has_chained = 1;
+            img->chained_off = rd32(buf + off + 8);
+            img->chained_size = rd32(buf + off + 12);
+            if (print)
+                printf("[A]   LC_DYLD_CHAINED_FIXUPS dataoff=%u datasize=%u\n", img->chained_off, img->chained_size);
+        } else if ((cmd == LC_DYLD_INFO || cmd == LC_DYLD_INFO_ONLY) && cmdsize >= 48) {
+            img->has_dyld_info = 1;
+            if (print) printf("[A]   LC_DYLD_INFO(_ONLY) present cmd=0x%x\n", cmd);
+        } else if (print) {
+            printf("[A]   load command 0x%x cmdsize=%u\n", cmd, cmdsize);
+        }
+        off += cmdsize;
+    }
+    *out_buf = buf; *out_len = len;
+    return 0;
+}
+
+static int map_image_segments(const struct image *img, const uint8_t *buf, uint64_t slide,
+                              int fd_for_file, const char *path, const char *tag, int print) {
+    char rname[48];
+    for (int i = 0; i < img->nsegs; i++) {
+        const struct seg *s = &img->segs[i];
+        if (s->vmsize == 0) continue;
+        if (s->maxprot == 0 && s->initprot == 0 && s->filesize == 0) {
+            if (print) printf("[A]   skip %s %s (vmaddr=0x%llx vmsize=0x%llx, no-access zero page)\n",
+                              tag, s->name, (unsigned long long)s->vmaddr, (unsigned long long)s->vmsize);
+            continue;
+        }
+        int prot = linux_prot(s->initprot);
+        uint64_t va = slide + s->vmaddr;
+        if (s->filesize > 0) {
+            if (s->vmaddr % PAGE != 0 || s->fileoff % PAGE != 0) {
+                fprintf(stderr, "unhandled unaligned segment %s vmaddr=0x%llx fileoff=0x%llx\n",
+                        s->name, (unsigned long long)s->vmaddr, (unsigned long long)s->fileoff);
+                return -1;
+            }
+            size_t mlen = ROUNDUP(s->filesize, PAGE);
+            if (xmmap((void *)va, mlen, prot, MAP_PRIVATE | MAP_FIXED_NOREPLACE, fd_for_file,
+                      (off_t)s->fileoff, tag) == MAP_FAILED)
+                return -1;
+            if (print)
+                printf("[A]   mapped %s %s file-backed at 0x%llx len=0x%zx prot=%d (initprot=0x%x)\n",
+                       tag, s->name, (unsigned long long)va, mlen, prot, s->initprot);
+            snprintf(rname, sizeof(rname), "%s:%s", tag, s->name);
+            add_range(rname, va, va + mlen, prot);
+        }
+        uint64_t tail_start = ROUNDUP(s->vmaddr + s->filesize, PAGE);
+        uint64_t seg_end = ROUNDUP(s->vmaddr + s->vmsize, PAGE);
+        if (tail_start < seg_end) {
+            uint64_t tva = slide + tail_start;
+            size_t tlen = (size_t)(seg_end - tail_start);
+            if (xmmap((void *)tva, tlen, prot,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0, tag) == MAP_FAILED)
+                return -1;
+            if (print)
+                printf("[A]   mapped %s %s zero-fill at 0x%llx len=0x%zx prot=%d\n",
+                       tag, s->name, (unsigned long long)tva, tlen, prot);
+            snprintf(rname, sizeof(rname), "%s:%s(zero)", tag, s->name);
+            add_range(rname, tva, tva + tlen, prot);
+        }
+    }
+    (void)buf; (void)path;
+    return 0;
+}
+
+struct fixup_stats { uint64_t ptrs, binds, chains; int formats; };
+
+/* Global buffer of the dyld file for fixups parsing (kept simple). */
+static uint8_t *g_dyld_buf;
+static size_t g_dyld_len;
+
+static int apply_chained_fixups_buf(const struct image *img, uint64_t slide,
+                                    struct fixup_stats *st) {
+    memset(st, 0, sizeof(*st));
+    if (!img->has_chained) return 0;
+    if ((uint64_t)img->chained_off + img->chained_size > g_dyld_len) {
+        fprintf(stderr, "chained fixups range out of file\n");
+        return -1;
+    }
+    const uint8_t *b = g_dyld_buf + img->chained_off;
+    size_t bsz = img->chained_size;
+    if (bsz < 28) { fprintf(stderr, "chained fixups blob too small\n"); return -1; }
+    uint32_t ver = rd32(b + 0);
+    uint32_t starts_off = rd32(b + 4);
+    uint32_t imports_off = rd32(b + 8);
+    uint32_t symbols_off = rd32(b + 12);
+    uint32_t imports_count = rd32(b + 16);
+    uint32_t imports_format = rd32(b + 20);
+    uint32_t symbols_format = rd32(b + 24);
+    printf("[A] chained fixups header: version=%u starts_offset=%u imports_offset=%u symbols_offset=%u imports_count=%u imports_format=%u symbols_format=%u\n",
+           ver, starts_off, imports_off, symbols_off, imports_count, imports_format, symbols_format);
+    if (imports_count != 0) {
+        fprintf(stderr, "chained fixups has %u imports; bind resolution not implemented\n", imports_count);
+        return -1;
+    }
+    if (starts_off + 4 > bsz) { fprintf(stderr, "starts_offset bad\n"); return -1; }
+    const uint8_t *si = b + starts_off;
+    uint32_t seg_count = rd32(si);
+    if (seg_count > 64 || starts_off + 4 + seg_count * 4 > bsz) {
+        fprintf(stderr, "seg_count bad: %u\n", seg_count); return -1;
+    }
+    for (uint32_t s = 0; s < seg_count; s++) {
+        uint32_t info_off = rd32(si + 4 + s * 4);
+        if (info_off == 0) continue;
+        if (starts_off + info_off + 22 > bsz) { fprintf(stderr, "seg info offset bad\n"); return -1; }
+        const uint8_t *info = si + info_off;
+        uint32_t isize = rd32(info);
+        uint16_t page_size = (uint16_t)rd32(info + 4) & 0xffff; /* actually uint16 */
+        /* explicit uint16 reads */
+        memcpy(&page_size, info + 4, 2);
+        uint16_t pointer_format; memcpy(&pointer_format, info + 6, 2);
+        uint64_t segment_offset = rd64(info + 8);
+        uint32_t max_valid_pointer = rd32(info + 16);
+        uint16_t page_count; memcpy(&page_count, info + 20, 2);
+        (void)isize; (void)max_valid_pointer;
+        printf("[A]   fixups seg %u: size=%u page_size=%u pointer_format=%u segment_offset=0x%llx page_count=%u\n",
+               s, isize, page_size, pointer_format, (unsigned long long)segment_offset, page_count);
+        if (pointer_format != 6 && pointer_format != 2) {
+            fprintf(stderr, "unsupported chained pointer_format=%u\n", pointer_format);
+            return -1;
+        }
+        st->formats |= (1 << pointer_format);
+        if (page_size != 4096) {
+            fprintf(stderr, "unexpected page_size=%u\n", page_size);
+            return -1;
+        }
+        for (uint16_t pg = 0; pg < page_count; pg++) {
+            uint16_t ps;
+            memcpy(&ps, info + 22 + pg * 2, 2);
+            if (ps == 0xFFFF) continue;
+            if (ps & 0x8000) {
+                fprintf(stderr, "multi-leader chained page %u not implemented (0x%x)\n", pg, ps);
+                return -1;
+            }
+            uint64_t va = segment_offset + (uint64_t)pg * page_size + ps;
+            int steps = 0;
+            for (;;) {
+                if (++steps > 100000) { fprintf(stderr, "chain loop at 0x%llx\n", (unsigned long long)va); return -1; }
+                uint64_t *cell = (uint64_t *)(uintptr_t)(slide + va);
+                uint64_t raw = *cell;
+                uint64_t target = raw & 0xFFFFFFFFFULL;
+                uint64_t high8 = (raw >> 36) & 0xFF;
+                uint64_t next = (raw >> 51) & 0xFFF;
+                int bind = (int)((raw >> 63) & 1);
+                st->ptrs++;
+                if (bind) {
+                    st->binds++;
+                    fprintf(stderr, "unexpected bind pointer at 0x%llx raw=0x%llx\n",
+                            (unsigned long long)va, (unsigned long long)raw);
+                } else {
+                    uint64_t slid = slide + target;
+                    if (high8) slid |= (high8 << 56);
+                    *cell = slid;
+                }
+                if (next == 0) break;
+                va += next * 4;
+            }
+            st->chains++;
+        }
+    }
+    return 0;
+}
+
+/* ------------------------- signal / seccomp plumbing ------------------------- */
+
+struct trap_rec {
+    uint32_t cls, num;
+    uint64_t arg[6];
+    uint64_t rip;
+    uint64_t saved_rax;
+    int32_t syscall_nr;
+    uint32_t arch_val;
+};
+static struct trap_rec logs[MAXLOG];
+static volatile sig_atomic_t nlogs;
+static volatile sig_atomic_t limit_n = 400;
+static volatile sig_atomic_t selftest_mode;
+static sigjmp_buf stop_jmp;
+static volatile sig_atomic_t stop_reason; /* 1 limit, 2 exit, 3 signal */
+static volatile sig_atomic_t stop_sig;
+static volatile uint64_t exit_status;
+static volatile uint64_t fault_addr, fault_rip, fault_bytes;
+static volatile sig_atomic_t have_bytes;
+static char fault_map[64];
+static volatile uint64_t fault_off;
+
+static volatile uint64_t st_si_syscall, st_uc_rax, st_uc_rip, st_uc_efl, st_uc_rdi, st_uc_rsi, st_uc_rdx, st_uc_r10, st_uc_r8, st_uc_r9;
+static volatile uint64_t st_si_arch, st_nsys;
+static volatile uint64_t stub_addr;
+
+static long linux_arch_prctl(long code, long addr) {
+    long ret;
+    asm volatile("syscall" : "=a"(ret) : "a"(158L), "D"(code), "S"(addr)
+                 : "rcx", "r11", "memory");
+    return ret;
+}
+
+static void sys_handler(int sig, siginfo_t *si, void *uctx) {
+    (void)sig;
+    ucontext_t *uc = (ucontext_t *)uctx;
+    greg_t *g = uc->uc_mcontext.gregs;
+    uint64_t rax = (uint64_t)g[REG_RAX];
+    uint32_t r32 = (uint32_t)rax;
+    uint32_t cls = r32 >> 24;
+    uint32_t num = r32 & 0xFFFFFFU;
+    int idx = nlogs;
+    if (idx < MAXLOG) {
+        struct trap_rec *r = &logs[idx];
+        r->cls = cls; r->num = num;
+        r->arg[0] = (uint64_t)g[REG_RDI];
+        r->arg[1] = (uint64_t)g[REG_RSI];
+        r->arg[2] = (uint64_t)g[REG_RDX];
+        r->arg[3] = (uint64_t)g[REG_R10];
+        r->arg[4] = (uint64_t)g[REG_R8];
+        r->arg[5] = (uint64_t)g[REG_R9];
+        r->rip = (uint64_t)g[REG_RIP];
+        r->saved_rax = rax;
+#ifdef si_syscall
+        r->syscall_nr = (int32_t)si->si_syscall;
+        r->arch_val = (uint32_t)si->si_arch;
+#else
+        r->syscall_nr = -999; r->arch_val = 0;
+#endif
+    }
+    nlogs = idx + 1;
+    if (selftest_mode) {
+        st_si_syscall = (uint64_t)(int64_t)si->si_syscall;
+        st_si_arch = (uint32_t)si->si_arch;
+        st_uc_rax = rax; st_uc_rip = (uint64_t)g[REG_RIP];
+        st_uc_efl = (uint64_t)g[REG_EFL];
+        st_uc_rdi = (uint64_t)g[REG_RDI]; st_uc_rsi = (uint64_t)g[REG_RSI];
+        st_uc_rdx = (uint64_t)g[REG_RDX]; st_uc_r10 = (uint64_t)g[REG_R10];
+        st_uc_r8 = (uint64_t)g[REG_R8]; st_uc_r9 = (uint64_t)g[REG_R9];
+        st_nsys = (uint64_t)nlogs;
+    }
+    if (cls == 3 && num == 3) {
+        long r = linux_arch_prctl(0x1001 /* ARCH_SET_GS */, (long)g[REG_RDI]);
+        if (r == 0) {
+            g[REG_RAX] = 0;
+            g[REG_EFL] = (greg_t)((uint64_t)g[REG_EFL] & ~1ULL);
+        } else {
+            g[REG_RAX] = (greg_t)(-r);
+            g[REG_EFL] = (greg_t)((uint64_t)g[REG_EFL] | 1ULL);
+        }
+        return;
+    }
+    if (cls == 2 && num == 1) { /* BSD exit */
+        exit_status = (uint64_t)g[REG_RDI];
+        stop_reason = 2;
+        siglongjmp(stop_jmp, 2);
+    }
+    /* Darwin failure convention: CF=1, rax=ENOSYS(78). */
+    g[REG_RAX] = 78;
+    g[REG_EFL] = (greg_t)((uint64_t)g[REG_EFL] | 1ULL);
+    if (!selftest_mode && idx + 1 >= limit_n) {
+        stop_reason = 1;
+        siglongjmp(stop_jmp, 1);
+    }
+}
+
+static void fatal_handler(int sig, siginfo_t *si, void *uctx) {
+    ucontext_t *uc = (ucontext_t *)uctx;
+    uint64_t rip = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
+    stop_sig = sig;
+    fault_addr = (uint64_t)(uintptr_t)si->si_addr;
+    fault_rip = rip;
+    const struct range *r = find_range(rip);
+    if (r) {
+        snprintf(fault_map, sizeof(fault_map), "%s", r->name);
+        fault_off = rip - r->start;
+        if ((r->prot & PROT_READ) && rip + 8 <= r->end) {
+            uint64_t v;
+            memcpy(&v, (const void *)(uintptr_t)rip, 8);
+            fault_bytes = v;
+            have_bytes = 1;
+        }
+    } else {
+        snprintf(fault_map, sizeof(fault_map), "<unmapped>");
+        fault_off = 0;
+    }
+    stop_reason = 3;
+    siglongjmp(stop_jmp, 3);
+}
+
+static void alarm_handler(int sig) {
+    (void)sig;
+    stop_reason = 4;
+    siglongjmp(stop_jmp, 4);
+}
+
+static char altstack[65536] __attribute__((aligned(16)));
+
+static void install_handlers(void) {
+    stack_t ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_sp = altstack; ss.ss_size = sizeof(altstack); ss.ss_flags = 0;
+    if (sigaltstack(&ss, NULL) != 0) {
+        fprintf(stderr, "sigaltstack: %s\n", strerror(errno)); exit(1);
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = sys_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    if (sigaction(SIGSYS, &sa, NULL) != 0) {
+        fprintf(stderr, "sigaction SIGSYS: %s\n", strerror(errno)); exit(1);
+    }
+    struct sigaction fa;
+    memset(&fa, 0, sizeof(fa));
+    fa.sa_sigaction = fatal_handler;
+    sigemptyset(&fa.sa_mask);
+    fa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    if (sigaction(SIGSEGV, &fa, NULL) != 0 ||
+        sigaction(SIGILL, &fa, NULL) != 0 ||
+        sigaction(SIGBUS, &fa, NULL) != 0) {
+        fprintf(stderr, "sigaction fatal: %s\n", strerror(errno)); exit(1);
+    }
+    struct sigaction aa;
+    memset(&aa, 0, sizeof(aa));
+    aa.sa_handler = alarm_handler;
+    sigemptyset(&aa.sa_mask);
+    aa.sa_flags = SA_ONSTACK;
+    sigaction(SIGALRM, &aa, NULL);
+}
+
+extern char __executable_start[];
+extern char etext[];
+
+static int install_seccomp(uint64_t range_start, uint64_t range_end) {
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        fprintf(stderr, "prctl(PR_SET_NO_NEW_PRIVS): %s\n", strerror(errno)); return -1;
+    }
+    uint32_t lo_start = (uint32_t)range_start;
+    uint32_t lo_end = (uint32_t)range_end;
+    struct sock_filter f[] = {
+        { BPF_LD | BPF_W | BPF_ABS, 0, 0, (uint32_t)offsetof(struct seccomp_data, instruction_pointer) + 4 },
+        { BPF_JMP | BPF_JEQ | BPF_K, 0, 4, 0 }, /* ip high != 0 -> trap(6) */
+        { BPF_LD | BPF_W | BPF_ABS, 0, 0, (uint32_t)offsetof(struct seccomp_data, instruction_pointer) },
+        { BPF_JMP | BPF_JGE | BPF_K, 0, 2, lo_start }, /* ip < start -> trap(6) */
+        { BPF_JMP | BPF_JGE | BPF_K, 1, 0, lo_end },   /* ip >= end -> trap(6) */
+        { BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW },
+        { BPF_RET | BPF_K, 0, 0, SECCOMP_RET_TRAP },
+    };
+    struct sock_fprog prog = { .len = (unsigned short)(sizeof(f) / sizeof(f[0])), .filter = f };
+    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) {
+        fprintf(stderr, "prctl(PR_SET_SECCOMP): %s\n", strerror(errno)); return -1;
+    }
+    printf("[B] seccomp installed: ALLOW ip in [0x%llx,0x%llx), TRAP otherwise; filter len=%u\n",
+           (unsigned long long)range_start, (unsigned long long)range_end, prog.len);
+    return 0;
+}
+
+/* --------------------------- guest entry / helpers --------------------------- */
+
+volatile uint64_t g_guest_entry, g_guest_sp;
+
+__attribute__((noreturn)) static void enter_guest(void) {
+    asm volatile(
+        "mov g_guest_sp(%%rip), %%rsp\n\t"
+        "xor %%rax, %%rax\n\t"
+        "xor %%rbx, %%rbx\n\t"
+        "xor %%rcx, %%rcx\n\t"
+        "xor %%rdx, %%rdx\n\t"
+        "xor %%rsi, %%rsi\n\t"
+        "xor %%rdi, %%rdi\n\t"
+        "xor %%rbp, %%rbp\n\t"
+        "xor %%r8, %%r8\n\t"
+        "xor %%r9, %%r9\n\t"
+        "xor %%r10, %%r10\n\t"
+        "xor %%r12, %%r12\n\t"
+        "xor %%r13, %%r13\n\t"
+        "xor %%r14, %%r14\n\t"
+        "xor %%r15, %%r15\n\t"
+        "mov g_guest_entry(%%rip), %%r11\n\t"
+        "jmp *%%r11\n\t"
+        ::: "memory");
+    __builtin_unreachable();
+}
+
+static int safe_string(uint64_t ptr, char *out, size_t outsz) {
+    if (ptr == 0) return 0;
+    const struct range *r = find_range(ptr);
+    if (!r || !(r->prot & PROT_READ)) return 0;
+    const char *p = (const char *)(uintptr_t)ptr;
+    size_t maxlen = (size_t)(r->end - ptr);
+    if (maxlen > 200) maxlen = 200;
+    if (maxlen > outsz - 1) maxlen = outsz - 1;
+    size_t i;
+    for (i = 0; i < maxlen; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c == 0) break;
+        if (c < 0x20 || c > 0x7e) return 0;
+        out[i] = (char)c;
+    }
+    if (i == 0 || i == maxlen) return 0;
+    out[i] = 0;
+    return 1;
+}
+
+static int make_stack(uint64_t main_header, char **argv, int argc, char **envp, int nenv,
+                      char **apple, int napple, uint64_t *out_sp) {
+    size_t stacksz = 1 << 20;
+    uint8_t *stack = mmap(NULL, stacksz, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stack == MAP_FAILED) {
+        fprintf(stderr, "mmap stack: %s\n", strerror(errno)); return -1;
+    }
+    add_range("stack", (uint64_t)(uintptr_t)stack, (uint64_t)(uintptr_t)(stack + stacksz),
+              PROT_READ | PROT_WRITE);
+    uint64_t top = (uint64_t)(uintptr_t)(stack + stacksz);
+    uint64_t cur = top;
+    uint64_t a_ptrs[8], e_ptrs[8], ap_ptrs[8];
+    if (argc > 8) argc = 8;
+    if (nenv > 8) nenv = 8;
+    if (napple > 8) napple = 8;
+    for (int i = napple - 1; i >= 0; i--) {
+        size_t l = strlen(apple[i]) + 1;
+        cur -= l; memcpy((void *)(uintptr_t)cur, apple[i], l); ap_ptrs[i] = cur;
+    }
+    for (int i = nenv - 1; i >= 0; i--) {
+        size_t l = strlen(envp[i]) + 1;
+        cur -= l; memcpy((void *)(uintptr_t)cur, envp[i], l); e_ptrs[i] = cur;
+    }
+    for (int i = argc - 1; i >= 0; i--) {
+        size_t l = strlen(argv[i]) + 1;
+        cur -= l; memcpy((void *)(uintptr_t)cur, argv[i], l); a_ptrs[i] = cur;
+    }
+    uint64_t nwords = 1 + 1 + (uint64_t)argc + 1 + (uint64_t)nenv + 1 + (uint64_t)napple + 1;
+    uint64_t sp = ROUNDDOWN(cur - 64 - nwords * 8, 16);
+    uint64_t *w = (uint64_t *)(uintptr_t)sp;
+    int k = 0;
+    w[k++] = main_header;
+    w[k++] = (uint64_t)argc;
+    for (int i = 0; i < argc; i++) w[k++] = a_ptrs[i];
+    w[k++] = 0;
+    for (int i = 0; i < nenv; i++) w[k++] = e_ptrs[i];
+    w[k++] = 0;
+    for (int i = 0; i < napple; i++) w[k++] = ap_ptrs[i];
+    w[k++] = 0;
+    *out_sp = sp;
+    printf("[B] stack: rsp=0x%llx mach_header=0x%llx argc=%d argv0=%s envp_n=%d apple0=%s (sp+%d words, strings at 0x%llx)\n",
+           (unsigned long long)sp, (unsigned long long)main_header, argc, argv[0], nenv,
+           napple ? apple[0] : "(none)", k, (unsigned long long)cur);
+    return 0;
+}
+
+static void print_results(void) {
+    printf("\n==== STAGE C RESULTS ====\n");
+    printf("trapped calls recorded: %d\n", (int)nlogs);
+    if (stop_reason == 1) {
+        printf("STOP REASON: limit (%d trapped system calls reached)\n", (int)limit_n);
+    } else if (stop_reason == 2) {
+        printf("STOP REASON: guest exit through BSD syscall 1 (exit), status=%llu\n",
+               (unsigned long long)exit_status);
+    } else if (stop_reason == 4) {
+        printf("STOP REASON: timeout alarm (guest did not stop)\n");
+    } else if (stop_reason == 3) {
+        const char *sn = stop_sig == SIGSEGV ? "SIGSEGV" : stop_sig == SIGILL ? "SIGILL" :
+                         stop_sig == SIGBUS ? "SIGBUS" : "?";
+        printf("STOP REASON: fatal signal %d (%s) si_addr=0x%llx rip=0x%llx mapping=%s+0x%llx\n",
+               (int)stop_sig, sn, (unsigned long long)fault_addr, (unsigned long long)fault_rip,
+               fault_map, (unsigned long long)fault_off);
+        if (have_bytes)
+            printf("bytes at rip (8): %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                   (unsigned)(fault_bytes & 0xff), (unsigned)((fault_bytes >> 8) & 0xff),
+                   (unsigned)((fault_bytes >> 16) & 0xff), (unsigned)((fault_bytes >> 24) & 0xff),
+                   (unsigned)((fault_bytes >> 32) & 0xff), (unsigned)((fault_bytes >> 40) & 0xff),
+                   (unsigned)((fault_bytes >> 48) & 0xff), (unsigned)((fault_bytes >> 56) & 0xff));
+        else
+            printf("bytes at rip: not read (rip outside readable mapped range)\n");
+    } else {
+        printf("STOP REASON: none\n");
+    }
+
+    /* Distinct (class, number, count) in first-appearance order. */
+    struct { uint32_t cls, num; uint64_t count; } dist[512];
+    int ndist = 0;
+    int n = nlogs < MAXLOG ? nlogs : MAXLOG;
+    for (int i = 0; i < n; i++) {
+        int found = -1;
+        for (int j = 0; j < ndist; j++)
+            if (dist[j].cls == logs[i].cls && dist[j].num == logs[i].num) { found = j; break; }
+        if (found < 0) {
+            if (ndist < 512) {
+                dist[ndist].cls = logs[i].cls; dist[ndist].num = logs[i].num; dist[ndist].count = 1;
+                ndist++;
+            }
+        } else dist[found].count++;
+    }
+    printf("\nDistinct (class, number, count) in order of first appearance:\n");
+    for (int j = 0; j < ndist; j++) {
+        printf("  class=0x%02x number=0x%x (%u) count=%llu\n", dist[j].cls, dist[j].num,
+               dist[j].num, (unsigned long long)dist[j].count);
+    }
+
+    printf("\nFirst 40 calls in order (class number args[0..5], guest strings at pointer args):\n");
+    for (int i = 0; i < n && i < 40; i++) {
+        struct trap_rec *r = &logs[i];
+        printf("#%02d class=0x%02x number=0x%x args=[0x%llx,0x%llx,0x%llx,0x%llx,0x%llx,0x%llx]",
+               i, r->cls, r->num,
+               (unsigned long long)r->arg[0], (unsigned long long)r->arg[1],
+               (unsigned long long)r->arg[2], (unsigned long long)r->arg[3],
+               (unsigned long long)r->arg[4], (unsigned long long)r->arg[5]);
+        for (int a = 0; a < 6; a++) {
+            char sbuf[256];
+            if (safe_string(r->arg[a], sbuf, sizeof(sbuf)))
+                printf(" arg%d=\"%s\"", a, sbuf);
+        }
+        if (i == 0)
+            printf(" [saved_rax=0x%llx si_syscall=0x%x rip=0x%llx]",
+                   (unsigned long long)r->saved_rax, (unsigned)r->syscall_nr,
+                   (unsigned long long)r->rip);
+        printf("\n");
+    }
+}
+
+static int selftest(void) {
+    selftest_mode = 1;
+    install_handlers();
+    uint64_t probe_lo = (uint64_t)(uintptr_t)__executable_start;
+    uint64_t probe_hi = (uint64_t)(uintptr_t)etext;
+    if (install_seccomp(probe_lo, probe_hi) != 0) return 1;
+    uint8_t *stub = mmap(NULL, PAGE, PROT_READ | PROT_WRITE | PROT_EXEC,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stub == MAP_FAILED) { fprintf(stderr, "mmap stub: %s\n", strerror(errno)); return 1; }
+    stub_addr = (uint64_t)(uintptr_t)stub;
+    /* mov eax,0x2000003; mov edi,..; mov esi,..; mov edx,..; mov r10d,..; mov r8d,..; mov r9d,..; syscall; ret */
+    static const uint8_t code[] = {
+        0xb8, 0x03, 0x00, 0x00, 0x02,
+        0xbf, 0x44, 0x33, 0x22, 0x11,
+        0xbe, 0x88, 0x77, 0x66, 0x55,
+        0xba, 0xcc, 0xbb, 0xaa, 0x99,
+        0x41, 0xba, 0x00, 0xff, 0xee, 0xdd,
+        0x41, 0xb8, 0x78, 0x56, 0x34, 0x12,
+        0x41, 0xb9, 0xf0, 0xde, 0xbc, 0x9a,
+        0x0f, 0x05,
+        0xc3
+    };
+    memcpy(stub, code, sizeof(code));
+    uint64_t ret_rax = 0, ret_flags = 0;
+    /* call via r12; save rax and flags */
+    asm volatile(
+        "mov %[fp], %%r12\n\t"
+        "call *%%r12\n\t"
+        "mov %%rax, %[ra]\n\t"
+        "pushfq\n\t"
+        "pop %%rax\n\t"
+        "mov %%rax, %[fl]\n\t"
+        : [ra] "=m"(ret_rax), [fl] "=m"(ret_flags)
+        : [fp] "r"(stub_addr)
+        : "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "memory");
+    printf("[B-selftest] stub at 0x%llx (outside probe [0x%llx,0x%llx)); code bytes: b8 03 00 00 02 ... 0f 05 c3\n",
+           (unsigned long long)stub_addr, (unsigned long long)probe_lo, (unsigned long long)probe_hi);
+    printf("[B-selftest] SIGSYS handler invocations=%llu\n", (unsigned long long)st_nsys);
+    if (st_nsys) {
+        printf("[B-selftest] si_syscall=0x%llx si_arch=0x%llx\n",
+               (unsigned long long)st_si_syscall, (unsigned long long)st_si_arch);
+        printf("[B-selftest] ucontext: rip=0x%llx (stub+0x%llx) rax=0x%llx efl=0x%llx\n",
+               (unsigned long long)st_uc_rip,
+               (unsigned long long)(st_uc_rip - stub_addr),
+               (unsigned long long)st_uc_rax, (unsigned long long)st_uc_efl);
+        printf("[B-selftest] ucontext args: rdi=0x%llx rsi=0x%llx rdx=0x%llx r10=0x%llx r8=0x%llx r9=0x%llx\n",
+               (unsigned long long)st_uc_rdi, (unsigned long long)st_uc_rsi,
+               (unsigned long long)st_uc_rdx, (unsigned long long)st_uc_r10,
+               (unsigned long long)st_uc_r8, (unsigned long long)st_uc_r9);
+    }
+    printf("[B-selftest] returned to probe: rax=0x%llx CF=%llu\n",
+           (unsigned long long)ret_rax, (unsigned long long)(ret_flags & 1));
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    uint64_t dyld_slide = 0x7ff600000000ULL;
+    int apply_rebase = 1;
+    const char *dyld_path = NULL, *echo_path = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--selftest")) return selftest();
+        else if (!strncmp(argv[i], "--slide=", 8)) dyld_slide = strtoull(argv[i] + 8, NULL, 0);
+        else if (!strcmp(argv[i], "--no-rebase")) apply_rebase = 0;
+        else if (!strncmp(argv[i], "--limit=", 8)) limit_n = (int)strtol(argv[i] + 8, NULL, 0);
+        else if (!dyld_path) dyld_path = argv[i];
+        else if (!echo_path) echo_path = argv[i];
+    }
+    if (!dyld_path || !echo_path) {
+        fprintf(stderr, "usage: %s <ROOT/usr/lib/dyld> <ROOT/bin/echo> [--slide=0x...] [--no-rebase] [--limit=N]\n", argv[0]);
+        fprintf(stderr, "       %s --selftest\n", argv[0]);
+        return 2;
+    }
+    uint8_t *dbuf = NULL; size_t dlen = 0;
+    struct image dyld, echo;
+    if (parse_macho(dyld_path, &dbuf, &dlen, &dyld, 1) != 0) return 1;
+    g_dyld_buf = dbuf; g_dyld_len = dlen;
+    printf("[A] slide base=0x%llx entry=0x%llx\n",
+           (unsigned long long)dyld_slide, (unsigned long long)(dyld_slide + dyld.entry));
+    if (!dyld.has_chained)
+        printf("[A] no LC_DYLD_CHAINED_FIXUPS; has LC_DYLD_INFO=%d\n", dyld.has_dyld_info);
+    int dfd = open(dyld_path, O_RDONLY);
+    if (dfd < 0) { fprintf(stderr, "open dyld for mmap: %s\n", strerror(errno)); return 1; }
+    if (map_image_segments(&dyld, dbuf, dyld_slide, dfd, dyld_path, "dyld", 1) != 0) return 1;
+    close(dfd);
+    if (dyld.has_chained) {
+        if (apply_rebase) {
+            struct fixup_stats st;
+            if (apply_chained_fixups_buf(&dyld, dyld_slide, &st) != 0) {
+                fprintf(stderr, "[A] chained fixup application FAILED\n");
+                return 1;
+            }
+            printf("[A] APPLIED chained fixups: pointers=%llu binds=%llu chains=%llu formats_mask=0x%x\n",
+                   (unsigned long long)st.ptrs, (unsigned long long)st.binds,
+                   (unsigned long long)st.chains, st.formats);
+        } else {
+            printf("[A] SKIPPED loader fixup application (--no-rebase); LC_DYLD_CHAINED_FIXUPS left for dyld\n");
+        }
+    } else {
+        printf("[A] no fixups present\n");
+    }
+    free(dbuf); g_dyld_buf = NULL; dbuf = NULL;
+
+    /* Map main executable at 0x100000000 (+ slide 0); kernel maps segments only,
+       dyld performs the executable's own fixups/binds. */
+    uint8_t *ebuf = NULL; size_t elen = 0;
+    if (parse_macho(echo_path, &ebuf, &elen, &echo, 1) != 0) return 1;
+    uint64_t echo_base = 0x100000000ULL;
+    int efd = open(echo_path, O_RDONLY);
+    if (efd < 0) { fprintf(stderr, "open echo for mmap: %s\n", strerror(errno)); return 1; }
+    printf("[B] mapping main executable %s at 0x%llx (preferred vmaddr 0x100000000, slide 0)\n",
+           echo_path, (unsigned long long)echo_base);
+    if (map_image_segments(&echo, ebuf, 0, efd, echo_path, "echo", 1) != 0) return 1;
+    close(efd);
+    free(ebuf);
+
+    /* Commpage: zero-filled anonymous page at 0x7fffffe00000. */
+    void *cp = xmmap((void *)0x7fffffe00000ULL, PAGE, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0, "commpage");
+    if (cp == MAP_FAILED) return 1;
+    add_range("commpage", 0x7fffffe00000ULL, 0x7fffffe00000ULL + PAGE, PROT_READ | PROT_WRITE);
+    /* Justified by dyld _mach_absolute_time (0x2803-0x284b): it spins while
+       *(uint32*)(0x7fffffe00050+0x18)==0, then uses +0 (u64), +8 (u32 mult),
+       +0xc (u32 shift), +0x10 (u64 addend).  Set generation=1, mult=1, shift=0. */
+    uint8_t *cpb = (uint8_t *)cp;
+    *(uint64_t *)(cpb + 0x50) = 0;
+    *(uint32_t *)(cpb + 0x58) = 1;
+    *(uint32_t *)(cpb + 0x5c) = 0;
+    *(uint64_t *)(cpb + 0x60) = 0;
+    *(uint32_t *)(cpb + 0x68) = 1;
+    printf("[B] commpage mapped at 0x7fffffe00000 len=0x1000 rw: zero-filled except timebase at +0x50 (mult=1 shift=0 generation=1; dyld 0x2803-0x284b)\n");
+
+    char *gargv[] = { "/bin/echo", "hello" };
+    char *genvp[] = { "PATH=/usr/bin:/bin", "HOME=/" };
+    char *gapple[] = { "executable_path=/bin/echo" };
+    uint64_t sp = 0;
+    if (make_stack(echo_base, gargv, 2, genvp, 2, gapple, 1, &sp) != 0) return 1;
+
+    add_range("probe.text", (uint64_t)(uintptr_t)__executable_start,
+              (uint64_t)(uintptr_t)etext, PROT_READ | PROT_EXEC);
+
+    install_handlers();
+    printf("[B] handlers installed: SIGSYS + SIGSEGV/SIGILL/SIGBUS on sigaltstack (SA_SIGINFO|SA_ONSTACK)\n");
+    if (install_seccomp((uint64_t)(uintptr_t)__executable_start,
+                        (uint64_t)(uintptr_t)etext) != 0) return 1;
+
+    g_guest_sp = sp;
+    g_guest_entry = dyld_slide + dyld.entry;
+    printf("[C] jumping to dyld entry 0x%llx (slide 0x%llx + 0x%llx), rsp=0x%llx\n",
+           (unsigned long long)g_guest_entry, (unsigned long long)dyld_slide,
+           (unsigned long long)dyld.entry, (unsigned long long)sp);
+    fflush(stdout);
+    alarm(4);
+    if (sigsetjmp(stop_jmp, 1) == 0) {
+        enter_guest();
+    }
+    alarm(0);
+    print_results();
+    return 0;
+}
