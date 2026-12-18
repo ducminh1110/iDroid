@@ -719,6 +719,17 @@ notice.
    times, an illegal instruction at `sharedcache+0x4726c2`, shortly after two more unanswered
    messages (`0xd52` task_set_special_port_from_user and `0xd4d` task_info_from_user). `/bin/echo`
    does not run yet.
+3aq. **Native probe, fifth round: a real macOS program runs natively and prints (audited).** With
+   replies for `task_set_special_port_from_user` (`0xd52`, a simple reply) and
+   `task_info_from_user` (`0xd4d`, a reply carrying an audit token whose process id the caller
+   compares with `getpid()`), and the no-cancel variants of `write` (`0x18d`) and `open`
+   (`0x18e`) handled as aliases, the Intel `/bin/echo` of macOS 26.6.2 runs from `dyld` to its
+   exit on the host CPU, without any instruction translation. I applied the diff on a clean copy
+   on the x86 machine and ran it twice: 249 trapped calls, the guest printed `hello` (the
+   probe starts it with the fixed arguments `/bin/echo hello`) and ended with the BSD `exit`
+   call, status 0, the same both times. This is the first guest that runs end to end on the
+   x86_64 host in the native route. Not yet done: any other program, threads, signals, `fork`,
+   or the move of these answers from the standalone probe into `ikernel`'s shared dispatch.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

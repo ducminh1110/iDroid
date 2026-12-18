@@ -1058,9 +1058,10 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
                 ret_ok(g, 0);
                 msghandled = 1;
             }
-            if (!msghandled && (msg_id == 0x1f40 || msg_id == 0x1f41) && mr && (mr->prot & PROT_WRITE) && a0 + 0x24 <= mr->end) {
-                /* simple MIG replies: stubs at cache+0x739d59 (0x1fa4) and 0x73bf3f (0x1fa5)
-                   expect id=req+100, size 0x24, non-negative bits, remote_port 0, result dword 0 at +0x20 */
+            if (!msghandled && (msg_id == 0x1f40 || msg_id == 0x1f41 || msg_id == 0xd52) && mr && (mr->prot & PROT_WRITE) && a0 + 0x24 <= mr->end) {
+                /* simple MIG replies: stubs at cache+0x739d59 (0x1fa4), 0x73bf3f (0x1fa5) and
+                   cache+0x73ab1c (0xdb6, task_set_special_port_from_user) expect id=req+100,
+                   size 0x24, non-negative bits, remote_port 0, result dword 0 at +0x20 */
                 uint8_t *rp = (uint8_t *)(uintptr_t)a0;
                 memset(rp, 0, 0x24);
                 uint32_t zero = 0, rsize32 = 0x24, rid = msg_id + 100;
@@ -1068,6 +1069,45 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
                 memcpy(rp + 20, &rid, 4);
                 memcpy(rp + 32, &zero, 4);
                 glog("[G]  mach_msg2 id=0x%x simple-reply id=0x%x\n", msg_id, rid);
+                ret_ok(g, 0);
+                msghandled = 1;
+            }
+            if (!msghandled && msg_id == 0xd4d && mr && (mr->prot & PROT_WRITE) && a0 + 0x24 <= mr->end) {
+                /* task_info_from_user: stub at cache+0x73a15f expects reply id 0xdb1 (0xd4d+100):
+                   simple reply; on success size = 0x28 + 4*count, RetCode 0 at +0x20,
+                   count at +0x24, array at +0x28 (cache+0x73a185-0x73a298).  Flavor 0xf at
+                   +0x20 is task audit token: cache+0x4384c9 checks word at +0x14 equals getpid()
+                   and word at +0x1c (pidversion) is nonzero. */
+                uint8_t *rp = (uint8_t *)(uintptr_t)a0;
+                uint32_t rid = msg_id + 100;
+                if (flavor == 0xf && count >= 8 && a0 + 0x48 <= mr->end) {
+                    memset(rp, 0, 0x48);
+                    uint32_t rsize32 = 0x48, zero = 0, rcount = 8;
+                    memcpy(rp + 4, &rsize32, 4);
+                    memcpy(rp + 20, &rid, 4);
+                    memcpy(rp + 32, &zero, 4);
+                    memcpy(rp + 36, &rcount, 4);
+                    uint32_t tok[8];
+                    tok[0] = (uint32_t)syscall(SYS_getuid);   /* auid */
+                    tok[1] = (uint32_t)syscall(SYS_geteuid);  /* euid */
+                    tok[2] = (uint32_t)syscall(SYS_getgid);   /* egid */
+                    tok[3] = (uint32_t)syscall(SYS_getuid);   /* ruid */
+                    tok[4] = (uint32_t)syscall(SYS_getgid);   /* rgid */
+                    tok[5] = (uint32_t)syscall(SYS_getpid);   /* pid */
+                    tok[6] = 1;                               /* asid (synthetic) */
+                    tok[7] = 1;                               /* pidversion */
+                    memcpy(rp + 40, tok, sizeof(tok));
+                    glog("[G]  mach_msg2 id=0xd4d audit-token reply id=0x%x pid=%u count=%u\n",
+                         rid, tok[5], rcount);
+                } else {
+                    memset(rp, 0, 0x24);
+                    uint32_t rsize32 = 0x24, rret = 4 /* KERN_INVALID_ARGUMENT */;
+                    memcpy(rp + 4, &rsize32, 4);
+                    memcpy(rp + 20, &rid, 4);
+                    memcpy(rp + 32, &rret, 4);
+                    glog("[G]  mach_msg2 id=0xd4d unsupported flavor=0x%x count=%u reply id=0x%x ret=4\n",
+                         flavor, count, rid);
+                }
                 ret_ok(g, 0);
                 msghandled = 1;
             }
@@ -1087,12 +1127,12 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
             break;
         }
-        case 4: { /* write */
+        case 4: case 0x18d: { /* write / write_nocancel */
             long r = syscall(SYS_write, (int)a0, (const void *)(uintptr_t)a1, (size_t)a2);
             if (r < 0) ret_err(g, errno); else ret_ok(g, (uint64_t)r);
             break;
         }
-        case 5: { /* open */
+        case 5: case 0x18e: { /* open / open_nocancel */
             char pbuf[256];
             if (!safe_string(a0, pbuf, sizeof(pbuf))) { ret_err(g, EFAULT); break; }
             guest_open_at(g, -2, pbuf, a1, a2);
