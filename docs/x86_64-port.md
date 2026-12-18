@@ -776,6 +776,25 @@ notice.
    `Unable to determine rootless status: Function not implemented` (`csops`, left unanswered
    because the request has not been decoded). Not done: more than one thread, so
    `pthread_kill` and `sigsuspend` work only for the main thread.
+3au. **Native probe, ninth round: guest threads start (audited, incomplete).** A survey of the
+   295 Intel programs in `bin`, `usr/bin`, `sbin` and `usr/sbin` of the root (read with the
+   LLVM tools, nothing run) found two that link only libSystem and import `pthread_create`:
+   `sort` and `jq`. To get them going the probe gained `bsdthread_register` (`0x16e`, from the
+   guest's own call: it passes the thread start and the work-queue start routines), the
+   no-cancel `read`, `readv`/`writev`, `getrlimit`/`setrlimit`, and then the thread calls:
+   `bsdthread_create` (`0x168`) starts a host thread on the stack the guest allocated, with a
+   per-thread alternate stack and its own GS base (an `arch_prctl` per thread) and enters the
+   guest's registered thread-start routine with the flags the guest code expects, and
+   `bsdthread_terminate`, a per-thread `thread_selfid` and thread port. I applied the diff on a
+   clean copy on the x86 machine and ran: `sort` now sorts its standard input (`c b a` gives `a b
+   c`, `pear apple fig` gives `apple fig pear`, status 0); `jq -n 1` prints `1` (462 trapped calls,
+   status 0); `jq --run-tests` makes three `bsdthread_create` calls, the three host threads
+   start and run guest code, and each then calls `ulock_wait` (BSD `0x203`), which is not
+   answered yet, so that run ends at the 2000-call limit. The self test, `trap USR1`, the
+   shell commands of step 3as and the battery (ten programs with status 0) do not change. Open:
+   the `ulock`/`psynch` waits and wakes (the next step for threads), and a difference I did not
+   explain: `jq -n 1` with `--no-report` ends with status 125 both on the old and on the new
+   probe, while the same run in report mode succeeds.
 2. Introduce `ExecBackend` and move the 27 sites behind `Native`, with no behaviour change
    on arm64. This step is testable on the existing arm64 machine.
 3. Only then prototype `Translated` on x86_64, starting with a tiny arm64 program.

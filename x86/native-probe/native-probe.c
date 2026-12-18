@@ -21,6 +21,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 #include <sys/uio.h>
+#include <pthread.h>
 
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
@@ -414,7 +415,13 @@ static long linux_arch_prctl(long code, long addr) {
 static int safe_string(uint64_t ptr, char *out, size_t outsz);
 static int g_shared_mapped;
 static uint64_t g_shared_base;
-static uint64_t g_gs_base;
+static __thread uint64_t g_gs_base;
+static __thread uint64_t g_guest_tid = 0x1234;
+static __thread uint32_t g_thread_port = 0x403;
+static volatile uint32_t g_next_port = 0x403;
+static volatile uint64_t g_thread_start, g_wq_thread_start;
+static volatile uint32_t g_next_tid = 0x1234;
+static __thread int g_is_guest_thread;
 
 static int g_logfd = 2;
 static int g_reporting = 1; /* 0 in forked guest children (they exit silently) */
@@ -591,6 +598,61 @@ static void fill_darwin_stat(void *dst, const struct stat *st) {
     s64 = (int64_t)st->st_size; memcpy(d + 96, &s64, 8);
     s64 = (int64_t)st->st_blocks; memcpy(d + 104, &s64, 8);
     s32 = (int32_t)st->st_blksize; memcpy(d + 112, &s32, 4);
+}
+
+extern void guest_thread_enter(uint64_t entry, uint64_t sp, uint64_t thr, uint64_t flags);
+__asm__(
+".text\n"
+".globl guest_thread_enter\n"
+"guest_thread_enter:\n"
+"  mov %rdi, %r11\n"
+"  mov %rsi, %r12\n"
+"  mov %rdx, %rdi\n"
+"  mov %rcx, %r9\n"
+"  xor %eax, %eax\n"
+"  xor %ebx, %ebx\n"
+"  xor %ecx, %ecx\n"
+"  xor %edx, %edx\n"
+"  xor %esi, %esi\n"
+"  xor %ebp, %ebp\n"
+"  xor %r8d, %r8d\n"
+"  xor %r10d, %r10d\n"
+"  xor %r13d, %r13d\n"
+"  xor %r14d, %r14d\n"
+"  xor %r15d, %r15d\n"
+"  mov %r12, %rsp\n"
+"  xor %r12d, %r12d\n"
+"  jmp *%r11\n"
+);
+
+struct new_thread_args {
+    uint64_t entry, stack, thread_ptr, flags, arg, routine;
+    uint32_t port;
+};
+static void *guest_thread_trampoline(void *vp) {
+    struct new_thread_args *t = (struct new_thread_args *)vp;
+    g_is_guest_thread = 1;
+    g_guest_tid = (uint64_t)__sync_add_and_fetch(&g_next_tid, 1);
+    g_thread_port = t->port;
+    void *alt = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (alt != MAP_FAILED) {
+        stack_t ss; memset(&ss, 0, sizeof(ss));
+        ss.ss_sp = alt; ss.ss_size = 65536; ss.ss_flags = 0;
+        sigaltstack(&ss, NULL);
+    }
+    uint64_t zero = 0;
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &zero, NULL, 8);
+    g_gs_base = t->thread_ptr + 0xe0;
+    linux_arch_prctl(0x1001 /* ARCH_SET_GS */, (long)g_gs_base);
+    glog("[T] guest thread tid=0x%llx start entry=0x%llx thread_ptr=0x%llx rsp=0x%llx flags=0x%llx arg=0x%llx routine=0x%llx gs=0x%llx\n",
+         (unsigned long long)g_guest_tid, (unsigned long long)t->entry,
+         (unsigned long long)t->thread_ptr, (unsigned long long)t->stack,
+         (unsigned long long)t->flags, (unsigned long long)t->arg,
+         (unsigned long long)t->routine, (unsigned long long)g_gs_base);
+    uint64_t entry = t->entry, sp = t->stack, thr = t->thread_ptr, fl = t->flags;
+    free(t);
+    guest_thread_enter(entry, sp, thr, fl);
+    __builtin_unreachable();
 }
 
 static void ret_ok(greg_t *g, uint64_t v) {
@@ -1369,7 +1431,8 @@ static void do_sysctl(greg_t *g, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
         }
         if (a2 && cap) memcpy((void *)(uintptr_t)a2, src, len);
         uint64_t l = len; memcpy((void *)(uintptr_t)a3, &l, 8);
-        glog("[G] sysctl \"%s\" -> len=%zu\n", e->name, len);
+        glog("[G] sysctl \"%s\" -> len=%zu val=%lld\n", e->name, len,
+             (long long)(e->type == 1 ? (int64_t)i32v : e->ival));
         ret_ok(g, 0);
         return;
     }
@@ -1533,7 +1596,7 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
         if (num == 0x1c) { ret_ok(g, 0x103); }          /* task_self_trap */
         else if (num == 0x1d) { ret_ok(g, 0x303); }     /* host_self_trap */
         else if (num == 0x1a) { ret_ok(g, 0x203); }     /* mach_reply_port */
-        else if (num == 0x1b) { ret_ok(g, 0x403); }     /* thread_self_trap */
+        else if (num == 0x1b) { ret_ok(g, g_thread_port); } /* thread_self_trap */
         else if (num == 0x18) {                         /* mach_port_construct_trap */
             /* (task, options*, context, name*) */
             static uint32_t next_port = 0x500;
@@ -1954,8 +2017,20 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             ret_ok(g, (uint64_t)r);
             break;
         }
-        case 3: { /* read */
+        case 3: case 0x18c: { /* read / read_nocancel */
             long r = syscall(SYS_read, (int)a0, (void *)(uintptr_t)a1, (size_t)a2);
+            if (r < 0) { if (errno == EINTR) restart_ok = 1; ret_err(g, errno); }
+            else ret_ok(g, (uint64_t)r);
+            break;
+        }
+        case 120: case 0x19b: { /* readv / readv_nocancel */
+            long r = syscall(SYS_readv, (int)a0, (const void *)(uintptr_t)a1, (int)a2);
+            if (r < 0) { if (errno == EINTR) restart_ok = 1; ret_err(g, errno); }
+            else ret_ok(g, (uint64_t)r);
+            break;
+        }
+        case 121: case 0x19c: { /* writev / writev_nocancel */
+            long r = syscall(SYS_writev, (int)a0, (const void *)(uintptr_t)a1, (int)a2);
             if (r < 0) { if (errno == EINTR) restart_ok = 1; ret_err(g, errno); }
             else ret_ok(g, (uint64_t)r);
             break;
@@ -2243,6 +2318,25 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             }
             break;
         }
+        case 0xc2: { /* getrlimit(which | 0x1000, rlimit*) */
+            uint32_t which = (uint32_t)a0 & 0xfff;
+            uint64_t cur = 10240, max = 10240;
+            if (which == 9 /* RLIMIT_NPROC? */) { cur = max = 266; }
+            if (a1) {
+                memcpy((void *)(uintptr_t)a1, &cur, 8);
+                memcpy((void *)(uintptr_t)(a1 + 8), &max, 8);
+            }
+            glog("[G] getrlimit which=%u arg=0x%llx -> cur=%llu max=%llu\n", which,
+                 (unsigned long long)a0, (unsigned long long)cur, (unsigned long long)max);
+            ret_ok(g, 0);
+            break;
+        }
+        case 0xc3: { /* setrlimit */
+            glog("[G] setrlimit arg=0x%llx rlp=0x%llx\n", (unsigned long long)a0,
+                 (unsigned long long)a1);
+            ret_ok(g, 0);
+            break;
+        }
         case 0xca: { /* sysctl */
             do_sysctl(g, a0, a1, a2, a3, a4, a5);
             break;
@@ -2389,8 +2483,48 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             ret_ok(g, 0);
             break;
         }
+        case 0x16e: { /* bsdthread_register(thread_start, wqthread_start, stacksize, ...) */
+            g_thread_start = a0; g_wq_thread_start = a1;
+            glog("[T] bsdthread_register thread_start=0x%llx wqthread_start=0x%llx a2=0x%llx a3=0x%llx a4=0x%llx a5=0x%llx\n",
+                 (unsigned long long)a0, (unsigned long long)a1,
+                 (unsigned long long)a2, (unsigned long long)a3,
+                 (unsigned long long)a4, (unsigned long long)a5);
+            ret_ok(g, 0);
+            break;
+        }
+        case 0x168: { /* bsdthread_create(func, arg, stack, thread_addr, flags) */
+            glog("[T] bsdthread_create routine=0x%llx arg=0x%llx stack=0x%llx thread_ptr=0x%llx flags=0x%llx (thread_start=0x%llx)\n",
+                 (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2,
+                 (unsigned long long)a3, (unsigned long long)a4, (unsigned long long)g_thread_start);
+            struct new_thread_args *t = malloc(sizeof(*t));
+            if (!t || !g_thread_start) { if (t) free(t); ret_err(g, ENOMEM); break; }
+            t->entry = g_thread_start; t->stack = a2; t->thread_ptr = a3;
+            t->flags = a4 | 0x10000000ULL; t->arg = a1; t->routine = a0;
+            t->port = __sync_add_and_fetch(&g_next_port, 1);
+            if (a3) { uint32_t p = t->port; memcpy((void *)(uintptr_t)(a3 + 0xf8), &p, 4); }
+            pthread_t th;
+            int pr = pthread_create(&th, NULL, guest_thread_trampoline, t);
+            if (pr != 0) {
+                free(t);
+                glog("[T] bsdthread_create host pthread_create failed %d\n", pr);
+                ret_err(g, pr);
+                break;
+            }
+            pthread_detach(th);
+            glog("[T] bsdthread_create -> host thread created, returning 0\n");
+            ret_ok(g, 0);
+            break;
+        }
+        case 0x169: { /* bsdthread_terminate */
+            glog("[T] bsdthread_terminate args=[0x%llx,0x%llx,0x%llx,0x%llx] guest_thread=%d tid=0x%llx\n",
+                 (unsigned long long)a0, (unsigned long long)a1,
+                 (unsigned long long)a2, (unsigned long long)a3, g_is_guest_thread,
+                 (unsigned long long)g_guest_tid);
+            syscall(SYS_exit, 0);
+            __builtin_unreachable();
+        }
         case 0x174: { /* __thread_selfid */
-            ret_ok(g, 0x1234);
+            ret_ok(g, g_guest_tid);
             break;
         }
         case 0x74: { /* gettimeofday */
@@ -2526,10 +2660,17 @@ static void sys_handler(int sig, siginfo_t *si, void *uctx) {
             break;
         }
         default:
+            glog("[U] unhandled BSD nr=%u (0x%x) args=[0x%llx,0x%llx,0x%llx,0x%llx,0x%llx,0x%llx]\n",
+                 num, num, (unsigned long long)a0, (unsigned long long)a1,
+                 (unsigned long long)a2, (unsigned long long)a3,
+                 (unsigned long long)a4, (unsigned long long)a5);
             ret_err(g, ENOSYS);
             break;
         }
     } else {
+        glog("[U] unhandled class=%u nr=%u (0x%x) args=[0x%llx,0x%llx,0x%llx]\n",
+             cls, num, num, (unsigned long long)a0, (unsigned long long)a1,
+             (unsigned long long)a2);
         ret_err(g, ENOSYS);
     }
 
@@ -2604,6 +2745,12 @@ static void fatal_handler(int sig, siginfo_t *si, void *uctx) {
              (unsigned long long)rd64(gb), (unsigned long long)rd64(gb + 8),
              (unsigned long long)rd64(gb + 16), (unsigned long long)rd64(gb + 24));
     }
+    glog("[F] sig=%d rip=0x%llx addr=0x%llx map=%s+0x%llx rsp=0x%llx rdi=0x%llx rax=0x%llx\n",
+         sig, (unsigned long long)fault_rip, (unsigned long long)fault_addr,
+         fault_map, (unsigned long long)fault_off,
+         (unsigned long long)fault_regs[0], (unsigned long long)fault_regs[2],
+         (unsigned long long)fault_regs[4]);
+    if (g_is_guest_thread) syscall(SYS_exit, 1);
     stop_reason = 3;
     siglongjmp(stop_jmp, 3);
 }
@@ -2707,6 +2854,7 @@ __attribute__((noreturn)) static void enter_guest(void) {
         ::: "memory");
     __builtin_unreachable();
 }
+
 
 static int safe_string(uint64_t ptr, char *out, size_t outsz) {
     if (ptr == 0) return 0;
